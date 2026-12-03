@@ -598,26 +598,20 @@ fn library_toolbar(r: RectF, p: Palette) -> f32 {
         false,
         p,
     );
-    let favorites = rf(sources.left - 101.0, top, sources.left - 8.0, plus.bottom);
-    let (other, favorite_label) = if page == Page::Favorites {
-        (Page::Library, t("Todos", "All games", "Tous les jeux"))
-    } else {
-        (Page::Favorites, t("Favoritos", "Favorites", "Favoris"))
-    };
-    button(
-        favorites,
-        &favorite_label,
-        None,
-        Action::Page(other),
-        false,
-        p,
-    );
-    let source = rf(
-        favorites.left - 130.0,
-        top,
-        favorites.left - 8.0,
-        plus.bottom,
-    );
+    let mut filter_right = sources.left - 8.0;
+    if page != Page::Favorites {
+        let favorites = rf(filter_right - 93.0, top, filter_right, plus.bottom);
+        button(
+            favorites,
+            &t("Favoritos", "Favorites", "Favoris"),
+            None,
+            Action::Page(Page::Favorites),
+            false,
+            p,
+        );
+        filter_right = favorites.left - 8.0;
+    }
+    let source = rf(filter_right - 122.0, top, filter_right, plus.bottom);
     let value = state()
         .filter
         .map(store_label)
@@ -763,13 +757,10 @@ fn home(w: f32, h: f32, p: Palette) -> bool {
                 p,
             );
         } else {
-            button(
+            label(
+                &t("Indisponível", "Unavailable", "Indisponible"),
                 resume,
-                &t("Ver biblioteca", "View library", "Voir la bibliothèque"),
-                None,
-                Action::Page(Page::Library),
-                false,
-                p,
+                fg,
             );
         }
     } else {
@@ -1337,6 +1328,16 @@ fn details(r: RectF, game: &Game, split: bool, p: Palette) {
         );
     }
     app2d::pop_clip();
+    if split {
+        button(
+            rf(r.right - 45.0, r.top + 10.0, r.right - 12.0, r.top + 43.0),
+            "",
+            Some(Icon::Close),
+            Action::Back,
+            false,
+            p,
+        );
+    }
     scrollbar(r, top, max_scroll, scroll, p);
 }
 
@@ -1373,6 +1374,8 @@ pub fn paint() {
             }
         }
     }
+    let content_points = state().points.len();
     navigation(w, over_art, p);
+    state().points.rotate_left(content_points);
     app2d::end_paint();
 }
