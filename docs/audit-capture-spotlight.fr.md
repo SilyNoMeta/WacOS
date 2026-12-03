@@ -1,0 +1,27 @@
+# Capture et Spotlight sur Windows
+
+## Périmètre de la revue
+
+Revue du 3 décembre 2026. Pour Capture, la référence est CleanShot X 5.0.4, y compris les fonctions locales de Studio introduites en 5.0. La comparaison porte sur la documentation publique de l’éditeur et sur le code et les exécutables WacOS. Les comptes, l’hébergement et le partage par lien sont hors périmètre à la demande de l’utilisateur. [Fonctions](https://cleanshot.com/features) · [Capture d’image](https://cleanshot.com/screenshots) · [Historique des versions](https://cleanshot.com/changelog)
+
+### Point de départ vérifié sur develop-d83cbf1
+
+| Parcours | Comportement vérifié | Écarts à traiter |
+|---|---|---|
+| Déclencher une capture | Écran, fenêtre et zone en PNG, région et écran en MP4. Choix des destinations dans le menu caméra. | Raccourcis modifiables par action, capture défilante dans les deux axes, dimensions et proportions précises, reconnaissance locale de texte et de codes QR. |
+| Reprendre une capture | Le clic molette sur la caméra ouvre une galerie avec des vignettes PNG et MP4. La vignette d’un PNG ouvre l’éditeur. | Filtrer par type, restaurer la vignette, personnaliser sa position et sa durée, épingler une image de référence avec opacité et verrouillage. |
+| Éditer une image | Recadrage et annotation sauvegardés puis relus sur un PNG synthétique. Transparence, résolution et date de création vérifiées. | Masquage opaque, flou et mosaïque, surlignage, numérotation des étapes, composition de plusieurs images, arrière-plans et préréglages, projets rééditables. |
+| Enregistrer une démonstration | Fichiers H.264 vérifiés en 4K paysage et portrait, avec une piste AAC sur un fichier témoin. | Vidéo d’une fenêtre isolée, réglages de cadence, GIF, sources audio simultanées, caméra, affichage facultatif du pointeur, des clics et des raccourcis. |
+| Monter une vidéo | La galerie ouvre le MP4 dans le lecteur associé. | Découpe, zooms, lissage du curseur, personnalisation des effets, du fond et du cadrage, export d’une copie. Le montage doit conserver l’original. |
+
+### Critères d’usage
+
+Une fonction de Capture doit être accessible depuis l’outil installé. Pour les raccourcis, le test doit couvrir l’usage depuis une autre application, les conflits et le redémarrage. Pour les effets d’image ou de vidéo, la vérification porte sur les pixels et sur le fichier rouvert après export. Une capture de fenêtre doit exclure les autres fenêtres qui la recouvrent. Un projet rééditable et l’image aplatie à partager ont des usages distincts.
+
+## Spotlight
+
+Alfred documente les actions contextuelles sur un résultat et les recherches de fichiers par mot-clé. Raycast propose aussi un catalogue de commandes utilisables au clavier. Pour WacOS, les cas prioritaires sont la recherche indexée, les actions sur fichiers et l’identification d’un processus par nom, PID ou port local. [Alfred](https://www.alfredapp.com/help/features/) · [Raycast](https://www.raycast.com/)
+
+Le Spotlight de départ tient déjà son propre index de noms en mémoire, le sauvegarde sur disque et écoute les changements du système de fichiers. Il peut aussi interroger Windows Search. Il apprend quelles applications sont ouvertes et adapte son interface aux thèmes de WacOS. La mesure de performance doit distinguer le premier affichage, une recherche sur index chaud et le comportement si Windows Search est indisponible. Une réponse arrivée en retard ne doit pas remplacer les résultats de la saisie suivante.
+
+Pour arrêter le propriétaire d’un port, le lanceur doit afficher le nom, le PID et l’adresse locale avant confirmation. Il doit revérifier l’identité du processus et la possession du port au moment de l’arrêt. Les essais de terminaison utilisent exclusivement un processus témoin créé pour le test.
