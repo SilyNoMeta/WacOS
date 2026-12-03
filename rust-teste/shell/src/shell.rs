@@ -228,25 +228,6 @@ pub fn restaurar(h: HWND) {
 }
 /// marca das teclas que nós mesmos injetamos
 pub const KEY_MARK: usize = 0x5348_4C4C;
-/// pedido de 02/12/2026 (2º Win abrindo o Iniciar): com o Spotlight/Launchpad em foco, o Windows entrega a tecla à janela
-/// deles e o gancho do teclado não a vê. A janela trata: uma tecla muda (0xE8) enquanto o Win está apertado faz o Windows
-/// ver "Win + outra tecla" e não abrir o Iniciar ao soltar. Devolve true para o Win (e o F13 da tecla trocada)
-/// quando a janela do painel fechou pelo Win: o gancho, se também viu a tecla, não abre o painel de novo
-pub static FECHADO_PELO_WIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-pub fn win_no_painel(vk: u16) -> bool {
-    let f13 = vk == 0x7C && setting("tecla_win_f13", "0") == "1";
-    if vk != 0x5B && vk != 0x5C && !f13 {
-        return false;
-    }
-    FECHADO_PELO_WIN.store(unsafe { comum::windows::Win32::System::SystemInformation::GetTickCount() }, std::sync::atomic::Ordering::Relaxed);
-    if !f13 {
-        unsafe {
-            keybd_event(0xE8, 0, KEYBD_EVENT_FLAGS(0), KEY_MARK);
-            keybd_event(0xE8, 0, KEYEVENTF_KEYUP, KEY_MARK);
-        }
-    }
-    true
-}
 /// libera o SetForegroundWindow: Alt apertado e solto com uma tecla sem função (vkE8) no meio (sem ligar o menu do app)
 pub fn libera_frente() {
     if foto() {

@@ -1094,19 +1094,6 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, mut l: LPARAM) -> L
             if wp.0 & 0xFFFF == WA_INACTIVE as usize {
                 if st.open && !st.closing {
                     log!("launchpad: perdeu o foco, fechando");
-                    // pedido de 02/12/2026: um Win que o gancho não viu abriu o Iniciar/Pesquisa do Windows por cima do
-                    // Launchpad; quem apertou Win queria fechar o nosso, então fecha o do Windows também (Esc)
-                    let mut to = HWND(l.0 as *mut std::ffi::c_void);
-                    if to.0.is_null() {
-                        to = GetForegroundWindow();
-                    }
-                    let mut pid = 0u32;
-                    GetWindowThreadProcessId(to, Some(&mut pid));
-                    let exe = crate::apps::exe_of_pid(pid).to_lowercase();
-                    if exe.ends_with("startmenuexperiencehost.exe") || exe.ends_with("searchhost.exe") {
-                        log!("launchpad: o Win foi ao Windows com o Launchpad aberto; fechando o Iniciar também");
-                        crate::spotlight::fecha_iniciar_windows();
-                    }
                 }
                 close();
             }
@@ -1258,10 +1245,6 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, mut l: LPARAM) -> L
         }
         WM_KEYDOWN => {
             let vk = VIRTUAL_KEY(wp.0 as u16);
-            if crate::shell::win_no_painel(vk.0) {
-                close(); // a tecla Windows com o Launchpad aberto: fecha (o Iniciar não abre)
-                return LRESULT(0);
-            }
             if vk == VK_ESCAPE && st.jiggle {
                 st.jiggle = false;
             } else if vk == VK_ESCAPE {

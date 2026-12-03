@@ -4378,11 +4378,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                     if !fg.0.is_null() {
                         GetWindowThreadProcessId(fg, Some(&mut pid));
                     }
-                    // o Iniciar/Pesquisa do Windows na frente (um Win que o gancho não viu): fecha os dois na hora
+                    // O Iniciar/Pesquisa do Windows pode assumir o foco logo após a abertura.
                     let exe = if pid != 0 { crate::apps::exe_of_pid(pid).to_lowercase() } else { String::new() };
                     if exe.ends_with("startmenuexperiencehost.exe") || exe.ends_with("searchhost.exe") {
-                        log!("spotlight: o Iniciar/Pesquisa do Windows abriu por cima do Spotlight; fechando os dois");
-                        fecha_iniciar_windows();
                         close(false);
                         return LRESULT(0);
                     }
@@ -4442,10 +4440,6 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
         WM_KEYDOWN => {
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let vk = w.0 as u16;
-            if shell::win_no_painel(vk) {
-                close(false); // a tecla Windows com o Spotlight aberto: fecha (o Iniciar não abre)
-                return LRESULT(0);
-            }
             match VIRTUAL_KEY(vk) {
                 VK_ESCAPE => {
                     if st.edit {
@@ -4915,15 +4909,11 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                     to = GetForegroundWindow();
                 }
                 let cls = shell::class_name(to);
-                // pedido de 02/12/2026 (bug da 2ª tecla Win): com o Spotlight aberto, um Win que o gancho do teclado não
-                // viu (o Windows às vezes tira o gancho) abre o Iniciar/Pesquisa do Windows. Quem apertou Win queria fechar
-                // o nosso: fecha o do Windows (Esc) e o nosso, em vez de pegar o foco de volta
+                // Quando o Iniciar/Pesquisa assume o foco, fecha o Spotlight sem retomar o foco.
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(to, Some(&mut pid));
                 let exe = crate::apps::exe_of_pid(pid).to_lowercase();
                 if st.open && (exe.ends_with("startmenuexperiencehost.exe") || exe.ends_with("searchhost.exe")) {
-                    log!("spotlight: o Win foi ao Windows ({}) com o Spotlight aberto; fechando os dois", exe.rsplit('\\').next().unwrap_or(""));
-                    fecha_iniciar_windows();
                     close(false);
                     return LRESULT(0);
                 }
@@ -4943,37 +4933,6 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
         _ => {}
     }
     DefWindowProcW(h, m, w, l)
-}
-/// fecha o Iniciar/Pesquisa do Windows que um Win não visto pelo gancho abriu por cima do nosso painel: Esc enquanto ele
-/// estiver na frente (o 1º Esc às vezes chega antes de ele aceitar teclas), por até ~1,5 s
-pub fn fecha_iniciar_windows() {
-    std::thread::spawn(|| unsafe {
-        let do_windows = || {
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
-            let exe = crate::apps::exe_of_pid(pid).to_lowercase();
-            exe.ends_with("startmenuexperiencehost.exe") || exe.ends_with("searchhost.exe")
-        };
-        let mut fora = 0;
-        for _ in 0..15 {
-            if do_windows() {
-                fora = 0;
-                let mut e = [INPUT::default(), INPUT::default()];
-                for (i, x) in e.iter_mut().enumerate() {
-                    x.r#type = INPUT_KEYBOARD;
-                    x.Anonymous.ki = KEYBDINPUT { wVk: VK_ESCAPE, dwFlags: if i == 1 { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() };
-                }
-                SendInput(&e, std::mem::size_of::<INPUT>() as i32);
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            } else {
-                fora += 1;
-                if fora >= 4 {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        }
-    });
 }
 unsafe extern "system" fn back_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if m == WM_MOUSEACTIVATE {
@@ -5079,6 +5038,9 @@ pub fn clicked_desktop() {
 }
 pub fn is_open() -> bool {
     s().open
+}
+pub fn recupera_apos_iniciar(mode: Option<i32>) {
+    open_with(mode.unwrap_or_else(|| s().mode));
 }
 pub fn toggle() {
     let st = s();
