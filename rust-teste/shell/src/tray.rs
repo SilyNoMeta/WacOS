@@ -7,10 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
-use comum::windows::Win32::Graphics::Gdi::{DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS};
+use comum::windows::Win32::Graphics::Gdi::{DeleteObject, GetDC, GetDIBits, GetObjectW, PtInRect, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS};
+use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use comum::windows::Win32::System::SystemInformation::GetTickCount;
 use comum::windows::Win32::System::Threading::*;
+use comum::windows::Win32::UI::Accessibility::*;
 use comum::windows::Win32::UI::Shell::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
@@ -80,6 +82,21 @@ struct NotifyIconData32 {
     balloon: u32,
 }
 const OFS_TIP: usize = 24;
+const TRAY_SIGNATURE: u32 = 0x3475_3423;
+
+// Identificador de Shell_NotifyIconGetRect dentro do WM_COPYDATA do Shell.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IconRectRequest {
+    signature: u32,
+    part: u32,
+    size: u32,
+    padding: u32,
+    hwnd: u32,
+    uid: u32,
+    guid: GUID,
+}
+
 
 struct St {
     icons: Vec<TrayIcon>,
@@ -87,10 +104,11 @@ struct St {
     changed: Option<Box<dyn Fn()>>,
     aviso_pendente: bool,
     aviso_desde: u32,
+    click_rect: Option<(TrayIcon, RECT, u32)>,
 }
 static ST: Global<Option<St>> = Global::new(None);
 fn s() -> &'static mut St {
-    ST.get().get_or_insert_with(|| St { icons: Vec::new(), tray: HWND::default(), changed: None, aviso_pendente: false, aviso_desde: 0 })
+    ST.get().get_or_insert_with(|| St { icons: Vec::new(), tray: HWND::default(), changed: None, aviso_pendente: false, aviso_desde: 0, click_rect: None })
 }
 pub fn icons() -> Vec<TrayIcon> {
     s().icons.clone()
@@ -200,7 +218,12 @@ fn on_notify(msg: u32, n: &NotifyIconData32) -> bool {
             if let Some(i) = i {
                 // o mesmo GUID de novo (o app reabriu): fica com a janela e o uid novos, senão o clique ia à janela morta
                 let c = &mut s().icons[i];
-                c.hwnd = HWND(n.hwnd as usize as *mut c_void);
+                let hwnd = HWND(n.hwnd as usize as *mut c_void);
+                if c.hwnd != hwnd || c.uid != n.uid {
+                    c.callback = 0;
+                    c.version = 0;
+                }
+                c.hwnd = hwnd;
                 c.uid = n.uid;
                 apply(c, n);
             } else {
@@ -227,7 +250,16 @@ fn on_notify(msg: u32, n: &NotifyIconData32) -> bool {
         },
         NIM_SETVERSION => match i {
             Some(i) => s().icons[i].version = n.version,
-            None => return false,
+            None => {
+                let hwnd = HWND(n.hwnd as usize as *mut c_void);
+                if !unsafe { IsWindow(hwnd).as_bool() } {
+                    return false;
+                }
+                // O ADD pode ter chegado primeiro ao Explorer (por exemplo,
+                // antes de o Shell assumir a barra). Guarda a versão para o próximo MODIFY.
+                let guid = if n.flags & NIF_GUID.0 != 0 { n.guid } else { GUID::zeroed() };
+                s().icons.push(TrayIcon { hwnd, guid, uid: n.uid, version: n.version, ..Default::default() });
+            }
         },
         NIM_SETFOCUS => {}
         _ => return false,
@@ -300,19 +332,60 @@ pub fn app_bars() -> Vec<(HWND, u32)> {
     v.retain(|a| unsafe { IsWindow(HWND(a.0 as *mut c_void)).as_bool() });
     v.iter().map(|a| (HWND(a.0 as *mut c_void), a.1)).collect()
 }
+unsafe fn icon_rect_reply(cd: &COPYDATASTRUCT) -> Option<LRESULT> {
+    if cd.lpData.is_null() || cd.cbData as usize != std::mem::size_of::<IconRectRequest>() {
+        return None;
+    }
+    let req = std::ptr::read_unaligned(cd.lpData.cast::<IconRectRequest>());
+    if req.signature != TRAY_SIGNATURE || !matches!(req.part, 1 | 2) {
+        return None;
+    }
+    let matches_icon = |icon: &TrayIcon| {
+        if req.guid != GUID::zeroed() {
+            icon.guid == req.guid
+        } else {
+            icon.hwnd.0 as usize == req.hwnd as usize && icon.uid == req.uid
+        }
+    };
+    let agora = GetTickCount();
+    let from_click = s().click_rect.as_ref().and_then(|(icon, r, tick)| {
+        (agora.wrapping_sub(*tick) < 5000 && matches_icon(icon)).then_some(*r)
+    });
+    let r = from_click.or_else(|| {
+        let icon = s().icons.iter().find(|icon| matches_icon(icon))?;
+        crate::menubar::tray_icon_rect(icon)
+    })?;
+    let (x, y) = if req.part == 1 { (r.left, r.top) } else { (r.right, r.bottom) };
+    Some(LRESULT(makelparam(x, y).0))
+}
+
 unsafe extern "system" fn tray_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     if m == WM_COPYDATA && l.0 != 0 {
         let cd = &*(l.0 as *const COPYDATASTRUCT);
         if cd.dwData == 0 {
             anota_appbar(cd);
         }
+        if cd.dwData == 3 {
+            if let Some(result) = icon_rect_reply(cd) {
+                return result;
+            }
+        }
         if cd.dwData == 1 && cd.cbData as usize >= 8 + OFS_TIP && !cd.lpData.is_null() {
             let mut n: NotifyIconData32 = std::mem::zeroed();
             let len = std::mem::size_of::<NotifyIconData32>().min(cd.cbData as usize - 8);
-            let src = (cd.lpData as *const u8).add(8);
-            let msg = *(cd.lpData as *const u32).add(1);
-            std::ptr::copy_nonoverlapping(src, &mut n as *mut _ as *mut u8, len);
-            let ours = on_notify(msg, &n);
+            let data = cd.lpData.cast::<u32>();
+            if std::ptr::read_unaligned(data) != TRAY_SIGNATURE {
+                return forward(m, w_, l);
+            }
+            let msg = std::ptr::read_unaligned(data.add(1));
+            std::ptr::copy_nonoverlapping(data.add(2).cast(), &mut n as *mut _ as *mut u8, len);
+            let ours = if msg == NIM_SETVERSION.0
+                && len < std::mem::offset_of!(NotifyIconData32, version) + std::mem::size_of::<u32>()
+            {
+                false
+            } else {
+                on_notify(msg, &n)
+            };
             let theirs = forward(m, w_, l);
             return LRESULT((ours || theirs.0 != 0) as isize);
         }
@@ -435,12 +508,80 @@ pub fn keepalive() {
         }
     }
 }
-fn send_icon(c: &TrayIcon, ev: u32, p: POINT) {
-    let (w_, l) = if c.version >= 4 { (WPARAM(((p.x as u16 as u32) | (p.y as u16 as u32) << 16) as usize), makelparam(ev as i32, c.uid as i32)) } else { (WPARAM(c.uid as usize), LPARAM(ev as isize)) };
-    unsafe {
-        let _ = SendNotifyMessageW(c.hwnd, c.callback, w_, l);
+fn callback_params(c: &TrayIcon, ev: u32, p: POINT) -> (WPARAM, LPARAM) {
+    if c.version >= NOTIFYICON_VERSION_4 {
+        (WPARAM(makelparam(p.x, p.y).0 as u32 as usize), makelparam(ev as i32, c.uid as i32))
+    } else {
+        (WPARAM(c.uid as usize), LPARAM(ev as isize))
     }
 }
+
+fn send_icon(c: &TrayIcon, ev: u32, p: POINT) {
+    let (w_, l) = callback_params(c, ev, p);
+    unsafe {
+        if let Err(erro) = PostMessageW(c.hwnd, c.callback, w_, l) {
+            log!("bandeja: callback {:X} evento {:X}: {erro}", c.callback, ev);
+        }
+    }
+}
+// Um MODIFY sem NIF_MESSAGE pode vir de um ícone que o Explorer já tinha
+// antes de o Shell abrir. Tenta o próprio controle da área de notificação
+// quando o Explorer o disponibiliza à automação.
+fn invoke_explorer_icon(tip: String) {
+    if tip.trim().is_empty() {
+        return;
+    }
+    let taskbar = explorer_tray();
+    let taskbar_raw = taskbar.0 as usize;
+    if taskbar_raw == 0 {
+        return;
+    }
+    std::thread::spawn(move || unsafe {
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
+            invoke_explorer_icon_inner(HWND(taskbar_raw as *mut c_void), &tip);
+            CoUninitialize();
+        }
+    });
+}
+
+unsafe fn invoke_explorer_icon_inner(taskbar: HWND, tip: &str) {
+    let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) else { return };
+    if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
+        let _ = uia2.SetConnectionTimeout(500);
+        let _ = uia2.SetTransactionTimeout(1000);
+    }
+    let Ok(name) = uia.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(BSTR::from(tip))) else { return };
+    let mut explorer_pid = 0;
+    GetWindowThreadProcessId(taskbar, Some(&mut explorer_pid));
+    if explorer_pid == 0 {
+        return;
+    }
+    let mut alvos = Vec::new();
+    for hwnd in [
+        FindWindowExW(taskbar, None, w!("TrayNotifyWnd"), PCWSTR::null()),
+        FindWindowW(w!("TopLevelWindowForOverflowXamlIsland"), PCWSTR::null()),
+        FindWindowW(w!("NotifyIconOverflowWindow"), PCWSTR::null()),
+    ].into_iter().flatten() {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != explorer_pid {
+            continue;
+        }
+        let Ok(root) = uia.ElementFromHandle(hwnd) else { continue };
+        let Ok(matches) = root.FindAll(TreeScope_Descendants, &name) else { continue };
+        for i in 0..matches.Length().unwrap_or_default() {
+            if let Ok(element) = matches.GetElement(i) {
+                if let Ok(invoke) = element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                    alvos.push(invoke);
+                }
+            }
+        }
+    }
+    if let [alvo] = alvos.as_slice() {
+        let _ = alvo.Invoke();
+    }
+}
+
 pub fn click(i: usize, button: u32, p: POINT) {
     let Some(c) = s().icons.get(i).cloned() else { return };
     unsafe {
@@ -453,12 +594,39 @@ pub fn click(i: usize, button: u32, p: POINT) {
         }
         let mut pid = 0;
         GetWindowThreadProcessId(c.hwnd, Some(&mut pid));
-        let _ = AllowSetForegroundWindow(pid);
+        crate::menubar::allow_tray_foreground(pid);
     }
+    if c.callback == 0 {
+        if button == WM_LBUTTONUP {
+            invoke_explorer_icon(c.tip);
+        }
+        return;
+    }
+    let rect = crate::menubar::tray_icon_rect(&c).filter(|r| unsafe { PtInRect(r, p).as_bool() })
+        .unwrap_or(RECT { left: p.x, top: p.y, right: p.x + 1, bottom: p.y + 1 });
+    s().click_rect = Some((c.clone(), rect, unsafe { GetTickCount() }));
     let left = button == WM_LBUTTONUP;
     send_icon(&c, if left { WM_LBUTTONDOWN } else { WM_RBUTTONDOWN }, p);
     send_icon(&c, button, p);
     if c.version >= 3 {
         send_icon(&c, if left { NIN_SELECT } else { WM_CONTEXTMENU }, p);
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callback_mantem_uid_e_coordenadas_assinadas_no_formato_da_versao() {
+        let p = POINT { x: -1800, y: -70 };
+        let mut icon = TrayIcon { uid: 0xABCD_1234, version: NOTIFYICON_VERSION, ..Default::default() };
+        let (wp, lp) = callback_params(&icon, WM_LBUTTONUP, p);
+        assert_eq!((wp.0, lp.0), (0xABCD_1234, WM_LBUTTONUP as isize));
+        icon.version = NOTIFYICON_VERSION_4;
+        let (wp, lp) = callback_params(&icon, NIN_SELECT, p);
+        assert_eq!(wp.0, 0xFFBA_F8F8);
+        assert_eq!(lp.0 as u32, 0x1234_0400);
     }
 }

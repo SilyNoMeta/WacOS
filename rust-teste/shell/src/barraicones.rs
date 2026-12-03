@@ -363,7 +363,7 @@ pub fn resolve(t: &TrayIcon, px: u32, dark: bool, for_menu: bool) -> Vec<u8> {
 fn load_order() -> Vec<String> {
     shell::setting("barra_icones_ordem", "").split('|').filter(|s| !s.is_empty()).map(String::from).collect()
 }
-fn order_keys(icons: &[TrayIcon]) -> Vec<(String, String)> {
+pub fn order_keys(icons: &[TrayIcon]) -> Vec<(String, String)> {
     let apps: Vec<_> = icons.iter().map(file_key).collect();
     let mut counts = HashMap::new();
     for app in &apps {

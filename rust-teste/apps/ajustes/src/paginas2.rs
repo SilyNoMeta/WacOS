@@ -424,7 +424,7 @@ pub fn central_controle() -> Page {
     p.groups.push(g(vec![
         show_hide("Wi\u{2011}Fi", "barra_wifi", "1", 0xE701, C_BLUE),
         show_hide("Bluetooth", "barra_bluetooth", "0", 0xE702, C_BLUE),
-        show_hide("Som", "barra_som", "0", 0xE767, C_PURPLE),
+        show_hide("Som", "barra_som", "1", 0xE767, C_PURPLE),
         show_hide("Spotlight", "barra_spotlight", "1", 0xE721, C_GRAY),
         show_hide("Siri", "barra_siri", "1", 0xE720, C_PURPLE),
         show_hide("Captura de Tela", "barra_captura", "0", 0xE722, C_GRAY),

@@ -1659,7 +1659,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         lim_e = s().vao_e as f32 / sc - 6.0;
         lim_d = s().vao_d as f32 / sc + 6.0;
     }
-    let lit_now = std::cell::Cell::new(false);
+    let lit_now = &std::cell::Cell::new(false);
     let highlight = |r: RectF| {
         if leo {
             // Leopard: o destaque azul do Aqua de ponta a ponta na altura da barra
@@ -1681,17 +1681,21 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         br.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.20) } else { col(0.0, 0.0, 0.0, 0.10) });
         rt.FillRoundedRectangle(&comum::rr(rf(r.left, 2.0, r.right, hh - 2.0), 4.0, 4.0), &br);
     };
-    let add = |r: RectF, k: Kind, i: i32| {
+    let highlight_hit = |r: RectF, k: Kind, index: usize| {
         lit_now.set(false);
-        bs().hits.push(Hit { r, kind: k, index: i });
         let lit = (k == Kind::Sound && (som::is_open() || som::hud_lit()))
             || (k == Kind::Cc && central::is_open())
             || (k == Kind::Clock && (notificacoes::is_open() || (liquid::on() && notificacoes::banner_visible())))
             || (k == Kind::Spot && spotlight::is_open())
             || (k == Kind::Siri && siri::aberta());
-        if lit || (bs().hits.len() as i32 - 1 == s().open && bar == s().open_bar) {
+        if lit || (index as i32 == s().open && bar == s().open_bar) {
             highlight(r);
         }
+    };
+    let add = |r: RectF, k: Kind, i: i32| {
+        let index = bs().hits.len();
+        bs().hits.push(Hit { r, kind: k, index: i });
+        highlight_hit(r, k, index);
     };
     let white = col(1.0, 1.0, 1.0, 1.0);
     let fg_or_lit = || if lit_now.get() { white } else { fgc };
@@ -1731,32 +1735,54 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     // direita (da borda para dentro), na ordem do Mac
     let mut r = ww - 10.0;
     let padd = pad();
+    let br = &br;
+    let bb: ID2D1Brush = br.cast().unwrap();
+    let bb = &bb;
+    let tf_icon = s().tf_icon.clone().unwrap();
+    let tf_icon = &tf_icon;
+    let st = s().st.clone();
+    let mut baterias: Vec<Bateria> = Vec::new();
+    // Mede na ordem padrão (inclusive quando falta espaço), pinta nas posições escolhidas.
+    let desenhos = std::cell::RefCell::new(Vec::<(usize, Box<dyn FnOnce(f32)>)>::new());
+    let add_status = |r: RectF, kind: Kind, index: i32| {
+        bs().hits.push(Hit { r, kind, index });
+    };
+    macro_rules! status_draw {
+        ($left:expr, |$offset:ident| $body:block) => {
+            if $left >= 0.0 {
+                desenhos.borrow_mut().push((bs().hits.len() - 1, Box::new(move |$offset| $body)));
+            }
+        };
+        ($left:expr, $body:block) => {
+            status_draw!($left, |_offset| $body);
+        };
+    }
     // inset: a folga à direita do símbolo (padrão: padd); o grupo do Bluetooth com baterias encosta na fonte de entrada
     let slot_in = |icon_w: f32, k: Kind, i: i32, r: &mut f32, inset: f32| -> RectF {
         let w_ = icon_w + padd + inset;
         if *r - w_ < lim_d {
             return rf(-1000.0, 0.0, -1000.0 + icon_w, hh); // o Dock ocupa o lugar: fica de fora
         }
-        add(rf(*r - w_, 0.0, *r, hh), k, i);
+        add_status(rf(*r - w_, 0.0, *r, hh), k, i);
         let bx = rf(*r - w_ + padd, 0.0, *r - inset, hh);
         *r -= w_;
-        br.SetColor(&fg_or_lit());
         bx
     };
     let slot = |icon_w: f32, k: Kind, i: i32, r: &mut f32| -> RectF { slot_in(icon_w, k, i, r, padd) };
-    let bb: ID2D1Brush = br.cast().unwrap();
-    let sym = |name: &str, bx: RectF, h: f32| simbolo::draw(rt, name, rf(bx.left, hh / 2.0 - h / 2.0, bx.right, hh / 2.0 + h / 2.0), &bb);
-    let tf_icon = s().tf_icon.clone().unwrap();
+    let tf_n = &tf_n;
+    let sym = |name: &str, bx: RectF, h: f32| simbolo::draw(rt, name, rf(bx.left, hh / 2.0 - h / 2.0, bx.right, hh / 2.0 + h / 2.0), bb);
     let glyph = |g: u16, bx: RectF| {
         let gg = [g];
-        rt.DrawText(&gg, &tf_icon, &bx, &br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        rt.DrawText(&gg, tf_icon, &bx, br, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
     };
     // Leopard (captura do 10.5): a lupa do Spotlight é o último item, na ponta direita
     if leo && shell::setting("barra_spotlight", "1") == "1" {
         let bx = slot(15.0, Kind::Spot, 0, &mut r);
-        if !sym("magnifyingglass", bx, 15.0) {
-            glyph(0xE721, bx);
-        }
+        status_draw!(bx.left, {
+            if !sym("magnifyingglass", bx, 15.0) {
+                glyph(0xE721, bx);
+            }
+        });
     }
     {
         let mut t = clock_text();
@@ -1766,9 +1792,11 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             t = shell::hora(&GetLocalTime(), false, true);
             w_ = ui::text_width(&tf_n, &t) + 2.0 * padd;
         }
-        add(rf(r - w_, 0.0, r, hh), Kind::Clock, 0);
-        br.SetColor(&fg_or_lit());
-        txt(rt, &t, &tf_n, rf(r - w_ + padd, 0.0, r, hh), &br);
+        add_status(rf(r - w_, 0.0, r, hh), Kind::Clock, 0);
+        let clock_rect = rf(r - w_ + padd, 0.0, r, hh);
+        status_draw!(r - w_, {
+            txt(rt, &t, tf_n, clock_rect, br);
+        });
         r -= w_;
     }
     let (capture_flags, seconds) = recording_status();
@@ -1780,25 +1808,27 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         });
         let time_width = time.as_ref().map_or(0.0, |time| ui::text_width(&tf_n, time) + 7.0);
         let bx = slot(16.0 + time_width, Kind::Capture, 0, &mut r);
-        if gravando {
-            let antes = br.GetColor();
-            let centro = pt(bx.left + 8.0, hh / 2.0);
-            br.SetColor(&col(0.94, 0.19, 0.23, 1.0));
-            rt.DrawEllipse(&ell(centro, 6.0, 6.0), &br, 1.3, None);
-            if capture_flags & 2 != 0 {
-                for off in [-2.5, 0.5] {
-                    rt.FillRectangle(&rf(centro.x + off, centro.y - 3.0, centro.x + off + 2.0, centro.y + 3.0), &br);
+        status_draw!(bx.left, {
+            if gravando {
+                let antes = br.GetColor();
+                let centro = pt(bx.left + 8.0, hh / 2.0);
+                br.SetColor(&col(0.94, 0.19, 0.23, 1.0));
+                rt.DrawEllipse(&ell(centro, 6.0, 6.0), br, 1.3, None);
+                if capture_flags & 2 != 0 {
+                    for off in [-2.5, 0.5] {
+                        rt.FillRectangle(&rf(centro.x + off, centro.y - 3.0, centro.x + off + 2.0, centro.y + 3.0), br);
+                    }
+                } else {
+                    rt.FillEllipse(&ell(centro, 3.5, 3.5), br);
                 }
-            } else {
-                rt.FillEllipse(&ell(centro, 3.5, 3.5), &br);
+                br.SetColor(&antes);
+                if let Some(time) = time {
+                    txt(rt, &time, tf_n, rf(bx.left + 21.0, bx.top, bx.right, bx.bottom), br);
+                }
+            } else if !sym("camera.fill", bx, 14.0) {
+                glyph(0xE722, bx);
             }
-            br.SetColor(&antes);
-            if let Some(time) = time {
-                txt(rt, &time, &tf_n, rf(bx.left + 21.0, bx.top, bx.right, bx.bottom), &br);
-            }
-        } else if !sym("camera.fill", bx, 14.0) {
-            glyph(0xE722, bx);
-        }
+        });
     }
     // #342: a letra da música à esquerda do relógio (a linha que está tocando, cortada se for longa). Sem faixa ou sem
     // letra nada ocupa o lugar; barra_letra=0 tira
@@ -1815,53 +1845,58 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             }
             let w_ = ui::text_width(&tf_n, &t).min(MAX_W) + 2.0 * padd;
             if r - w_ > lim_d {
-                add(rf(r - w_, 0.0, r, hh), Kind::Letra, 0);
-                br.SetColor(&fg_or_lit());
-                txt(rt, &t, &tf_n, rf(r - w_ + padd, 0.0, r - padd, hh), &br);
+                add_status(rf(r - w_, 0.0, r, hh), Kind::Letra, 0);
+                let lyric_rect = rf(r - w_ + padd, 0.0, r - padd, hh);
+                status_draw!(r - w_, {
+                    txt(rt, &t, tf_n, lyric_rect, br);
+                });
                 r -= w_;
             }
         }
     }
-    // microfone/câmera em uso (issue #8): a bolinha laranja (microfone) ou verde (câmera) no vão antes da data/hora
-    if shell::setting("barra_privacidade", "1") != "0" {
-        let pv = ilha::privacidade();
-        if pv != 0 {
-            let antes = br.GetColor();
-            br.SetColor(&if pv & 2 != 0 { col(0.20, 0.78, 0.35, 1.0) } else { col(1.0, 0.58, 0.0, 1.0) });
-            rt.FillEllipse(&ell(pt(r, hh / 2.0), 3.0, 3.0), &br);
-            br.SetColor(&antes);
-        }
-    }
+    let privacidade = if shell::setting("barra_privacidade", "1") != "0" {
+        ilha::privacidade()
+    } else {
+        0
+    };
+    let ancora_privacidade = bs().hits.len() - 1;
     // a Siri entre o relógio e a Central de Controle (só com um serviço escolhido; barra_siri=0 tira)
     if siri::pronta() && shell::setting("barra_siri", "1") != "0" {
         let bx = slot(16.0, Kind::Siri, 0, &mut r);
-        if !sym("apple.intelligence", bx, 16.0) {
-            rt.DrawEllipse(&ell(pt((bx.left + bx.right) / 2.0, hh / 2.0), 6.5, 6.5), &br, 1.6, None);
-        }
+        status_draw!(bx.left, {
+            if !sym("apple.intelligence", bx, 16.0) {
+                rt.DrawEllipse(&ell(pt((bx.left + bx.right) / 2.0, hh / 2.0), 6.5, 6.5), br, 1.6, None);
+            }
+        });
     }
     {
         let bx = slot(18.0, Kind::Cc, 0, &mut r);
-        if !sym("switch.2", bx, 14.0) {
-            draw_cc(rt, &br, (bx.left + bx.right) / 2.0, hh / 2.0);
-        }
+        status_draw!(bx.left, {
+            if !sym("switch.2", bx, 14.0) {
+                draw_cc(rt, br, (bx.left + bx.right) / 2.0, hh / 2.0);
+            }
+        });
     }
     if !leo && shell::setting("barra_spotlight", "1") == "1" {
         let bx = slot(15.0, Kind::Spot, 0, &mut r);
-        if !sym("magnifyingglass", bx, 15.0) {
-            glyph(0xE721, bx);
-        }
+        status_draw!(bx.left, {
+            if !sym("magnifyingglass", bx, 15.0) {
+                glyph(0xE721, bx);
+            }
+        });
     }
-    let st = s().st.clone();
     if shell::setting("barra_teclado", "1") == "1" {
         // fonte de entrada: a sigla num quadradinho (como o "A" do ABC)
         let t = input_badge(st.hkl);
         let tfb = s().tf_badge.clone().unwrap();
         let tw = 15f32.max(ui::text_width(&tfb, &t) + 7.0);
         let bx = slot(tw, Kind::Input, 0, &mut r);
-        let kk = rf(bx.left, hh / 2.0 - 7.5, bx.right, hh / 2.0 + 7.5);
-        rt.FillRoundedRectangle(&comum::rr(kk, 3.5, 3.5), &br);
-        br.SetColor(&if dark { col(0.13, 0.13, 0.14, 1.0) } else { col(0.96, 0.96, 0.96, 1.0) });
-        txt(rt, &t, &tfb, rf(kk.left, kk.top - 0.5, kk.right, kk.bottom - 0.5), &br);
+        status_draw!(bx.left, {
+            let kk = rf(bx.left, hh / 2.0 - 7.5, bx.right, hh / 2.0 + 7.5);
+            rt.FillRoundedRectangle(&comum::rr(kk, 3.5, 3.5), br);
+            br.SetColor(&if dark { col(0.13, 0.13, 0.14, 1.0) } else { col(0.96, 0.96, 0.96, 1.0) });
+            txt(rt, &t, &tfb, rf(kk.left, kk.top - 0.5, kk.right, kk.bottom - 0.5), br);
+        });
     }
     // PR #178: o Bluetooth e a bateria dos dispositivos escolhidos (menu do Bluetooth > "Mostrar na barra de menus");
     // com baterias o grupo fica logo depois da fonte de entrada; sem elas, o símbolo fica no lugar de antes
@@ -1873,7 +1908,6 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         w: f32,
     }
     let (icon_w, icon_gap, device_gap, bt_gap) = (14.0f32, 3.0f32, 7.0f32, 4.0f32);
-    let mut baterias: Vec<Bateria> = Vec::new();
     let mut bt_w = if show_bt { 9.0f32 } else { 0.0 };
     let escolhidos = shell::setting("barra_baterias_bt", "");
     let bt_inset = if bs().hits.last().map(|h| h.kind == Kind::Input).unwrap_or(false) { padd.min(2.0) } else { padd };
@@ -1906,33 +1940,36 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         }
     }
     // o rádio e as baterias abrem o mesmo menu e dividem a mesma área de clique
+    let baterias = &baterias;
     let draw_bluetooth = |r: &mut f32| {
         let grupo = slot_in(bt_w, Kind::Bt, 0, r, if baterias.is_empty() { padd } else { bt_inset });
-        let mut x = grupo.left;
-        if show_bt {
-            // o símbolo do Bluetooth do Mac (não está no SF Symbols público)
-            let (cx, cy, h2, w2) = (x + 4.5, hh / 2.0, 7.2f32, 3.9f32);
-            if let Ok(g) = ui::d2d().CreatePathGeometry() {
-                if let Ok(sk) = g.Open() {
-                    sk.BeginFigure(pt(cx - w2, cy - h2 * 0.48), D2D1_FIGURE_BEGIN_HOLLOW);
-                    sk.AddLines(&[pt(cx + w2, cy + h2 * 0.48), pt(cx, cy + h2), pt(cx, cy - h2), pt(cx + w2, cy - h2 * 0.48), pt(cx - w2, cy + h2 * 0.48)]);
-                    sk.EndFigure(D2D1_FIGURE_END_OPEN);
-                    let _ = sk.Close();
-                    let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() };
-                    let stroke = ui::d2d().CreateStrokeStyle(&props, None).ok();
-                    rt.DrawGeometry(&g, &br, 1.5, stroke.as_ref());
+        status_draw!(grupo.left, {
+            let mut x = grupo.left;
+            if show_bt {
+                // o símbolo do Bluetooth do Mac (não está no SF Symbols público)
+                let (cx, cy, h2, w2) = (x + 4.5, hh / 2.0, 7.2f32, 3.9f32);
+                if let Ok(g) = ui::d2d().CreatePathGeometry() {
+                    if let Ok(sk) = g.Open() {
+                        sk.BeginFigure(pt(cx - w2, cy - h2 * 0.48), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sk.AddLines(&[pt(cx + w2, cy + h2 * 0.48), pt(cx, cy + h2), pt(cx, cy - h2), pt(cx + w2, cy - h2 * 0.48), pt(cx - w2, cy + h2 * 0.48)]);
+                        sk.EndFigure(D2D1_FIGURE_END_OPEN);
+                        let _ = sk.Close();
+                        let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() };
+                        let stroke = ui::d2d().CreateStrokeStyle(&props, None).ok();
+                        rt.DrawGeometry(&g, br, 1.5, stroke.as_ref());
+                    }
                 }
+                x += 9.0 + bt_gap;
             }
-            x += 9.0 + bt_gap;
-        }
-        for b in &baterias {
-            let icon = rf(x, 0.0, x + icon_w, hh);
-            if !b.simbolo.map(|s| sym(s, icon, 12.0)).unwrap_or(false) {
-                glyph(b.reserva, icon);
+            for b in baterias {
+                let icon = rf(x, 0.0, x + icon_w, hh);
+                if !b.simbolo.map(|s| sym(s, icon, 12.0)).unwrap_or(false) {
+                    glyph(b.reserva, icon);
+                }
+                txt(rt, &b.pct, tf_n, rf(icon.right + icon_gap, 0.0, x + b.w, hh), br);
+                x += b.w + device_gap;
             }
-            txt(rt, &b.pct, &tf_n, rf(icon.right + icon_gap, 0.0, x + b.w, hh), &br);
-            x += b.w + device_gap;
-        }
+        });
     };
     if !baterias.is_empty() {
         draw_bluetooth(&mut r);
@@ -1942,11 +1979,14 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     // Wi-Fi conectado > cabo (Ethernet) > Wi-Fi riscado
     if shell::setting("barra_wifi", "1") == "1" {
         let bx = slot(18.0, Kind::Net, 0, &mut r);
-        if st.wired && !st.wifi_on {
-            glyph(0xE839, bx); // Ethernet (Segoe Fluent Icons e MDL2 Assets)
-        } else if !sym(if st.wifi_on { "wifi" } else { "wifi.slash" }, bx, 14.0) {
-            glyph(0xE701, bx);
-        }
+        let (wired, wifi_on) = (st.wired, st.wifi_on);
+        status_draw!(bx.left, {
+            if wired && !wifi_on {
+                glyph(0xE839, bx); // Ethernet (Segoe Fluent Icons e MDL2 Assets)
+            } else if !sym(if wifi_on { "wifi" } else { "wifi.slash" }, bx, 14.0) {
+                glyph(0xE701, bx);
+            }
+        });
     }
     if st.batt && shell::setting("barra_bateria", "1") == "1" {
         let name = if st.charging {
@@ -1965,35 +2005,38 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         if liquid::golden() {
             // macOS 27: a porcentagem DENTRO do ícone (corpo cheio 25 × 12, número vazado, raio quando carrega)
             let bx = slot(29.0, Kind::Batt, 0, &mut r);
-            let cy = hh / 2.0;
-            let body = rf(bx.left, cy - 6.0, bx.left + 25.0, cy + 6.0);
-            rt.FillRoundedRectangle(&comum::rr(body, 4.0, 4.0), &br);
-            rt.FillRoundedRectangle(&comum::rr(rf(body.right + 1.0, cy - 2.5, body.right + 2.8, cy + 2.5), 1.0, 1.0), &br);
-            let tfb = ui::format(9.5, DWRITE_FONT_WEIGHT_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
-            br.SetColor(&if dark { col(0.15, 0.13, 0.12, 0.92) } else { col(1.0, 1.0, 1.0, 0.95) });
-            let trr = rf(body.left, body.top - 0.5, body.right - if st.charging { 6.0 } else { 0.0 }, body.bottom - 0.5);
-            txt(rt, &st.pct.clamp(0, 100).to_string(), &tfb, trr, &br);
-            if st.charging {
-                let bx0 = body.right - 6.5;
-                if let Ok(g) = ui::d2d().CreatePathGeometry() {
-                    if let Ok(sk) = g.Open() {
-                        sk.BeginFigure(pt(bx0 + 2.6, cy - 4.5), D2D1_FIGURE_BEGIN_FILLED);
-                        sk.AddLines(&[pt(bx0, cy + 0.6), pt(bx0 + 1.9, cy + 0.6), pt(bx0 + 1.1, cy + 4.5), pt(bx0 + 3.8, cy - 0.8), pt(bx0 + 1.9, cy - 0.8)]);
-                        sk.EndFigure(D2D1_FIGURE_END_CLOSED);
-                        let _ = sk.Close();
-                        rt.FillGeometry(&g, &br, None);
+            let (pct, charging) = (st.pct, st.charging);
+            status_draw!(bx.left, {
+                let cy = hh / 2.0;
+                let body = rf(bx.left, cy - 6.0, bx.left + 25.0, cy + 6.0);
+                rt.FillRoundedRectangle(&comum::rr(body, 4.0, 4.0), br);
+                rt.FillRoundedRectangle(&comum::rr(rf(body.right + 1.0, cy - 2.5, body.right + 2.8, cy + 2.5), 1.0, 1.0), br);
+                let tfb = ui::format(9.5, DWRITE_FONT_WEIGHT_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+                br.SetColor(&if dark { col(0.15, 0.13, 0.12, 0.92) } else { col(1.0, 1.0, 1.0, 0.95) });
+                let trr = rf(body.left, body.top - 0.5, body.right - if charging { 6.0 } else { 0.0 }, body.bottom - 0.5);
+                txt(rt, &pct.clamp(0, 100).to_string(), &tfb, trr, br);
+                if charging {
+                    let bx0 = body.right - 6.5;
+                    if let Ok(g) = ui::d2d().CreatePathGeometry() {
+                        if let Ok(sk) = g.Open() {
+                            sk.BeginFigure(pt(bx0 + 2.6, cy - 4.5), D2D1_FIGURE_BEGIN_FILLED);
+                            sk.AddLines(&[pt(bx0, cy + 0.6), pt(bx0 + 1.9, cy + 0.6), pt(bx0 + 1.1, cy + 4.5), pt(bx0 + 3.8, cy - 0.8), pt(bx0 + 1.9, cy - 0.8)]);
+                            sk.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            let _ = sk.Close();
+                            rt.FillGeometry(&g, br, None);
+                        }
                     }
                 }
-            }
-            br.SetColor(&fg_or_lit());
+            });
         } else {
             let bx = slot(27.0, Kind::Batt, 0, &mut r);
-            sym(name, bx, 13.0);
+            status_draw!(bx.left, {
+                sym(name, bx, 13.0);
+            });
         }
     }
-    // Som e Bluetooth: no Mac ficam fora da barra por padrão
-    if st.sound && shell::setting("barra_som", "0") == "1" {
-        let name = if st.muted {
+    if shell::setting("barra_som", "1") == "1" {
+        let name = if !st.sound || st.muted {
             "speaker.slash.fill"
         } else if st.phones {
             "headphones"
@@ -2007,7 +2050,13 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             "speaker.wave.3.fill"
         };
         let bx = slot(if st.phones { 16.0 } else { 21.0 }, Kind::Sound, 0, &mut r);
-        sym(name, bx, if st.phones { 16.0 } else { 14.0 });
+        let altura = if st.phones { 16.0 } else { 14.0 };
+        let mudo = !st.sound || st.muted;
+        status_draw!(bx.left, {
+            if !sym(name, bx, altura) {
+                glyph(if mudo { 0xE74F } else { 0xE767 }, bx);
+            }
+        });
     }
     if baterias.is_empty() && show_bt {
         draw_bluetooth(&mut r);
@@ -2133,47 +2182,49 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         if esquerda < limite {
             continue;
         }
-        add(rf(esquerda, 0.0, r, hh), Kind::Stats(aba), 0);
-        let cor = fg_or_lit();
-        if tem_indicador {
-            br.SetColor(&col(cor.r, cor.g, cor.b, 0.30));
-            rt.DrawLine(pt(r, cy - 5.5), pt(r, cy + 5.5), &br, 0.7, None);
-        }
-        br.SetColor(&cor);
-        match texto {
-            TextoIndicador::Empilhado { superior, inferior, .. } => {
-                let altura_linha = (hh / 2.0).min(11.0);
-                let meio = cy.min(hh - altura_linha);
-                let linha_superior = rf(esquerda + 3.0, meio - altura_linha, r - 3.0, meio);
-                if aba == MonitorTab::Network {
-                    let linha_inferior = rf(esquerda + 3.0, meio, r - 3.0, meio + altura_linha);
-                    TF_REDE_USO.with(|tf| {
-                        txt(rt, &superior, tf, linha_superior, &br);
-                        txt(rt, &inferior, tf, linha_inferior, &br);
-                    });
-                } else {
-                    let linha_inferior = rf(esquerda + 3.0, meio - 2.0, r - 3.0, meio + altura_linha);
-                    TF_NOME_USO.with(|tf| txt(rt, &superior, tf, linha_superior, &br));
-                    TF_VALOR_USO.with(|tf| txt(rt, &inferior, tf, linha_inferior, &br));
+        add_status(rf(esquerda, 0.0, r, hh), Kind::Stats(aba), 0);
+        let historico = &st.historico_uso[i];
+        status_draw!(esquerda, {
+            let cor = fg_or_lit();
+            if tem_indicador {
+                br.SetColor(&col(cor.r, cor.g, cor.b, 0.30));
+                rt.DrawLine(pt(r, cy - 5.5), pt(r, cy + 5.5), br, 0.7, None);
+            }
+            br.SetColor(&cor);
+            match texto {
+                TextoIndicador::Empilhado { superior, inferior, .. } => {
+                    let altura_linha = (hh / 2.0).min(11.0);
+                    let meio = cy.min(hh - altura_linha);
+                    let linha_superior = rf(esquerda + 3.0, meio - altura_linha, r - 3.0, meio);
+                    if aba == MonitorTab::Network {
+                        let linha_inferior = rf(esquerda + 3.0, meio, r - 3.0, meio + altura_linha);
+                        TF_REDE_USO.with(|tf| {
+                            txt(rt, &superior, tf, linha_superior, br);
+                            txt(rt, &inferior, tf, linha_inferior, br);
+                        });
+                    } else {
+                        let linha_inferior = rf(esquerda + 3.0, meio - 2.0, r - 3.0, meio + altura_linha);
+                        TF_NOME_USO.with(|tf| txt(rt, &superior, tf, linha_superior, br));
+                        TF_VALOR_USO.with(|tf| txt(rt, &inferior, tf, linha_inferior, br));
+                    }
+                }
+                TextoIndicador::Horizontal { texto, curto, largura, largura_curta } => {
+                    let (texto, largura_texto) = if abreviado { (curto, largura_curta) } else { (texto, largura) };
+                    desenha_icone_uso(rt, br, aba, esquerda + moldura / 2.0 - 1.0, cy);
+                    let texto_x = esquerda + moldura - 5.0;
+                    if !texto.is_empty() {
+                        txt(rt, &texto, tf_n, rf(texto_x, cy - hh / 2.0, texto_x + largura_texto + 1.0, cy + hh / 2.0), br);
+                    }
+                    let curva_x = texto_x + largura_texto + 5.0;
+                    if historico.iter().any(Option::is_some) {
+                        br.SetColor(&if dark || lit_now.get() { col(0.35, 0.68, 1.0, 1.0) } else { col(0.05, 0.42, 0.97, 1.0) });
+                        desenha_curva_uso(rt, br, historico, aba, rf(curva_x, cy - 5.0, curva_x + largura_curva, cy + 4.0));
+                    } else if modo == ModoIndicador::Curva {
+                        txt(rt, "—", tf_n, rf(curva_x, cy - hh / 2.0, curva_x + largura_curva, cy + hh / 2.0), br);
+                    }
                 }
             }
-            TextoIndicador::Horizontal { texto, curto, largura, largura_curta } => {
-                let (texto, largura_texto) = if abreviado { (curto, largura_curta) } else { (texto, largura) };
-                desenha_icone_uso(rt, &br, aba, esquerda + moldura / 2.0 - 1.0, cy);
-                let texto_x = esquerda + moldura - 5.0;
-                if !texto.is_empty() {
-                    txt(rt, &texto, &tf_n, rf(texto_x, cy - hh / 2.0, texto_x + largura_texto + 1.0, cy + hh / 2.0), &br);
-                }
-                let curva_x = texto_x + largura_texto + 5.0;
-                let historico = &st.historico_uso[i];
-                if historico.iter().any(Option::is_some) {
-                    br.SetColor(&if dark || lit_now.get() { col(0.35, 0.68, 1.0, 1.0) } else { col(0.05, 0.42, 0.97, 1.0) });
-                    desenha_curva_uso(rt, &br, historico, aba, rf(curva_x, cy - 5.0, curva_x + largura_curva, cy + 4.0));
-                } else if modo == ModoIndicador::Curva {
-                    txt(rt, "—", &tf_n, rf(curva_x, cy - hh / 2.0, curva_x + largura_curva, cy + hh / 2.0), &br);
-                }
-            }
-        }
+        });
         tem_indicador = true;
         r = esquerda;
     }
@@ -2199,7 +2250,9 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             name.push('…');
         }
         let bx = slot(width.min(name_width), Kind::Desktop, 0, &mut r);
-        txt(rt, &name, &tf_n, bx, &br);
+        status_draw!(bx.left, {
+            txt(rt, &name, tf_n, bx, br);
+        });
     }
     let px = (17.0 * sc).round() as u32;
     for &i in vis_tray.iter().rev() {
@@ -2210,18 +2263,49 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         }
         let bx = slot(17.0, Kind::Tray, i as i32, &mut r);
         bs().tray_ids.insert(i, TrayIdentity::of(&t));
-        // PR #358: o ícone mínimo embutido, o escolhido pela pessoa ou o original (com o filtro cinza, se ligado)
-        let mono = crate::barraicones::resolve(&t, px, dark, false);
-        if let Some(bmp) = ui::bitmap(rt, px, px, &mono) {
-            // no pixel inteiro (1:1 com o bitmap)
-            let (cxp, cyp) = ((bx.left + bx.right) / 2.0 * sc, hh / 2.0 * sc);
-            let (l0, t0) = ((cxp - px as f32 / 2.0).round() / sc, (cyp - px as f32 / 2.0).round() / sc);
-            let arrastando = TRAY_PRESS.get().as_ref().is_some_and(|p| p.dragging && p.icon == TrayIdentity::of(&t));
-            rt.DrawBitmap(&bmp, Some(&rf(l0, t0, l0 + px as f32 / sc, t0 + px as f32 / sc)), if arrastando { 0.32 } else { 1.0 }, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
-        }
+        status_draw!(bx.left, |offset| {
+            // PR #358: o ícone mínimo embutido, o escolhido pela pessoa ou o original (com o filtro cinza, se ligado)
+            let mono = crate::barraicones::resolve(&t, px, dark, false);
+            if let Some(bmp) = ui::bitmap(rt, px, px, &mono) {
+                // no pixel inteiro (1:1 com o bitmap)
+                let (cxp, cyp) = ((bx.left + bx.right) / 2.0 * sc + offset * sc, hh / 2.0 * sc);
+                let (l0, t0) = ((cxp - px as f32 / 2.0).round() / sc - offset, (cyp - px as f32 / 2.0).round() / sc);
+                let arrastando = TRAY_PRESS.get().as_ref().is_some_and(|p| p.dragging && p.item == StatusItem::Tray(TrayIdentity::of(&t)));
+                rt.DrawBitmap(&bmp, Some(&rf(l0, t0, l0 + px as f32 / sc, t0 + px as f32 / sc)), if arrastando { 0.32 } else { 1.0 }, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+            }
+        });
     }
+
+    let status_order = status_order();
+    let mut posicoes = if status_order.is_empty() {
+        HashMap::new()
+    } else {
+        status_positions(bs(), &crate::barraicones::order_keys(&icons), &status_order)
+    };
+    let mut original = mat::ident();
+    rt.GetTransform(&mut original);
+    let desenhos = desenhos.into_inner();
+    for (index, draw) in desenhos {
+        let h = &mut bs().hits[index];
+        let offset = posicoes.remove(&index).unwrap_or(h.r.left) - h.r.left;
+        h.r.left += offset;
+        h.r.right += offset;
+        let (r, kind) = (h.r, h.kind);
+        highlight_hit(r, kind, index);
+        br.SetColor(&fg_or_lit());
+        rt.SetTransform(&mat::mul(&mat::trans(offset, 0.0), &original));
+        draw(offset);
+    }
+    rt.SetTransform(&original);
+    if privacidade != 0 {
+        let r = bs().hits[ancora_privacidade].r.left;
+        br.SetColor(&if privacidade & 2 != 0 { col(0.20, 0.78, 0.35, 1.0) } else { col(1.0, 0.58, 0.0, 1.0) });
+        rt.FillEllipse(&ell(pt(r, hh / 2.0), 3.0, 3.0), br);
+    }
+    let br = br.clone();
+    let tf_n = tf_n.clone();
     let any_hidden = icons.iter().any(|t| !t.hidden && !t.icon.0.is_null() && !is_shown(t) && !tray::is_privacy(t));
-    let arrastando = TRAY_PRESS.get().as_ref().is_some_and(|p| p.dragging && !p.control);
+    let arrastando = TRAY_PRESS.get().as_ref().is_some_and(|p| p.dragging && !p.control && matches!(p.item, StatusItem::Tray(_)));
     let tem_bandeja = bs().hits.iter().any(|h| h.kind == Kind::Tray);
     let golden = liquid::golden();
     let largura_gaveta = if golden { 14.0 } else { 8.0 };
@@ -2258,9 +2342,9 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     s().overflow = false;
     let azul = col(0.12, 0.50, 1.0, 1.0);
     match *TRAY_DROP.get() {
-        Some(TrayDrop::Insert { bar: alvo, icon, before }) if alvo == bar => {
+        Some(TrayDrop::Insert { bar: alvo, item, before }) if alvo == bar => {
             let b = bs();
-            if let Some(h) = b.hits.iter().find(|h| h.kind == Kind::Tray && b.tray_ids.get(&(h.index as usize)) == Some(&icon)) {
+            if let Some(h) = b.hits.iter().find(|h| status_item(b, h) == Some(item)) {
                 let marca = if before { h.r.left + 1.0 } else { h.r.right - 1.0 };
                 br.SetColor(&azul);
                 rt.DrawLine(pt(marca, 4.0), pt(marca, hh - 4.0), &br, 2.0, None);
@@ -2688,6 +2772,44 @@ fn with_menu_at<T>(hit: i32, show: impl FnOnce(HWND, POINT) -> T) -> T {
     result
 }
 
+// A barra não ativa. Se o Windows negar a transferência de permissão de
+// primeiro plano, usa a mesma janela que recebe o foco dos menus da barra.
+pub fn allow_tray_foreground(pid: u32) {
+    unsafe {
+        if pid == 0 || AllowSetForegroundWindow(pid).is_ok() {
+            return;
+        }
+        let owner = s().owner;
+        if !owner.0.is_null() && !IsWindowVisible(owner).as_bool() {
+            let _ = ShowWindow(owner, SW_SHOWNA);
+            let _ = SetForegroundWindow(owner);
+            let _ = AllowSetForegroundWindow(pid);
+            let _ = ShowWindow(owner, SW_HIDE);
+        }
+    }
+}
+
+pub fn tray_icon_rect(icon: &TrayIcon) -> Option<RECT> {
+    let item = StatusItem::Tray(TrayIdentity::of(icon));
+    for bar in std::iter::once(cur()).chain(std::iter::once(s().bar)).chain(s().extras.clone()) {
+        let Some(b) = s().state.get(&(bar.0 as isize)) else { continue };
+        let Some(hit) = b.hits.iter().find(|h| status_item(b, h) == Some(item)) else { continue };
+        unsafe {
+            let mut r = RECT::default();
+            if IsWindowVisible(bar).as_bool() && GetWindowRect(bar, &mut r).is_ok() {
+                let sc = ui::scale(bar);
+                return Some(RECT {
+                    left: r.left + (hit.r.left * sc).round() as i32,
+                    top: r.top + (hit.r.top * sc).round() as i32,
+                    right: r.left + (hit.r.right * sc).round() as i32,
+                    bottom: r.top + (hit.r.bottom * sc).round() as i32,
+                });
+            }
+        }
+    }
+    None
+}
+
 fn tray_available(t: &TrayIcon) -> bool {
     !t.hidden && !t.icon.0.is_null() && !tray::is_privacy(t) && unsafe { IsWindow(t.hwnd).as_bool() }
 }
@@ -2722,8 +2844,105 @@ impl TrayIdentity {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+enum StatusItem {
+    Native(Kind),
+    Tray(TrayIdentity),
+}
+
+fn status_key(kind: Kind) -> Option<&'static str> {
+    Some(match kind {
+        Kind::Net => "wifi",
+        Kind::Spot => "spotlight",
+        Kind::Cc => "control-center",
+        Kind::Clock => "clock",
+        Kind::Desktop => "desktop",
+        Kind::Letra => "lyrics",
+        Kind::Batt => "battery",
+        Kind::Sound => "sound",
+        Kind::Bt => "bluetooth",
+        Kind::Input => "keyboard",
+        Kind::Siri => "siri",
+        Kind::Capture => "capture",
+        Kind::Stats(tab) => INDICADORES.iter().find(|i| i.3 == tab)?.1,
+        _ => return None,
+    })
+}
+
+fn status_item(b: &BarState, h: &Hit) -> Option<StatusItem> {
+    if h.kind == Kind::Tray {
+        Some(StatusItem::Tray(*b.tray_ids.get(&(h.index as usize))?))
+    } else {
+        status_key(h.kind).map(|_| StatusItem::Native(h.kind))
+    }
+}
+
+fn status_key_for_hit(h: &Hit, tray_keys: &[(String, String)]) -> Option<String> {
+    if h.kind == Kind::Tray {
+        Some(format!("tray:{}", tray_keys.get(h.index as usize)?.1))
+    } else {
+        status_key(h.kind).map(str::to_owned)
+    }
+}
+
+fn status_order() -> Vec<String> {
+    shell::setting("barra_ordem_status", "").split('|').filter(|key| !key.is_empty())
+        .map(str::to_owned).collect()
+}
+
+// Itens sem posição salva conservam seu lugar padrão até o próximo arrasto.
+fn status_layout_order(default: &[String], saved: &[String]) -> Vec<String> {
+    let mut conhecidos = saved.iter().filter(|key| default.contains(key));
+    default.iter().map(|key| {
+        if saved.contains(key) {
+            conhecidos.next().cloned().unwrap_or_else(|| key.clone())
+        } else {
+            key.clone()
+        }
+    }).collect()
+}
+
+fn status_positions(b: &BarState, tray_keys: &[(String, String)], saved: &[String]) -> HashMap<usize, f32> {
+    let mut posicoes = HashMap::new();
+    if saved.is_empty() {
+        return posicoes;
+    }
+    let mut items: Vec<_> = b.hits.iter().enumerate().filter_map(|(i, h)| {
+        status_key_for_hit(h, tray_keys).map(|key| (key, i, h.r))
+    }).collect();
+    items.sort_by(|a, b| a.2.left.total_cmp(&b.2.left));
+    let Some((_, _, first)) = items.first() else { return posicoes };
+    let default: Vec<_> = items.iter().map(|(key, _, _)| key.clone()).collect();
+    let mut esquerda = first.left;
+    for key in status_layout_order(&default, saved) {
+        if let Some((_, index, rect)) = items.iter().find(|(k, _, _)| k == &key) {
+            posicoes.insert(*index, esquerda);
+            esquerda += rect.right - rect.left;
+        }
+    }
+    posicoes
+}
+
+fn status_save_order(reordered: &[String]) {
+    let mut salvos = status_order();
+    for key in reordered {
+        if !salvos.contains(key) {
+            salvos.push(key.clone());
+        }
+    }
+    let mut ordered = reordered.iter();
+    for key in &mut salvos {
+        if reordered.contains(key) {
+            if let Some(next) = ordered.next() {
+                *key = next.clone();
+            }
+        }
+    }
+    shell::set_setting("barra_ordem_status", &salvos.join("|"));
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum TrayDrop {
-    Insert { bar: HWND, icon: TrayIdentity, before: bool },
+    Insert { bar: HWND, item: StatusItem, before: bool },
     Pin(HWND),
     Hide { bar: HWND, button: Kind },
     Drawer,
@@ -2731,7 +2950,7 @@ enum TrayDrop {
 
 struct TrayPress {
     bar: HWND,
-    icon: TrayIdentity,
+    item: StatusItem,
     start: POINT,
     dragging: bool,
     control: bool,
@@ -2769,41 +2988,57 @@ fn tray_bar_press(bar: HWND, p: POINT) -> bool {
     })
 }
 
-fn tray_drop_at(p: POINT, from_drawer: bool, control: bool) -> Option<TrayDrop> {
-    if !from_drawer && !control && ctxmenu::draggable_panel_rect().is_some_and(|r| unsafe { PtInRect(&r, p).as_bool() }) {
+fn tray_drop_at(p: POINT, from_drawer: bool, can_hide: bool) -> Option<TrayDrop> {
+    if can_hide && ctxmenu::draggable_panel_rect().is_some_and(|r| unsafe { PtInRect(&r, p).as_bool() }) {
         return Some(TrayDrop::Drawer);
     }
     for bar in std::iter::once(s().bar).chain(s().extras.clone()) {
         let Some(p) = tray_bar_point(bar, p) else { continue };
         let b = s().state.get(&(bar.0 as isize))?;
         let hit = b.hits.iter().find(|h| tray_hit(h, p));
-        return match hit.map(|h| h.kind) {
-            Some(Kind::Tray) => {
-                let h = hit.unwrap();
-                let icon = *b.tray_ids.get(&(h.index as usize))?;
-                Some(TrayDrop::Insert { bar, icon, before: p.x < (h.r.left + h.r.right) / 2.0 })
+        if let Some(h) = hit {
+            if h.kind == Kind::More {
+                return can_hide.then_some(TrayDrop::Hide { bar, button: Kind::More });
             }
-            Some(button @ (Kind::More | Kind::Cc)) if !from_drawer && !control => Some(TrayDrop::Hide { bar, button }),
-            Some(Kind::More | Kind::Cc) => None,
-            _ if from_drawer => Some(TrayDrop::Pin(bar)),
-            _ => None,
-        };
+            if let Some(item) = status_item(b, h) {
+                return Some(TrayDrop::Insert { bar, item, before: p.x < (h.r.left + h.r.right) / 2.0 });
+            }
+        }
+        // A folga de cada lado aceita a inserção nas pontas.
+        if hit.is_none() {
+            let nearest = b.hits.iter().filter_map(|h| {
+                status_item(b, h).map(|item| {
+                    let before = p.x < h.r.left;
+                    let distance = if before { h.r.left - p.x } else { p.x - h.r.right };
+                    (distance, item, before)
+                })
+            }).min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((distance, item, before)) = nearest {
+                if distance <= pad() + 2.0 {
+                    return Some(TrayDrop::Insert { bar, item, before });
+                }
+            }
+        }
+        return from_drawer.then_some(TrayDrop::Pin(bar));
     }
     None
 }
 
-fn tray_move_order(ordem: &mut Vec<usize>, origem: usize, alvo: usize, antes: bool) -> bool {
+fn tray_move_order<T: PartialEq>(ordem: &mut Vec<T>, origem: T, alvo: T, antes: bool) -> bool {
     if origem == alvo {
         return false;
     }
-    let Some(origem_pos) = ordem.iter().position(|&i| i == origem) else { return false };
-    let Some(alvo_pos) = ordem.iter().position(|&i| i == alvo) else { return false };
-    let pos = alvo_pos + usize::from(!antes) - usize::from(origem_pos < alvo_pos);
-    if pos == origem_pos {
-        return false;
+    let Some(alvo_pos) = ordem.iter().position(|i| i == &alvo) else { return false };
+    if let Some(origem_pos) = ordem.iter().position(|i| i == &origem) {
+        let pos = alvo_pos + usize::from(!antes) - usize::from(origem_pos < alvo_pos);
+        if pos == origem_pos {
+            return false;
+        }
+        ordem.remove(origem_pos);
+        ordem.insert(pos, origem);
+    } else {
+        ordem.insert(alvo_pos + usize::from(!antes), origem);
     }
-    ordem.remove(origem_pos);
-    ordem.insert(pos, origem);
     true
 }
 
@@ -2823,10 +3058,27 @@ mod tests_tray_drag {
     }
 
     #[test]
+    fn ordem_mista_reposiciona_areas_de_larguras_diferentes() {
+        let bar = BarState {
+            hits: vec![
+                Hit { kind: Kind::Cc, index: 0, r: rf(140.0, 0.0, 180.0, 30.0) },
+                Hit { kind: Kind::Spot, index: 0, r: rf(110.0, 0.0, 140.0, 30.0) },
+                Hit { kind: Kind::Capture, index: 0, r: rf(60.0, 0.0, 110.0, 30.0) },
+                Hit { kind: Kind::Tray, index: 0, r: rf(20.0, 0.0, 60.0, 30.0) },
+            ],
+            ..Default::default()
+        };
+        let tray = [("app".to_owned(), "app".to_owned())];
+        let saved = ["control-center", "capture", "sound", "tray:app"].map(str::to_owned);
+        let x = status_positions(&bar, &tray, &saved);
+        assert_eq!([x[&0], x[&1], x[&2], x[&3]], [20.0, 110.0, 60.0, 140.0]);
+    }
+
+    #[test]
     #[ignore = "fixture isolada cria janelas Win32 fora da área de trabalho"]
     fn bandeja_soltar_move_fixa_e_oculta_em_duas_barras() {
         shell::set_foto();
-        shell::settings_foto(&[("barra_icones", ""), ("barra_icones_todos", "1"), ("barra_icones_ocultos", ""), ("barra_icones_ordem", "")]);
+        shell::settings_foto(&[("barra_icones", ""), ("barra_icones_todos", "1"), ("barra_icones_ocultos", ""), ("barra_icones_ordem", ""), ("barra_ordem_status", "")]);
         unsafe {
             let criar = |x| CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!(""),
@@ -2855,20 +3107,23 @@ mod tests_tray_drag {
                 POINT { x: r.left + (x * dpi).round() as i32, y: r.top + (y * dpi).round() as i32 }
             };
             let gaveta = pt_barra(esquerda, 45.0, 10.0);
-            assert!(tray_drop_at(gaveta, false, true).is_none());
-            let ocultar = tray_drop_at(gaveta, false, false).unwrap();
+            assert!(tray_drop_at(gaveta, false, false).is_none());
+            let ocultar = tray_drop_at(gaveta, false, true).unwrap();
             assert!(matches!(ocultar, TrayDrop::Hide { bar, button: Kind::More } if bar == esquerda));
-            tray_apply_drop(&icons, 1, ocultar, false);
+            let item = StatusItem::Tray(TrayIdentity::of(&icons[1]));
+            tray_apply_drop(&icons, item, ocultar, false);
             assert!(!is_shown(&icons[1]));
             assert!(tray_drop_at(pt_barra(direita, 80.0, 60.0), true, false).is_none());
             let inserir = tray_drop_at(pt_barra(direita, 80.0, 10.0), true, false).unwrap();
             assert!(matches!(inserir, TrayDrop::Insert { bar, before: true, .. } if bar == direita));
-            tray_apply_drop(&icons, 1, inserir, true);
+            tray_apply_drop(&icons, item, inserir, true);
             assert!(is_shown(&icons[1]));
-            assert_eq!(crate::barraicones::ordered_visible(&icons), [1, 0, 2]);
+            let keys = crate::barraicones::order_keys(&icons);
+            let keys: Vec<_> = keys.iter().map(|(_, key)| format!("tray:{key}")).collect();
+            assert_eq!(status_order(), [keys[1].clone(), keys[0].clone()]);
             let mover = tray_drop_at(pt_barra(direita, 104.0, 10.0), false, false).unwrap();
-            tray_apply_drop(&icons, 1, mover, false);
-            assert_eq!(crate::barraicones::ordered_visible(&icons), [0, 1, 2]);
+            tray_apply_drop(&icons, item, mover, false);
+            assert_eq!(status_order(), [keys[0].clone(), keys[1].clone()]);
             assert!(ui::init());
             tray_show_ghost(&icons[1], gaveta, true);
             let ghost = TRAY_GHOST.get().as_ref().unwrap().hwnd;
@@ -2895,28 +3150,49 @@ mod tests_tray_drag {
     }
 }
 
-fn tray_apply_drop(icons: &[TrayIcon], index: usize, target: TrayDrop, from_drawer: bool) {
-    let icon = &icons[index];
+fn tray_apply_drop(icons: &[TrayIcon], item: StatusItem, target: TrayDrop, from_drawer: bool) {
+    let icon = match item {
+        StatusItem::Tray(id) => {
+            let Some(index) = id.index(icons) else { return };
+            Some(&icons[index])
+        }
+        StatusItem::Native(_) => None,
+    };
     match target {
         TrayDrop::Drawer | TrayDrop::Hide { .. } => {
-            set_shown(icon, false);
-            if ctxmenu::draggable_panel_rect().is_some() {
-                ctxmenu::close();
+            if let Some(icon) = icon {
+                set_shown(icon, false);
+                if ctxmenu::draggable_panel_rect().is_some() {
+                    ctxmenu::close();
+                }
             }
         }
         TrayDrop::Pin(_) => {
-            if !is_shown(icon) {
+            if let Some(icon) = icon.filter(|icon| !is_shown(icon)) {
                 set_shown(icon, true);
             }
         }
-        TrayDrop::Insert { icon: destino, before, .. } => {
-            let Some(alvo) = destino.index(icons) else { return };
-            if from_drawer && !is_shown(icon) {
-                set_shown(icon, true);
+        TrayDrop::Insert { bar, item: dest, before } => {
+            let chaves = crate::barraicones::order_keys(icons);
+            let key = |item: StatusItem| match item {
+                StatusItem::Native(kind) => status_key(kind).map(str::to_owned),
+                StatusItem::Tray(id) => id.index(icons).map(|index| format!("tray:{}", chaves[index].1)),
+            };
+            let (Some(source), Some(dest)) = (key(item), key(dest)) else { return };
+            let Some(b) = s().state.get(&(bar.0 as isize)) else { return };
+            // Índices da bandeja podem mudar entre a pintura e o release.
+            let mut visiveis: Vec<_> = b.hits.iter().filter_map(|h| {
+                key(status_item(b, h)?).map(|key| (h.r.left, key))
+            }).collect();
+            visiveis.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut ordem: Vec<_> = visiveis.into_iter().map(|(_, key)| key).collect();
+            if from_drawer {
+                if let Some(icon) = icon.filter(|icon| !is_shown(icon)) {
+                    set_shown(icon, true);
+                }
             }
-            let mut ordem = crate::barraicones::ordered_visible(icons);
-            if tray_move_order(&mut ordem, index, alvo, before) {
-                crate::barraicones::save_order(icons, &ordem);
+            if tray_move_order(&mut ordem, source, dest, before) {
+                status_save_order(&ordem);
             }
         }
     }
@@ -2965,15 +3241,17 @@ unsafe fn tray_show_ghost(icon: &TrayIcon, p: POINT, valid: bool) {
     }
 }
 
-fn tray_update_drag(icon: &TrayIcon, p: POINT, from_drawer: bool, control: bool) {
-    let alvo = tray_drop_at(p, from_drawer, control);
+fn tray_update_drag(icon: Option<&TrayIcon>, p: POINT, from_drawer: bool, can_hide: bool) {
+    let alvo = tray_drop_at(p, from_drawer, can_hide);
     if *TRAY_DROP.get() != alvo {
         *TRAY_DROP.get() = alvo;
         ctxmenu::highlight_draggable_panel(alvo == Some(TrayDrop::Drawer));
         render_all();
     }
     unsafe {
-        tray_show_ghost(icon, p, alvo.is_some());
+        if let Some(icon) = icon {
+            tray_show_ghost(icon, p, alvo.is_some());
+        }
         SetCursor(LoadCursorW(None, if alvo.is_some() { IDC_SIZEALL } else { IDC_NO }).unwrap_or_default());
     }
 }
@@ -2992,18 +3270,16 @@ fn tray_drawer_move(id: i32, p: POINT) {
     if let Some(original) = DRAWER_ROWS.get().get((id - 1) as usize).cloned() {
         let icons = tray::icons();
         if let Some(i) = tray_current_row(&original, &icons) {
-            tray_update_drag(&icons[i], p, true, false);
+            tray_update_drag(Some(&icons[i]), p, true, false);
         }
     }
 }
 
-unsafe fn tray_press_start(bar: HWND, p: Ponto) -> bool {
+unsafe fn tray_press_start(bar: HWND, p: Ponto, mut start: POINT) -> bool {
     let b = bs();
-    let Some(hit) = b.hits.iter().find(|h| h.kind == Kind::Tray && tray_hit(h, p)) else { return false };
-    let Some(&icon) = b.tray_ids.get(&(hit.index as usize)) else { return false };
-    let mut start = POINT::default();
-    let _ = GetCursorPos(&mut start);
-    *TRAY_PRESS.get() = Some(TrayPress { bar, icon, start, dragging: false, control: GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 });
+    let Some(item) = b.hits.iter().find(|h| tray_hit(h, p)).and_then(|h| status_item(b, h)) else { return false };
+    let _ = ClientToScreen(bar, &mut start);
+    *TRAY_PRESS.get() = Some(TrayPress { bar, item, start, dragging: false, control: GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 });
     SetCapture(bar);
     SetTimer(bar, TIMER_TRAY_DRAG, 30, None);
     true
@@ -3020,16 +3296,21 @@ unsafe fn tray_press_move(bar: HWND, p: POINT) {
         press.dragging = true;
     }
     if press.dragging {
-        let icon = press.icon;
+        let item = press.item;
         let control = press.control;
         if novo {
             render_all();
         }
-        let icons = tray::icons();
-        if let Some(i) = icon.index(&icons) {
-            tray_update_drag(&icons[i], p, false, control);
-        } else {
-            tray_press_finish(bar, None);
+        match item {
+            StatusItem::Tray(id) => {
+                let icons = tray::icons();
+                if let Some(i) = id.index(&icons) {
+                    tray_update_drag(Some(&icons[i]), p, false, !control);
+                } else {
+                    tray_press_finish(bar, None);
+                }
+            }
+            StatusItem::Native(_) => tray_update_drag(None, p, false, false),
         }
     }
 }
@@ -3045,20 +3326,17 @@ unsafe fn tray_press_finish(bar: HWND, soltar: Option<POINT>) {
         let _ = ReleaseCapture();
     }
     if press.dragging {
-        tray_clear_drag();
-    }
-    let Some(p) = soltar else { return };
-    let icons = tray::icons();
-    let Some(i) = press.icon.index(&icons) else { return };
-    if press.dragging {
-        if let Some(alvo) = tray_drop_at(p, false, press.control) {
-            tray_apply_drop(&icons, i, alvo, false);
-            render_all();
+        let can_hide = matches!(press.item, StatusItem::Tray(_)) && !press.control;
+        if let Some(alvo) = soltar.and_then(|p| tray_drop_at(p, false, can_hide)) {
+            tray_apply_drop(&tray::icons(), press.item, alvo, false);
         }
-    } else if !press.control {
-        let Some(local) = tray_bar_point(bar, p) else { return };
+        tray_clear_drag();
+    } else if let Some(local) = soltar.and_then(|p| tray_bar_point(bar, p)) {
+        if press.control && matches!(press.item, StatusItem::Tray(_)) {
+            return;
+        }
         let mesmo = s().state.get(&(bar.0 as isize)).is_some_and(|b| {
-            b.hits.iter().any(|h| h.kind == Kind::Tray && b.tray_ids.get(&(h.index as usize)) == Some(&press.icon) && tray_hit(h, local))
+            b.hits.iter().any(|h| status_item(b, h) == Some(press.item) && tray_hit(h, local))
         });
         if mesmo {
             if ctxmenu::draggable_panel_rect().is_some() {
@@ -3104,7 +3382,7 @@ fn open_tray_drawer(hit: i32) {
         Context(_, p) => tray::click(index, WM_RBUTTONUP, p),
         Drop(_, p) => {
             if let Some(alvo) = tray_drop_at(p, true, false) {
-                tray_apply_drop(&icons, index, alvo, true);
+                tray_apply_drop(&icons, StatusItem::Tray(TrayIdentity::of(&icons[index])), alvo, true);
                 render_all();
             }
         }
@@ -3296,7 +3574,10 @@ fn click(p: Ponto, right: bool) {
     let achado = bs().hits.iter().position(|h| p.x >= h.r.left && p.x < h.r.right);
     // PR #552 (Enesuygurs): clicar na barra fecha os painéis abertos pelos outros botões (Som, Central de Controle,
     // Notificações): a barra não ativa, então eles não percebiam o clique. O botão do próprio painel continua alternando
-    let tipo = achado.map(|i| bs().hits[i].kind);
+    let selecionado = achado.map(|i| bs().hits[i]);
+    let tipo = selecionado.map(|h| h.kind);
+    let tray_id = selecionado.filter(|h| h.kind == Kind::Tray)
+        .and_then(|h| bs().tray_ids.get(&(h.index as usize)).copied());
     if tipo != Some(Kind::Sound) && som::is_open() {
         som::toggle(RECT::default());
     }
@@ -3308,12 +3589,12 @@ fn click(p: Ponto, right: bool) {
     }
     let Some(hit) = achado else { return };
     let hit = hit as i32;
-    if !right && hit == s().closed_hit && unsafe { GetTickCount() }.wrapping_sub(s().closed_hit_at) < 400 {
+    if !right && tipo != Some(Kind::Tray) && hit == s().closed_hit && unsafe { GetTickCount() }.wrapping_sub(s().closed_hit_at) < 400 {
         s().closed_hit = -1; // clique no mesmo título: só fechou
         return;
     }
     s().closed_hit = -1;
-    let h = bs().hits[hit as usize];
+    let h = selecionado.unwrap();
     let sc = ui::scale(cur());
     let mut wr = RECT::default();
     unsafe {
@@ -3374,8 +3655,12 @@ fn click(p: Ponto, right: bool) {
         },
         Kind::Tray => {
             let icons = tray::icons();
-            if let Some(i) = bs().tray_ids.get(&(h.index as usize)).and_then(|id| id.index(&icons)) {
-                tray::click(i, if right { WM_RBUTTONUP } else { WM_LBUTTONUP }, spt);
+            if let Some(i) = tray_id.and_then(|id| id.index(&icons)) {
+                let click_point = POINT {
+                    x: wr.left + (p.x * sc).round() as i32,
+                    y: wr.top + (p.y * sc).round() as i32,
+                };
+                tray::click(i, if right { WM_RBUTTONUP } else { WM_LBUTTONUP }, click_point);
             }
         }
         Kind::More if !right => open_tray_drawer(hit),
@@ -3824,7 +4109,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             let keep = s().cur;
             s().cur = h; // os menus abrem embaixo da barra clicada (no monitor dela)
             let p = lp_dip(h, l);
-            if m == WM_LBUTTONDOWN && tray_press_start(h, p) {
+            if m == WM_LBUTTONDOWN && tray_press_start(h, p, POINT { x: get_x_lparam(l), y: get_y_lparam(l) }) {
                 s().cur = keep;
                 return LRESULT(0);
             }
