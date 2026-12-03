@@ -596,15 +596,19 @@ fn hit_at(l: LPARAM) -> i32 {
     (0..files.len()).find(|&i| in_rect(&cell_rect(i), x, y)).map(|i| i as i32).unwrap_or(H_NONE)
 }
 fn open_in_finder() {
-    let finder = format!("{}\\{}", shell::dir(), comum::nomes::EXE_FINDER);
-    shell::abrir(Some("open"), &finder, if s().apps { "shell:Programs" } else { "shell:Downloads" }, "", SW_SHOWNORMAL);
+    shell::abrir_finder(if s().apps { "shell:Programs" } else { "shell:Downloads" });
 }
-fn open_file(p: &str) {
-    if !p.is_empty() && !std::path::Path::new(p).exists() {
-        log!("pilha: {p} não existe mais (apagado ou renomeado com a pilha aberta)");
+pub(super) fn open_item(p: &str, use_mac_apps: bool) {
+    if p.is_empty() {
         return;
     }
-    if !p.is_empty() && !comum::nomes::abrir_no_app_mac(p) {
+    let Ok(metadata) = std::fs::metadata(p) else {
+        log!("pilha: {p} não existe mais (apagado ou renomeado com a pilha aberta)");
+        return;
+    };
+    if metadata.is_dir() {
+        shell::abrir_finder(&format!("\"{p}\""));
+    } else if !use_mac_apps || !comum::nomes::abrir_no_app_mac(p) {
         shell::abrir(Some("open"), p, "", "", SW_SHOWNORMAL);
     }
 }
@@ -682,7 +686,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
                 i => {
                     let p = path_at(i);
                     hide(false);
-                    open_file(&p);
+                    open_item(&p, true);
                 }
             }
             LRESULT(0)
@@ -887,7 +891,7 @@ fn show_list(anchor: POINT) {
     if id == 30 {
         open_in_finder();
     } else if id >= 5000 && ((id - 5000) as usize) < files.len() {
-        open_file(&files[(id - 5000) as usize]);
+        open_item(&files[(id - 5000) as usize], true);
     }
 }
 /// botão direito em Downloads (como no Mac): ordenar, como ver o conteúdo e abrir a pasta

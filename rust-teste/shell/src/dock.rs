@@ -3263,7 +3263,7 @@ fn left_click(i: usize) {
                 if id == 30 {
                     open_finder("shell:Downloads");
                 } else if id >= 5000 && ((id - 5000) as usize) < files.len() {
-                    shell::abrir(Some("open"), &files[(id - 5000) as usize], "", "", SW_SHOWNORMAL);
+                    pilhas::open_item(&files[(id - 5000) as usize], false);
                 }
             }
             _ => {}
