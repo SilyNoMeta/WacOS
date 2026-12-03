@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use comum::app2d::{self, d2d, dw};
+use comum::atualizacao::{Conferencia, Estado};
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Graphics::Direct2D::Common::*;
@@ -20,8 +21,6 @@ use comum::windows::Win32::Graphics::Dwm::*;
 use comum::windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use comum::windows::Win32::Graphics::Gdi::*;
 use comum::windows::Win32::Graphics::Imaging::*;
-use comum::windows::Win32::Networking::WinHttp::*;
-use comum::windows::Win32::Security::Cryptography::*;
 use comum::windows::Win32::Storage::FileSystem::*;
 use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::Diagnostics::ToolHelp::*;
@@ -638,7 +637,7 @@ fn register_uninstall() {
     reg_set_str(hk, UNINST_KEY, Some("Publisher"), "WacOS");
     reg_set_str(hk, UNINST_KEY, Some("DisplayIcon"), &format!("{setup},0"));
     reg_set_str(hk, UNINST_KEY, Some("InstallLocation"), &dest);
-    reg_set_str(hk, UNINST_KEY, Some("URLInfoAbout"), "https://github.com/renzyxx/WacOS");
+    reg_set_str(hk, UNINST_KEY, Some("URLInfoAbout"), "https://github.com/SilyNoMeta/WacOS");
     reg_set_str(hk, UNINST_KEY, Some("UninstallString"), &format!("\"{setup}\" --desinstalar"));
     reg_set_str(hk, UNINST_KEY, Some("ModifyPath"), &format!("\"{setup}\""));
     reg_set_dword(hk, UNINST_KEY, "NoRepair", 1);
@@ -648,14 +647,29 @@ fn register_uninstall() {
     reg_set_dword(hk, UNINST_KEY, "EstimatedSize", (total / 1024) as u32);
 }
 
+fn build_number(version: &str) -> Option<(u64, u64)> {
+    let build = version.strip_prefix("build-")?;
+    let (major, minor) = build.split_once('.').unwrap_or((build, "0"));
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+fn local_package_is_older(package: &str, installed: &str) -> bool {
+    matches!((build_number(package), build_number(installed)), (Some(package), Some(installed)) if package < installed)
+}
+
 /// o mesmo que o instalar.ps1. update = só os arquivos (o resto fica como estava)
 fn do_install(update: bool) {
     set_prog(0.02);
+    let (src, dest) = (p().src.clone(), p().dest.clone());
+    if !src.eq_ignore_ascii_case(&dest) && local_package_is_older(&version_of(&src), &version_of(&dest)) {
+        fail(&t("Este pacote é mais antigo que a versão instalada.", "This package is older than the installed version."));
+        done(false);
+        return;
+    }
     if !close_everything() {
         done(false);
         return;
     }
-    let (src, dest) = (p().src.clone(), p().dest.clone());
     mk_dirs(&dest);
     anota(&format!("{}{src} (WacOSSetup)", if update { "atualizando de " } else { "instalando de " }));
     let hk = HKEY_CURRENT_USER;
@@ -1102,297 +1116,90 @@ fn do_uninstall() {
     done(true);
 }
 
-// ============================================================ GitHub (versão nova)
+// ============================================================ Atualização pelo fork
+const FORK_RELEASES: &str = "https://github.com/SilyNoMeta/WacOS/releases";
+const UPDATER_MARKER: &str = "# WACOS_FORK_UPDATER_V1";
+
 #[derive(Default, Clone)]
 struct Release {
     tag: String,
     date: String,
-    url: String,
-    sha: String,
     notes: Vec<String>,
-    size: u64,
+    current: bool,
 }
-static REL: Mutex<Option<(Release, String)>> = Mutex::new(None); // (release, erro)
+static REL: Mutex<Option<(Release, String)>> = Mutex::new(None);
 fn rel() -> (Release, String) {
     REL.lock().unwrap().clone().unwrap_or_default()
 }
-static HTTP_CODE: AtomicU32 = AtomicU32::new(0);
-/// GET por HTTPS; com out_file grava no disco e devolve "ok" só se chegou inteiro
-fn http_get(host: &str, path: &str, accept: &str, out_file: Option<&str>, prog_: &dyn Fn(u64, u64)) -> Vec<u8> {
-    let mut body = Vec::new();
-    HTTP_CODE.store(0, Ordering::SeqCst);
-    unsafe {
-        let s = WinHttpOpen(w!("WacOS-Setup/1.0"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
-        if s.is_null() {
-            return body;
-        }
-        let _ = WinHttpSetTimeouts(s, 10000, 10000, 30000, 60000);
-        let hz = wz(host);
-        let c = WinHttpConnect(s, pc(&hz), INTERNET_DEFAULT_HTTPS_PORT, 0);
-        let pz = wz(path);
-        let r = if c.is_null() { std::ptr::null_mut() } else { WinHttpOpenRequest(c, w!("GET"), pc(&pz), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE) };
-        let hdr = w(&format!("Accept: {accept}"));
-        if !r.is_null() && WinHttpSendRequest(r, Some(&hdr), None, 0, 0, 0).is_ok() && WinHttpReceiveResponse(r, std::ptr::null_mut()).is_ok() {
-            let mut code = 0u32;
-            let mut sz = 4u32;
-            let _ = WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut code as *mut _ as *mut c_void), &mut sz, std::ptr::null_mut());
-            HTTP_CODE.store(code, Ordering::SeqCst);
-            let mut len = [0u16; 32];
-            let mut ln = 64u32;
-            let total: u64 = if WinHttpQueryHeaders(r, WINHTTP_QUERY_CONTENT_LENGTH, PCWSTR::null(), Some(len.as_mut_ptr() as *mut c_void), &mut ln, std::ptr::null_mut()).is_ok() {
-                from_w(&len[..(ln / 2) as usize]).trim().parse().unwrap_or(0)
-            } else {
-                0
-            };
-            if code == 200 {
-                use std::io::Write;
-                let mut f = match out_file {
-                    Some(o) => match std::fs::File::create(o) {
-                        Ok(f) => Some(f),
-                        Err(_) => {
-                            let _ = WinHttpCloseHandle(r);
-                            let _ = WinHttpCloseHandle(c);
-                            let _ = WinHttpCloseHandle(s);
-                            return body;
-                        }
-                    },
-                    None => None,
-                };
-                let mut buf = vec![0u8; 1 << 16];
-                let mut got = 0u64;
-                let mut escreveu = true;
-                loop {
-                    let mut n = 0u32;
-                    if WinHttpReadData(r, buf.as_mut_ptr() as *mut c_void, buf.len() as u32, &mut n).is_err() || n == 0 {
-                        break;
-                    }
-                    match &mut f {
-                        Some(f) => {
-                            if f.write_all(&buf[..n as usize]).is_err() {
-                                escreveu = false;
-                                break;
-                            }
-                        }
-                        None => body.extend_from_slice(&buf[..n as usize]),
-                    }
-                    got += n as u64;
-                    prog_(got, total);
-                }
-                if let Some(o) = out_file {
-                    drop(f);
-                    // conexão que caiu no meio: só vale inteiro (o tamanho do Content-Length) e gravado
-                    if escreveu && (total == 0 || got == total) {
-                        body = b"ok".to_vec();
-                    } else {
-                        let _ = std::fs::remove_file(o);
-                    }
-                }
-            }
-        }
-        if !r.is_null() {
-            let _ = WinHttpCloseHandle(r);
-        }
-        if !c.is_null() {
-            let _ = WinHttpCloseHandle(c);
-        }
-        let _ = WinHttpCloseHandle(s);
+
+fn run_updater(dest: &str, mode: &str, expected: &str) -> (u32, String) {
+    let script = format!("{dest}\\tools\\atualizar-github.ps1");
+    if !comum::edicao::ATUALIZA_PELO_GITHUB || !read_text(&script).lines().any(|line| line.trim() == UPDATER_MARKER) {
+        return (u32::MAX, String::new());
     }
-    body
-}
-fn json_str(j: &str, key: &str, from: usize) -> Option<(String, usize)> {
-    let pk = j[from..].find(&format!("\"{key}\""))? + from;
-    let p_ = j[pk..].find(':')? + pk;
-    let q = j[p_..].find('"')? + p_;
-    let mut out = String::new();
-    let b: Vec<char> = j[q + 1..].chars().collect();
-    let mut i = 0;
-    while i < b.len() && b[i] != '"' {
-        if b[i] == '\\' && i + 1 < b.len() {
-            i += 1;
-            match b[i] {
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'u' if i + 4 < b.len() => {
-                    let hx: String = b[i + 1..i + 5].iter().collect();
-                    if let Some(c) = u32::from_str_radix(&hx, 16).ok().and_then(char::from_u32) {
-                        if c != '\u{FEFF}' {
-                            out.push(c);
-                        }
-                    }
-                    i += 4;
-                }
-                c => out.push(c),
-            }
-        } else {
-            out.push(b[i]);
-        }
-        i += 1;
+    let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let dir = std::env::temp_dir().join(format!("wacos-setup-{}-{id}", std::process::id()));
+    if std::fs::create_dir(&dir).is_err() {
+        return (u32::MAX, String::new());
     }
-    Some((out.trim_start_matches('\u{FEFF}').to_string(), q))
+    let out = dir.join("atualizacao.txt");
+    let bin = format!("{dest}\\bin");
+    let powershell = format!("{}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", env("WINDIR"));
+    let expected_arg = if expected.is_empty() { String::new() } else { format!("-VersaoEsperada \"{expected}\"") };
+    let args = format!("-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{script}\" {mode} {expected_arg} -Bin \"{bin}\" -Saida \"{}\"", out.display());
+    let code = run_wait(&powershell, &args, INFINITE, true);
+    let response = read_text(&out.to_string_lossy());
+    let _ = std::fs::remove_file(out);
+    let _ = std::fs::remove_dir(dir);
+    (code, response)
 }
-/// sem a API (limite de 60 por hora por IP): a página pública da release tem o mesmo
-fn check_github_pagina() -> Option<Release> {
-    let pg = String::from_utf8_lossy(&http_get("github.com", "/renzyxx/WacOS/releases/latest", "text/html", None, &|_, _| {})).to_string();
-    let ea = "/renzyxx/WacOS/releases/expanded_assets/";
-    let i = pg.find(ea)? + ea.len();
-    let e = pg[i..].find(['"', '\'', '?', '#'])? + i;
-    let tag = pg[i..e].to_string();
-    let as_ = String::from_utf8_lossy(&http_get("github.com", &format!("{ea}{tag}"), "text/html", None, &|_, _| {})).to_string();
-    let dl = format!("/renzyxx/WacOS/releases/download/{tag}/");
-    let mut from = 0;
-    while let Some(q) = as_[from..].find(&dl).map(|x| x + from) {
-        let qe = as_[q..].find('"')? + q;
-        let href = &as_[q..qe];
-        from = q + 1;
-        if !href.ends_with(".zip") {
-            continue;
-        }
-        let mut r = Release { tag: tag.clone(), url: format!("https://github.com{href}"), ..Default::default() };
-        if let Some(h) = as_[qe..].find("sha256:").map(|x| x + qe) {
-            if h + 71 <= as_.len() {
-                r.sha = as_[h + 7..h + 71].to_lowercase();
-            }
-        }
-        if !r.sha.chars().all(|c| c.is_ascii_hexdigit()) {
-            r.sha.clear();
-        }
-        return Some(r);
-    }
-    None
-}
+
 fn check_github() {
-    if !comum::edicao::ATUALIZA_PELO_GITHUB {
-        // edição em Rust: as releases do GitHub são do C++; instala só do pacote local (build-rust.ps1)
-        return;
-    }
-    let j = String::from_utf8_lossy(&http_get("api.github.com", "/repos/renzyxx/WacOS/releases/latest", "application/vnd.github+json", None, &|_, _| {})).to_string();
-    let mut r = Release::default();
-    let mut err = String::new();
-    if j.is_empty() {
-        let api = HTTP_CODE.load(Ordering::SeqCst);
-        match check_github_pagina() {
-            Some(x) => r = x,
-            None => {
-                err = if api > 0 { cf!(t("O GitHub recusou a consulta (HTTP %lu). Tente de novo em alguns minutos.", "GitHub refused the request (HTTP %lu). Try again in a few minutes."), api as i32) } else { t("Não deu para falar com o GitHub. Confira a internet e tente de novo.", "Couldn't reach GitHub. Check your connection and try again.") };
-            }
+    let (code, response) = run_updater(&p().dest, "-Verificar", "");
+    let mut check = Conferencia::default();
+    check.parse(&response);
+    let mut release = Release::default();
+    let err = match check.fork {
+        Estado::Disponivel if code == 0 && check.instalavel() => {
+            release.tag = check.novo;
+            release.date = check.data;
+            release.notes = check.mudancas.into_iter().filter(|line| !line.trim().is_empty()).take(8).collect();
+            String::new()
         }
-        *REL.lock().unwrap() = Some((r, err));
-        return;
-    }
-    r.tag = json_str(&j, "tag_name", 0).map(|x| x.0).unwrap_or_default();
-    let d = json_str(&j, "published_at", 0).map(|x| x.0).unwrap_or_default();
-    if d.len() >= 10 {
-        r.date = format!("{}/{}/{}", &d[8..10], &d[5..7], &d[0..4]);
-    }
-    for l in lines(&json_str(&j, "body", 0).map(|x| x.0).unwrap_or_default()) {
-        let tt = l.trim().trim_start_matches(['-', '*', ' ']).to_string();
-        if !tt.is_empty() && r.notes.len() < 8 {
-            r.notes.push(tt);
+        Estado::Atual if code == 0 => {
+            release.current = true;
+            String::new()
         }
-    }
-    let mut p_ = j.find("\"assets\"").unwrap_or(j.len());
-    while p_ < j.len() {
-        let Some((url, at)) = json_str(&j, "browser_download_url", p_) else { break };
-        if url.to_lowercase().ends_with(".zip") {
-            r.url = url;
-            let obj = j[..at].rfind('{').unwrap_or(0);
-            if let Some((dg, _)) = json_str(&j, "digest", obj) {
-                if let Some(s) = dg.strip_prefix("sha256:") {
-                    r.sha = s.to_lowercase();
-                }
-            }
-            if let Some(sp) = j[obj..].find("\"size\"").map(|x| x + obj) {
-                let num: String = j[sp + 6..].chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
-                r.size = num.parse().unwrap_or(0);
-            }
-            break;
-        }
-        p_ = at + 1;
-    }
-    if r.tag.is_empty() || r.url.is_empty() {
-        err = t("A versão mais nova no GitHub não tem o pacote .zip.", "The latest release on GitHub has no .zip package.");
-    }
-    *REL.lock().unwrap() = Some((r, err));
+        Estado::SemVersao if code == 0 => String::new(),
+        _ if !comum::edicao::ATUALIZA_PELO_GITHUB => t("Para atualizar esta edição, use um pacote local.", "Use a local package to update this edition."),
+        _ if response.is_empty() => t("O atualizador do fork não está disponível nesta instalação. Use um pacote local ou consulte as versões do fork.", "The fork updater is unavailable in this installation. Use a local package or visit the fork’s releases."),
+        _ if !check.erro.is_empty() => check.erro,
+        _ => t("Não foi possível consultar as versões do fork. Tente de novo.", "Couldn't check the fork’s releases. Try again."),
+    };
+    *REL.lock().unwrap() = Some((release, err));
 }
-fn sha256_file(path: &str) -> String {
-    unsafe {
-        let mut alg = BCRYPT_ALG_HANDLE::default();
-        if BCryptOpenAlgorithmProvider(&mut alg, BCRYPT_SHA256_ALGORITHM, PCWSTR::null(), BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0)).is_err() {
-            return String::new();
-        }
-        let mut out = String::new();
-        let mut h = BCRYPT_HASH_HANDLE::default();
-        if BCryptCreateHash(alg, &mut h, None, None, 0).is_ok() {
-            if let Ok(mut f) = std::fs::File::open(path) {
-                use std::io::Read;
-                let mut b = vec![0u8; 1 << 20];
-                while let Ok(n) = f.read(&mut b) {
-                    if n == 0 {
-                        break;
-                    }
-                    let _ = BCryptHashData(h, &b[..n], 0);
-                }
-                let mut d = [0u8; 32];
-                let _ = BCryptFinishHash(h, &mut d, 0);
-                out = d.iter().map(|x| format!("{x:02x}")).collect();
-            }
-            let _ = BCryptDestroyHash(h);
-        }
-        let _ = BCryptCloseAlgorithmProvider(alg, 0);
-        out
-    }
-}
-fn split_url(u: &str) -> (String, String) {
-    let hs = u.find("://").map(|x| x + 3).unwrap_or(0);
-    let ps = u[hs..].find('/').map(|x| x + hs).unwrap_or(u.len());
-    (u[hs..ps].to_string(), u[ps..].to_string())
-}
+
 fn do_update() {
-    set_prog(0.01);
-    let (r, _) = rel();
-    let tmp = format!("{}\\wacos-setup-{}", env("TEMP"), unsafe { comum::windows::Win32::System::SystemInformation::GetTickCount() });
-    mk_dirs(&tmp);
-    let zip = format!("{tmp}\\WacOS.zip");
-    status(&format!("{}{}…", t("Baixando ", "Downloading "), r.tag));
-    let (host, path) = split_url(&r.url);
-    let ok = http_get(&host, &path, "application/octet-stream", Some(&zip), &|got, total| {
-        if total > 0 {
-            set_prog(0.02 + 0.5 * got as f32 / total as f32);
-        }
-        status(&cf!(t("Baixando… %.0f de %.0f MB", "Downloading… %.0f of %.0f MB"), got as f64 / 1048576.0, total as f64 / 1048576.0));
-    });
-    if ok.is_empty() {
-        let code = HTTP_CODE.load(Ordering::SeqCst);
-        fail(&if code > 0 && code != 200 { cf!(t("O download falhou (HTTP %lu). Tente de novo.", "The download failed (HTTP %lu). Try again."), code as i32) } else { t("O download falhou (sem conexão com o GitHub). Tente de novo.", "The download failed (couldn't reach GitHub). Try again.") });
+    set_prog(0.05);
+    status(&t("Baixando e verificando a atualização do fork…", "Downloading and verifying the fork update…"));
+    let (release, _) = rel();
+    let expected = release.tag.as_str();
+    if expected.is_empty() || !expected.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_')) {
+        fail(&t("A versão selecionada é inválida.", "The selected release is invalid."));
         done(false);
         return;
     }
-    status(&t("Conferindo o pacote (SHA-256)…", "Checking the package (SHA-256)…"));
-    set_prog(0.54);
-    if !r.sha.is_empty() && sha256_file(&zip) != r.sha {
-        fail(&t("O arquivo baixado não bate com o publicado (SHA-256). Nada foi instalado.", "The download doesn't match the published package (SHA-256). Nothing was installed."));
+    let (code, response) = run_updater(&p().dest, "", expected);
+    if code != 0 || version_of(&p().dest) != expected {
+        let mut check = Conferencia::default();
+        check.parse(&response);
+        fail(&if check.erro.is_empty() { t("Não foi possível instalar a atualização do fork.", "Couldn't install the fork update.") } else { check.erro });
         done(false);
         return;
     }
-    status(&t("Extraindo…", "Extracting…"));
-    set_prog(0.57);
-    let out = format!("{tmp}\\pacote");
-    mk_dirs(&out);
-    run_wait(&format!("{}\\System32\\tar.exe", env("WINDIR")), &format!("-xf \"{zip}\" -C \"{out}\""), 600000, true);
-    let root = if exists(&format!("{out}\\bin\\WacOSShell.exe")) {
-        Some(out.clone())
-    } else {
-        std::fs::read_dir(&out).ok().and_then(|rd| rd.flatten().map(|e| e.path().to_string_lossy().to_string()).find(|d| exists(&format!("{d}\\bin\\WacOSShell.exe"))))
-    };
-    let Some(root) = root else {
-        fail(&t("O pacote baixado não tem os programas do WacOS.", "The downloaded package has no WacOS programs."));
-        done(false);
-        return;
-    };
-    p().src = root;
-    do_install(true); // a atualização usa o mesmo caminho da instalação, só com os arquivos
-    shell_delete(&tmp);
+    status(&t("Atualizado.", "Updated."));
+    set_prog(1.0);
+    done(true);
 }
 
 // ============================================================ interface (Direct2D, no visual do Instalador do macOS)
@@ -1784,7 +1591,7 @@ fn paint() {
             yy += 4.0;
             let novo = a().from_pkg && a().pkg_ver != a().inst_ver && !a().pkg_ver.is_empty();
             let upd = if novo { format!("{}{}", t("Atualizar para ", "Update to "), a().pkg_ver) } else { t("Procurar atualizações", "Check for updates") };
-            let upd_d = if novo { t("Troca os programas por estes, com os seus ajustes e escolhas mantidos.", "Replaces the programs with these ones; your settings and choices stay.") } else { t("Procura a versão mais nova no GitHub e instala, com os seus ajustes mantidos.", "Looks for the latest version on GitHub and installs it; your settings stay.") };
+            let upd_d = if novo { t("Troca os programas por estes, com os seus ajustes e escolhas mantidos.", "Replaces the programs with these ones; your settings and choices stay.") } else { t("Procura um pacote mais recente no fork do WacOS, com os seus ajustes mantidos.", "Checks for a newer package from the WacOS fork; your settings stay.") };
             let hs = a().home_sel;
             radio_card(rf(l, yy, r_, yy + 64.0), &upd, &upd_d, hs == 0, B_HOME0);
             yy += 76.0;
@@ -1868,15 +1675,19 @@ fn paint() {
             } else if !relerr.is_empty() {
                 para(&relerr, 13.5, fg(), &mut yy);
                 next = t("Tentar de novo", "Try Again");
-            } else if relr.tag == a().inst_ver {
-                para(&format!("{}{}).", t("O WacOS está atualizado (", "WacOS is up to date ("), a().inst_ver), 13.5, fg(), &mut yy);
+            } else if relr.tag.is_empty() {
+                let message = if relr.current {
+                    t("O WacOS está atualizado.", "WacOS is up to date.")
+                } else {
+                    t("Nenhum pacote instalável mais recente está disponível no fork.", "No newer installable package is available from the fork.")
+                };
+                para(&message, 13.5, fg(), &mut yy);
                 next = t("Fechar", "Close");
             } else {
                 let data = if relr.date.is_empty() { String::new() } else { format!(" ({})", relr.date) };
                 para(&format!("{}{}{data}", t("Uma versão nova está disponível: ", "A new version is available: "), relr.tag), 14.0, fg(), &mut yy);
                 let iv = if a().inst_ver.is_empty() { t("desconhecida", "unknown") } else { a().inst_ver.clone() };
-                let mb = if relr.size > 0 { format!(" · {} MB", relr.size / 1048576) } else { String::new() };
-                para(&format!("{}{iv}{mb}", t("Instalada: ", "Installed: ")), 12.0, fg2(), &mut yy);
+                para(&format!("{}{iv}", t("Instalada: ", "Installed: ")), 12.0, fg2(), &mut yy);
                 for n in &relr.notes {
                     let h = text_h(n, r_ - l - 16.0, 12.5);
                     circle(l + 4.0, yy + 9.0, 2.2, fg2(), true, 1.0);
@@ -2075,13 +1886,17 @@ fn next() {
         Page::Apps => start_work(|| do_install(false)),
         Page::UpdCheck => {
             let (r, e) = rel();
+            if CHECKING.load(Ordering::SeqCst) {
+                return;
+            }
             if !e.is_empty() {
                 start_check();
-            } else if r.tag == a().inst_ver {
+            } else if r.tag.is_empty() {
                 unsafe {
                     let _ = PostMessageW(a().hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
             } else {
+                a().ch.launch = false; // o atualizador reabre o Shell se já estava aberto
                 start_work(do_update);
             }
         }
@@ -2105,7 +1920,7 @@ fn next() {
             return;
         }
         Page::Error => {
-            shell_open("https://github.com/renzyxx/WacOS/releases/latest", None);
+            shell_open(FORK_RELEASES, None);
             unsafe {
                 let _ = PostMessageW(a().hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             }
@@ -2312,7 +2127,7 @@ fn foto(dir: &str) {
     a().installed = true;
     a().from_pkg = true;
     *REL.lock().unwrap() = Some((
-        Release { tag: "build-14".into(), date: "20/11/2026".into(), size: 172 << 20, notes: vec!["Dynamic Island shows on the desktop again".into(), "License: source-available, all rights reserved".into(), "Mac OS X Leopard theme, Game Mode, apps and title bars without the shell".into()], ..Default::default() },
+        Release { tag: "build-14".into(), date: "20/11/2026".into(), notes: vec!["Dynamic Island shows on the desktop again".into(), "License: source-available, all rights reserved".into(), "Mac OS X Leopard theme, Game Mode, apps and title bars without the shell".into()], ..Default::default() },
         String::new(),
     ));
     let shots = [
@@ -2382,11 +2197,11 @@ fn main() {
     let want_uninst = args.contains("--desinstalar");
     let want_update = args.contains("--atualizar");
     let teste = args.contains("--foto") || args.contains("--diagnostico");
-    // desinstalar rodando de dentro da pasta que vai ser apagada: uma cópia no TEMP faz o trabalho
-    if want_uninst && me.to_lowercase().starts_with(&format!("{dest}\\").to_lowercase()) {
-        let c = format!("{}\\WacOSSetup-desinstalar.exe", env("TEMP"));
+    if !teste && !args.contains("--teste") && me.to_lowercase().starts_with(&format!("{dest}\\").to_lowercase()) {
+        // A cópia instalada pode ser substituída ou removida durante a manutenção.
+        let c = format!("{}\\WacOSSetup-{}.exe", env("TEMP"), std::process::id());
         if std::fs::copy(&me, &c).is_ok() {
-            shell_open(&c, Some("--desinstalar"));
+            shell_open(&c, (!args.is_empty()).then_some(args.as_str()));
             return;
         }
     }
@@ -2462,27 +2277,10 @@ fn main() {
         a().page = Page::Error;
         fail(&t("Esta pasta não tem os programas do WacOS. Baixe o pacote pronto (WacOS-<data>.zip) na página de downloads, extraia e abra o WacOSSetup.exe de dentro dele.", "This folder doesn't have the WacOS programs. Download the ready-made package (WacOS-<date>.zip) from the downloads page, extract it and open WacOSSetup.exe from inside it."));
     }
-    // --diagnostico <arquivo>: consulta o GitHub, baixa o pacote, confere o SHA-256 e extrai num temporário, sem instalar
+    // --diagnostico <arquivo>: confere o pacote do fork em um temporário, sem instalar
     if let Some(out) = arg_after(&args, "--diagnostico") {
-        check_github();
-        let (r, e) = rel();
-        let mut s = format!("tag={}\r\ndata={}\r\nurl={}\r\nsha={}\r\nmb={}\r\nerro={e}\r\n", r.tag, r.date, r.url, r.sha, r.size >> 20);
-        for n in &r.notes {
-            s += &format!("nota={n}\r\n");
-        }
-        if e.is_empty() {
-            let tmp = format!("{}\\wacos-diag", env("TEMP"));
-            mk_dirs(&tmp);
-            let zip = format!("{tmp}\\p.zip");
-            let (host, path) = split_url(&r.url);
-            let ok = !http_get(&host, &path, "application/octet-stream", Some(&zip), &|_, _| {}).is_empty();
-            let sha = if ok { sha256_file(&zip) } else { String::new() };
-            s += &format!("baixou={}\r\nsha_confere={}\r\n", ok as i32, (!sha.is_empty() && sha == r.sha) as i32);
-            let ec = run_wait(&format!("{}\\System32\\tar.exe", env("WINDIR")), &format!("-xf \"{zip}\" -C \"{tmp}\""), 600000, true);
-            s += &format!("tar={ec}\r\nbin_shell={}\r\nversao={}\r\n", exists(&format!("{tmp}\\bin\\WacOSShell.exe")) as i32, version_of(&tmp));
-            shell_delete(&tmp);
-        }
-        write_text(&out, &s);
+        let (code, response) = run_updater(&dest, "-Diagnostico", "");
+        write_text(&out, &format!("saida={code}\r\n{response}"));
         return;
     }
     // --teste <instalar|atualizar|desinstalar> <arquivo>: o trabalho sem a janela, com as escolhas tiradas do PC
@@ -2509,7 +2307,7 @@ fn main() {
                 check_github();
                 let (rl, e) = rel();
                 r += &format!("tag={}\r\nerro_github={e}\r\n", rl.tag);
-                if e.is_empty() {
+                if e.is_empty() && !rl.tag.is_empty() {
                     do_update();
                 }
             }

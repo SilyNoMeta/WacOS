@@ -11,6 +11,7 @@ pub use windows;
 pub mod ado;
 pub mod edicao;
 pub mod ajustes;
+pub mod atualizacao;
 pub mod ampliacao;
 pub mod barravideo;
 pub mod campo;

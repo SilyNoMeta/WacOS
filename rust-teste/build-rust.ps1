@@ -102,16 +102,45 @@ foreach ($d in @(@("$cpp\icones", 'icones'), @("$repo\icones", 'icones'), @("$pr
         robocopy $d[0] $alvo /E /XO /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
     }
 }
-$sha = (git -C $repo rev-parse --short HEAD).Trim()
+$sha = (git -C $repo rev-parse HEAD).Trim()
 # bin\versao.txt como o do publicar.ps1 (versão, commit, data); a versão diz que é a edição em Rust
 # -Versao build-N (a release em que o zip vai): o Ajustes da edição em Rust compara com a mais nova do GitHub (issue #326)
-$ver = if ($Versao) { $Versao } else { "rust-$sha" }
-Set-Content -Encoding utf8 (Join-Path $bin 'versao.txt') @($ver, $sha, (Get-Date -Format 'yyyy-MM-dd HH:mm'))
-# -Zip: o pacote como asset da release (WacOS-Rust.zip, o que o WacOSTroca --instalar baixa); as ferramentas de teste ficam de fora
+$ver = if ($Versao) { $Versao } else { "rust-$($sha.Substring(0, 7))" }
+$versionLines = @($ver, $sha, (Get-Date -Format 'yyyy-MM-dd HH:mm'))
+if ($Unica) {
+    # Record the upstream integration point actually contained in this checkout.
+    # The remote may be named origin or upstream depending on how the fork was cloned.
+    foreach ($remote in (git -C $repo remote)) {
+        $url = git -C $repo remote get-url $remote
+        if ($url -notmatch '^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)renzyxx/WacOS(?:\.git)?/?$') { continue }
+        $upstreamRef = "refs/remotes/$remote/main"
+        git -C $repo show-ref --verify --quiet $upstreamRef
+        if ($LASTEXITCODE) { continue }
+        $upstreamCommit = git -C $repo merge-base HEAD $upstreamRef
+        if (-not $upstreamCommit) { continue }
+        $versionLines += "upstream_commit=$upstreamCommit"
+        $upstreamBuild = git -C $repo tag --merged $upstreamCommit --list 'build-*' --sort=-version:refname |
+            Where-Object { $_ -match '^build-\d+(?:\.\d+)?$' } | Select-Object -First 1
+        if ($upstreamBuild) { $versionLines += "upstream_build=$upstreamBuild" }
+        break
+    }
+
+    Copy-Item (Join-Path $repo 'instalador\*') $dist -Force
+    $tools = Join-Path $dist 'tools'
+    New-Item -ItemType Directory -Force $tools | Out-Null
+    foreach ($script in 'atualizar-github.ps1', 'icones-sistema.ps1', 'icones-sistema-extra.ps1',
+        'dialogo-desligar.ps1', 'musica-registrar.ps1', 'quicktime-registrar.ps1', 'baixar-apple.ps1') {
+        Copy-Item (Join-Path $repo "tools\$script") $tools -Force
+    }
+}
+Set-Content -Encoding utf8 (Join-Path $bin 'versao.txt') $versionLines
+# -Zip: WacOS-Unica.zip para a release do fork, ou WacOS-Rust.zip para a edição de testes.
 if ($Zip) {
-    $z = Join-Path (Split-Path $dist -Parent) 'WacOS-Rust.zip'
+    $zipName = if ($Unica) { 'WacOS-Unica.zip' } else { 'WacOS-Rust.zip' }
+    $z = Join-Path (Split-Path $dist -Parent) $zipName
     Remove-Item $z -ErrorAction SilentlyContinue
     & tar.exe -a -c -f $z --exclude ferramentas -C $dist .
+    if ($LASTEXITCODE) { throw "tar.exe falhou ao criar $zipName" }
     Write-Host "zip: $z ($([math]::Round((Get-Item $z).Length / 1MB)) MB)"
 }
 Write-Host "pronto: $dist"

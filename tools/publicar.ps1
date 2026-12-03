@@ -1,4 +1,6 @@
-﻿# Publishes a new WacOS version on GitHub with the FULL package (programs, icons, SF fonts, macOS sounds and
+﻿# Upstream release script for renzyxx/WacOS. Fork releases use the standalone
+# packaging instructions in README.md or README.pt-BR.md.
+# Publishes a new WacOS version on GitHub with the FULL package (programs, icons, SF fonts, macOS sounds and
 # cursor), built on this PC: the fonts, sounds and cursor are not in the repository, so GitHub Actions can't build
 # this package (it only checks that the code compiles).
 #   1. next version = build-<highest build-N + 1>

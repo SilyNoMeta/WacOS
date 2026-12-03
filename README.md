@@ -8,13 +8,13 @@
 
 [![Stars](https://img.shields.io/github/stars/renzyxx/WacOS?style=flat&logo=github&label=Stars)](https://github.com/renzyxx/WacOS/stargazers)
 [![Forks](https://img.shields.io/github/forks/renzyxx/WacOS?style=flat&logo=github&label=Forks)](https://github.com/renzyxx/WacOS/network/members)
-[![Downloads](https://img.shields.io/github/downloads/renzyxx/WacOS/total?style=flat&label=Downloads&color=brightgreen)](https://github.com/renzyxx/WacOS/releases)
-[![Latest release](https://img.shields.io/github/v/release/renzyxx/WacOS?style=flat&label=Release)](https://github.com/renzyxx/WacOS/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/SilyNoMeta/WacOS/total?style=flat&label=Downloads&color=brightgreen)](https://github.com/SilyNoMeta/WacOS/releases)
+[![Latest release](https://img.shields.io/github/v/release/SilyNoMeta/WacOS?style=flat&label=Release)](https://github.com/SilyNoMeta/WacOS/releases)
 [![Build](https://img.shields.io/github/actions/workflow/status/renzyxx/WacOS/build.yml?branch=main&style=flat&label=Build)](https://github.com/renzyxx/WacOS/actions/workflows/build.yml)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078D4?style=flat&logo=windows11&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-native-B7410E?style=flat&logo=rust&logoColor=white)
 
-[![Download WacOS](https://img.shields.io/badge/DOWNLOAD-WacOS_for_Windows_11-0A84FF?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/renzyxx/WacOS/releases/latest)
+[![Download WacOS](https://img.shields.io/badge/DOWNLOAD-WacOS_for_Windows_11-0A84FF?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/SilyNoMeta/WacOS/releases)
 [![Join the WacOS Discord](https://img.shields.io/badge/DISCORD-Join_us-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/bDVydgSKPv)
 [![Buy me a coffee](https://img.shields.io/badge/BUY_ME_A_COFFEE-renzyx-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/renzyx)
 
@@ -183,12 +183,13 @@ Gemini and Groq have free plans that are enough to get started.
 
 ## Install
 
-1. Download the `WacOS-<date>.zip` from the [latest release](https://github.com/renzyxx/WacOS/releases/latest).
+1. Download `WacOS-Unica.zip` or `WacOS-<date>.zip` from the [fork's releases](https://github.com/SilyNoMeta/WacOS/releases).
+   You can build a package locally using the instructions in [Build](#build).
 2. Extract it anywhere and open **`WacOSSetup.exe`**: one app that installs, updates, changes and uninstalls WacOS,
    in the style of the macOS Installer.
 
-The release zip includes these fonts, sounds and cursors (they aren't in the repository, and `WacOSSetup.exe`
-doesn't download them). They belong to their owners and aren't covered by the WacOS license (see [License](#license)):
+Full packages can include these fonts, sounds and cursors from the packaging PC. These assets belong to their
+owners and are covered by their respective licenses (see [License](#license)):
 
 - **SF Pro and SF Mono**, Apple's fonts (`fontes` folder; [Apple's license](https://developer.apple.com/fonts/) applies).
   Installing them is optional.
@@ -229,11 +230,14 @@ rounded corners) should no longer leave a square frame around them.
 
 ## Updates
 
-New versions are published as numbered releases (`build-N`). In **System Settings > General > Software Update**,
-WacOS checks GitHub on its own, shows the installed version, the latest one and the commits you don't have yet, and
-**Update Now** opens `WacOSSetup.exe`, which downloads the new package, checks its SHA-256 against the one GitHub
-publishes and installs it (only programs, icons and sounds are replaced; your settings stay).
-GitHub Actions checks that every commit to `main` builds.
+In **System Settings > General > Software Update**, WacOS shows the installed version and looks for published
+packages from [SilyNoMeta/WacOS](https://github.com/SilyNoMeta/WacOS/releases) whose tags are in the fork's
+`develop` history. If a release follows the installed commit, the page shows the missing commits and
+**Update Now** installs the package after verifying the SHA-256 published by GitHub. The update preserves
+your settings. If the fork has yet to publish a package, WacOS reports that there is no fork release available.
+
+The upstream release from [renzyxx/WacOS](https://github.com/renzyxx/WacOS/releases/latest) appears separately
+as an advisory. Its status reflects whether its release commit is already in your installed build's history.
 
 ## Is it safe?
 
@@ -324,6 +328,16 @@ powershell -File rust-teste\build-rust.ps1 -Unica     everything, output in rust
 cd rust-teste && cargo build -p wacos-shell            quick check of one crate (shell, finder, ajustes...)
 tools\empacotar.ps1 -Bin rust-teste\dist\WacOS-Unica\bin   the installer package (dist\WacOS-<date>.zip)
 ```
+
+To package a fork release, build the exact commit you intend to tag:
+
+```powershell
+powershell -File rust-teste\build-rust.ps1 -Unica -Versao develop-2026-12-03 -Zip
+```
+
+Attach `rust-teste/dist/WacOS-Unica.zip` to a published GitHub release on the fork with the same tag.
+Choose a tag using letters, digits, dots, underscores or hyphens, beginning with a letter or digit.
+Packages made with `tools/empacotar.ps1` from the same versioned build use the supported `WacOS-YYYY-MM-DD.zip` name.
 
 ## Layout
 

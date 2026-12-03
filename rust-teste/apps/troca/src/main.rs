@@ -7,8 +7,7 @@
 //!   WacOSTroca --iniciar     o que o login roda no modo beta: abre o Shell em Rust e fica vigiando. Sem o aviso de
 //!                            "subiu bem" (%APPDATA%\Shell\beta-ok.txt, gravado pelo Shell) em 90 s, ou com 2 quedas em
 //!                            10 min, volta sozinho para o C++
-//!   WacOSTroca --instalar    baixa a edição em Rust (asset WacOS-Rust.zip da release mais nova do GitHub) e instala em
-//!                            Programs\WacOS-Rust (só com ela fechada); pode vir junto: --instalar --para-rust
+//! Instale o pacote beta local em Programs\WacOS-Rust antes de usar --para-rust.
 //!
 //! Estado em %APPDATA%\Shell\beta.txt (edicao=rust|cpp, a ação antiga da tarefa "WacOS"), registro em beta.log.
 //! Regras (iguais às do kit de teste rust-teste\teste-pc): nunca abre nem fecha o explorer.exe; só fecha processos
@@ -124,7 +123,7 @@ function Reaponta($de, $para) {
 fn troca_para_rust() -> i32 {
     let rust_exe = format!("{}\\bin\\WacOSShell.exe", pasta_rust());
     if !Path::new(&rust_exe).exists() {
-        log("para-rust: a edição em Rust não está instalada (WacOSTroca --instalar)");
+        log("para-rust: a edição em Rust não está instalada (use o pacote beta local)");
         return 2;
     }
     log("=== para-rust: começo");
@@ -332,35 +331,6 @@ fn vigia() -> i32 {
     }
 }
 
-/// --instalar: baixa o WacOS-Rust.zip da release mais nova e copia para Programs\WacOS-Rust (com ela fechada)
-fn instalar() -> i32 {
-    log("=== instalar: começo");
-    let r = ps(r#"if (@(Procs $Rust).Count) { 'aberta'; return }
-$api = 'https://api.github.com/repos/renzyxx/WacOS/releases/latest'
-$tmp = Join-Path $env:TEMP ('wacos-rust-' + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Force $tmp | Out-Null
-try {
-  $j = & curl.exe -sL -H 'User-Agent: WacOS' $api | ConvertFrom-Json
-  $a = @($j.assets | Where-Object { $_.name -like 'WacOS-Rust*.zip' }) | Select-Object -First 1
-  if (-not $a) { 'sem-asset'; return }
-  & curl.exe -sL -o "$tmp\p.zip" $a.browser_download_url
-  if (-not (Test-Path "$tmp\p.zip") -or (Get-Item "$tmp\p.zip").Length -lt 1MB) { 'download'; return }
-  New-Item -ItemType Directory -Force "$tmp\x" | Out-Null
-  & tar.exe -xf "$tmp\p.zip" -C "$tmp\x"
-  $src = if (Test-Path "$tmp\x\bin\WacOSShell.exe") { "$tmp\x" } else { (Get-ChildItem "$tmp\x" -Directory | Where-Object { Test-Path "$($_.FullName)\bin\WacOSShell.exe" } | Select-Object -First 1).FullName }
-  if (-not $src) { 'pacote'; return }
-  robocopy $src $Rust /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
-  if (Test-Path "$src\cursor-leopard\Leopard") { robocopy "$src\cursor-leopard\Leopard" "$Rust\cursor\Leopard" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null }
-  Log "instalar: $($a.name) da release $($j.tag_name) em $Rust"
-  'ok'
-} finally { Remove-Item -Recurse -Force $tmp }"#);
-    log(&format!("=== instalar: {r}"));
-    if r.ends_with("ok") {
-        0
-    } else {
-        4
-    }
-}
-
 /// --desinstalar: o que é só da edição em Rust (chamado pela desinstalação do C++, depois de --para-cpp): tarefas,
 /// ProgIDs e associações WacOSRust, Aplicativos instalados, "Abrir com" que aponta para a pasta dela, atalhos do Menu
 /// Iniciar. A pasta Programs\WacOS-Rust fica para quem chamou (este exe pode estar nela).
@@ -398,10 +368,8 @@ fn main() {
     let tem = |a: &str| args.iter().any(|x| x == a);
     let mut code = 0;
     if tem("--instalar") {
-        code = instalar();
-        if code != 0 {
-            std::process::exit(code);
-        }
+        log("instalar: use o pacote beta local (rust-teste\\build-rust.ps1)");
+        std::process::exit(4);
     }
     if tem("--para-rust") {
         code = troca_para_rust();

@@ -21,7 +21,7 @@ $velho = Join-Path $env:LOCALAPPDATA 'Programs\SequoiaShell'
 $temVelho = Test-Path (Join-Path $velho 'bin\SequoiaShell.exe')
 
 function Pergunta($texto) { if ($Silencioso) { return $true }; (Read-Host "$texto (s/n)").Trim().ToLower().StartsWith('s') }
-function Sair { if (-not $Silencioso) { Read-Host 'Enter para sair' }; exit }
+function Sair([int]$Codigo = 0) { if (-not $Silencioso) { Read-Host 'Enter para sair' }; exit $Codigo }
 function Anota($linha) { Add-Content -Encoding utf8 $log ("{0:yyyy-MM-dd HH:mm:ss} {1}" -f (Get-Date), $linha) }
 
 Write-Host ("WacOS - " + $(if ($Atualizar) { "atualizar`n" } else { "instalador`n" }))
@@ -31,14 +31,29 @@ if (-not (Test-Path (Join-Path $src '..\bin\WacOSShell.exe')) -and -not (Test-Pa
     Write-Host "Esta pasta é o código-fonte do WacOS, sem os programas compilados." -ForegroundColor Yellow
     Write-Host "This folder is the WacOS source code, without the compiled programs." -ForegroundColor Yellow
     Write-Host "`nBaixe o WacOS.zip pronto em / Download the ready-made WacOS.zip from:"
-    Write-Host "  https://github.com/renzyxx/WacOS/releases/latest"
+    Write-Host "  https://github.com/SilyNoMeta/WacOS/releases"
     Write-Host "`nExtraia e rode o instalar.cmd de dentro dele. / Extract it and run instalar.cmd from inside it."
-    Start-Process 'https://github.com/renzyxx/WacOS/releases/latest' -ErrorAction SilentlyContinue
-    Sair
+    if (-not $Silencioso) { Start-Process 'https://github.com/SilyNoMeta/WacOS/releases' -ErrorAction SilentlyContinue }
+    Sair 1
 }
 if ($Atualizar -and -not (Test-Path (Join-Path $dest 'bin\WacOSShell.exe')) -and -not $temVelho) {
     Write-Host "O WacOS ainda não está instalado neste PC ($dest). Use instalar.cmd."
-    Sair
+    Sair 1
+}
+$versaoPacote = Join-Path $src 'bin\versao.txt'
+$versaoInstalada = Join-Path $dest 'bin\versao.txt'
+function Numero-Build($Arquivo) {
+    if (-not (Test-Path -LiteralPath $Arquivo -PathType Leaf)) { return }
+    $tag = ([string](Get-Content -LiteralPath $Arquivo -Encoding utf8 -TotalCount 1)).Trim()
+    if ($tag -cmatch '^build-([0-9]+)(?:\.([0-9]+))?$') {
+        return "$($Matches[1]).$(if ($Matches[2]) { $Matches[2] } else { '0' })" -as [version]
+    }
+}
+$buildPacote = Numero-Build $versaoPacote
+$buildInstalada = Numero-Build $versaoInstalada
+if (-not $Silencioso -and $buildPacote -and $buildInstalada -and $buildPacote -lt $buildInstalada) {
+    Write-Host 'Este pacote é mais antigo que a versão instalada. / This package is older than the installed version.'
+    Sair 1
 }
 $shellAberto = [bool](Get-Process WacOSShell, SequoiaShell -ErrorAction SilentlyContinue)
 $build = [Environment]::OSVersion.Version.Build
@@ -54,6 +69,7 @@ function Ajudante([string[]]$lista) {
     foreach ($e in $lista) {
         if (-not (Test-Path $e)) { continue }
         $b = [IO.File]::ReadAllBytes($e)
+        if ([Text.Encoding]::ASCII.GetString($b).Contains('--desfazer-janelas')) { return (Resolve-Path $e).Path }
         foreach ($o in 0, 1) { if ([Text.Encoding]::Unicode.GetString($b, $o, $b.Length - $o).Contains('--desfazer-janelas')) { return (Resolve-Path $e).Path } }
     }
     return $null
@@ -65,7 +81,7 @@ if (Get-Process WacOSShell, SequoiaShell -ErrorAction SilentlyContinue) {
     if ($ajudante) { Start-Process $ajudante -ArgumentList '--sair' -Wait }  # o mesmo do atalho "sair do Shell"
     else { Write-Host 'Feche o WacOS com Ctrl+Alt+Shift+F12. / Quit WacOS with Ctrl+Alt+Shift+F12.' }
     for ($i = 0; $i -lt 40 -and (Get-Process WacOSShell, SequoiaShell -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 500 }
-    if (Get-Process WacOSShell, SequoiaShell -ErrorAction SilentlyContinue) { Write-Host 'O Shell não fechou. Feche-o (Ctrl+Alt+Shift+F12) e rode o instalador de novo.'; Sair }
+    if (Get-Process WacOSShell, SequoiaShell -ErrorAction SilentlyContinue) { Write-Host 'O Shell não fechou. Feche-o (Ctrl+Alt+Shift+F12) e tente de novo.'; Sair 1 }
 }
 # os nossos apps abertos também seguram os arquivos
 # só as barras (WacOSTitleBars): ao sair devolve as janelas ao Windows; o --sair pede isso
@@ -92,12 +108,15 @@ New-Item -ItemType Directory -Force $dest | Out-Null
 Anota "instalando de $src"
 # cursor-leopard: o cursor do tema Mac OS X Leopard, em <instalação>\cursor\Leopard (o Shell aplica ao entrar no tema)
 if (Test-Path "$src\cursor-leopard\Leopard") {
-    robocopy "$src\cursor-leopard\Leopard" "$dest\cursor\Leopard" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+    robocopy "$src\cursor-leopard\Leopard" "$dest\cursor\Leopard" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "Falha ao copiar o cursor (robocopy $LASTEXITCODE)." }
     Anota 'copiado: cursor\Leopard'
 }
 foreach ($pasta in 'bin', 'icones', 'sons', 'tools') {
     if (Test-Path "$src\$pasta") {
-        robocopy "$src\$pasta" "$dest\$pasta" /E /NFL /NDL /NJH /NJS /NP /XF *.log | Out-Null
+        # Grava a versão somente depois que os arquivos da atualização forem copiados.
+        robocopy "$src\$pasta" "$dest\$pasta" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP /XF *.log versao.txt | Out-Null
+        if ($LASTEXITCODE -ge 8) { throw "Falha ao copiar ${pasta} (robocopy $LASTEXITCODE)." }
         Anota "copiado: $pasta"
     }
 }
@@ -105,7 +124,13 @@ Get-ChildItem $dest -Recurse -File | Unblock-File  # veio da internet/zip: sem o
 # o hospedeiro de 32 bits virou o rundll32 do Windows (build-12): o exe antigo sai
 Remove-Item "$dest\bin\WacOSWindow32Host.exe" -Force -ErrorAction SilentlyContinue
 # o instalador novo (build-15) vai junto: o "Atualizar Agora" do Ajustes abre ele (sem ele, cai neste script)
-if (Test-Path "$src\WacOSSetup.exe") { Copy-Item "$src\WacOSSetup.exe" "$dest\WacOSSetup.exe" -Force -ErrorAction SilentlyContinue; Unblock-File "$dest\WacOSSetup.exe" -ErrorAction SilentlyContinue }
+if (Test-Path "$src\WacOSSetup.exe") {
+    Copy-Item "$src\WacOSSetup.exe" "$dest\WacOSSetup.exe" -Force -ErrorAction Stop
+    Unblock-File "$dest\WacOSSetup.exe" -ErrorAction SilentlyContinue
+}
+if (-not $Atualizar -and (Test-Path -LiteralPath $versaoPacote -PathType Leaf)) {
+    Copy-Item -LiteralPath $versaoPacote -Destination $versaoInstalada -Force -ErrorAction Stop
+}
 Write-Host "Programas copiados para $dest"
 
 # 1b. Instalação com o nome antigo (Sequoia Shell): a tarefa do login e o atalho passam para o WacOS e a pasta velha
@@ -179,6 +204,14 @@ if ($Atualizar) {  # só os arquivos; o resto (ajustes, fontes, cursor, atalho, 
         $cmdAtual = (Get-ItemProperty "HKCU:\Software\Classes\$($r[0])\shell\open\command" -ErrorAction SilentlyContinue).'(default)'
         $scr = Join-Path $dest "tools\$($r[1])"
         if ($cmdAtual -and $cmdAtual -like "*$dest\bin\*" -and (Test-Path $scr)) { & $scr -Exe (Join-Path $dest "bin\$($r[2])") | Out-Null }
+    }
+    if (Test-Path -LiteralPath $versaoPacote -PathType Leaf) {
+        $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\WacOS'
+        if (Test-Path -LiteralPath $uninstallKey) {
+            $displayVersion = ([string](Get-Content -LiteralPath $versaoPacote -Encoding utf8 -TotalCount 1 -ErrorAction Stop)).Trim()
+            Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value $displayVersion -ErrorAction Stop
+        }
+        Copy-Item -LiteralPath $versaoPacote -Destination $versaoInstalada -Force -ErrorAction Stop
     }
     Anota 'atualização concluída'
     if ($barrasAbertas) { Start-Process (Join-Path $dest 'bin\WacOSTitleBars.exe') -WorkingDirectory (Join-Path $dest 'bin') }

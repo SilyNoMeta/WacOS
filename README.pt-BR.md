@@ -8,13 +8,13 @@
 
 [![Stars](https://img.shields.io/github/stars/renzyxx/WacOS?style=flat&logo=github&label=Stars)](https://github.com/renzyxx/WacOS/stargazers)
 [![Forks](https://img.shields.io/github/forks/renzyxx/WacOS?style=flat&logo=github&label=Forks)](https://github.com/renzyxx/WacOS/network/members)
-[![Downloads](https://img.shields.io/github/downloads/renzyxx/WacOS/total?style=flat&label=Downloads&color=brightgreen)](https://github.com/renzyxx/WacOS/releases)
-[![Latest release](https://img.shields.io/github/v/release/renzyxx/WacOS?style=flat&label=Release)](https://github.com/renzyxx/WacOS/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/SilyNoMeta/WacOS/total?style=flat&label=Downloads&color=brightgreen)](https://github.com/SilyNoMeta/WacOS/releases)
+[![Latest release](https://img.shields.io/github/v/release/SilyNoMeta/WacOS?style=flat&label=Release)](https://github.com/SilyNoMeta/WacOS/releases)
 [![Build](https://img.shields.io/github/actions/workflow/status/renzyxx/WacOS/build.yml?branch=main&style=flat&label=Build)](https://github.com/renzyxx/WacOS/actions/workflows/build.yml)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078D4?style=flat&logo=windows11&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-native-B7410E?style=flat&logo=rust&logoColor=white)
 
-[![Download WacOS](https://img.shields.io/badge/DOWNLOAD-WacOS_for_Windows_11-0A84FF?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/renzyxx/WacOS/releases/latest)
+[![Download WacOS](https://img.shields.io/badge/DOWNLOAD-WacOS_for_Windows_11-0A84FF?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/SilyNoMeta/WacOS/releases)
 [![Join the WacOS Discord](https://img.shields.io/badge/DISCORD-Join_us-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/bDVydgSKPv)
 [![Buy me a coffee](https://img.shields.io/badge/BUY_ME_A_COFFEE-renzyx-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/renzyx)
 
@@ -142,10 +142,12 @@ Ative em **Ajustes do Sistema > Apple Intelligence e Siri**: escolha um serviço
 
 ## Instalação
 
-1. Baixe o arquivo `WacOS-<date>.zip` na [versão mais recente](https://github.com/renzyxx/WacOS/releases/latest).
+1. Baixe `WacOS-Unica.zip` ou `WacOS-<data>.zip` na [página de lançamentos do fork](https://github.com/SilyNoMeta/WacOS/releases).
+   Também é possível gerar o pacote localmente seguindo as instruções de [Compilação](#compilação).
 2. Extraia-o em qualquer local e abra **`WacOSSetup.exe`**: um único aplicativo que instala, atualiza, modifica e desinstala o WacOS, no estilo do Instalador do macOS.
 
-O arquivo ZIP da versão inclui estas fontes, sons e cursores (eles não estão no repositório, e o `WacOSSetup.exe` não os baixa). Eles pertencem aos seus respectivos proprietários e não estão cobertos pela licença do WacOS (consulte [Licença](#licença)):
+Os pacotes completos podem incluir estas fontes, sons e cursores do computador usado para o empacotamento.
+Esses recursos pertencem a seus respectivos proprietários e seguem suas próprias licenças (consulte [Licença](#licença)):
 
 - **SF Pro e SF Mono**, fontes da Apple (pasta `fontes`; aplica-se a [licença da Apple](https://developer.apple.com/fonts/)). A instalação é opcional.
 - **Sons de alerta e interface do macOS**, da Apple (pasta `sons`). Eles são copiados junto com o WacOS.
@@ -175,7 +177,14 @@ Os aplicativos integrados mantêm os cantos das janelas desenhados pelo Windows,
 
 ## Atualizações
 
-Novas versões são publicadas como lançamentos numerados (`build-N`). Em **Ajustes do Sistema > Geral > Atualização de Software**, o WacOS verifica o GitHub automaticamente, mostra a versão instalada, a versão mais recente e os commits que ainda não estão presentes na sua instalação. A opção **Atualizar Agora** abre o `WacOSSetup.exe`, que baixa o novo pacote, verifica seu SHA-256 com o valor publicado pelo GitHub e o instala (somente programas, ícones e sons são substituídos; suas configurações são mantidas).
+Em **Ajustes do Sistema > Geral > Atualização de Software**, o WacOS mostra a versão instalada e procura
+pacotes publicados no [SilyNoMeta/WacOS](https://github.com/SilyNoMeta/WacOS/releases) com tags no histórico da
+branch `develop` do fork. Quando há um pacote mais recente, **O que falta nesta edição** mostra os commits
+pendentes confirmados. **Atualizar Agora** instala o pacote depois de verificar o SHA-256 publicado pelo GitHub
+e mantém seus ajustes. Se ainda não houver um pacote instalável publicado no fork, o WacOS informa isso.
+
+A versão do [projeto de origem renzyxx/WacOS](https://github.com/renzyxx/WacOS/releases/latest) aparece em um
+painel separado para consulta. A instalação manual e a automática usam os pacotes do fork.
 
 O GitHub Actions verifica se cada commit enviado para `main` é compilado corretamente.
 
@@ -189,7 +198,10 @@ Uma pergunta justa para qualquer programa que substitui sua barra de tarefas. Vo
   - `geocoding-api.open-meteo.com`: pesquisa de cidades no Clima e no Relógio. Recebe o nome pesquisado e seu idioma.
   - `date.nager.at`: feriados nacionais no Calendário (ativado por padrão; desmarque esse calendário para interromper as consultas). Recebe o ano e o código do país definidos pela região do Windows.
   - `suggestqueries.google.com`: sugestões do Spotlight. Recebe o que você digita no Spotlight e seu idioma, conforme você digita. Ativado por padrão; `spotlight_google=0` em `%APPDATA%\Shell\ajustes.txt` desativa esse recurso.
-  - `api.github.com`, com `github.com` como alternativa: atualizações. O shell verifica 90 segundos após sua inicialização e a cada 6 horas (desativar a notificação de atualização não interrompe a verificação). A página Atualização de Software e o `WacOSSetup.exe` também realizam verificações durante a atualização. A verificação também envia o ID do commit instalado para listar as alterações.
+  - `api.github.com`: consulta as versões do fork e do projeto de origem. O Shell verifica 90 segundos após
+    iniciar e a cada 6 horas quando as notificações ou as atualizações automáticas estão ativadas. A página
+    Atualização de Software e o `WacOSSetup.exe` também podem consultar o GitHub. A consulta inclui o ID do commit
+    instalado para identificar as alterações pendentes.
   - `github.com` e `release-assets.githubusercontent.com`: download do pacote quando você escolhe atualizar.
   - Somente no antigo `instalar.cmd`, para arquivos ausentes do pacote e apenas se você autorizar: `devimages-cdn.apple.com` (fontes), `raw.githubusercontent.com` (sons) e `winget`, que utiliza seus próprios endereços (7-Zip, para extrair as fontes).
 
@@ -237,6 +249,22 @@ powershell -File rust-teste\build-rust.ps1 -Unica     tudo, saída em rust-teste
 cd rust-teste && cargo build -p wacos-shell            conferir um pacote só (shell, finder, ajustes...)
 tools\empacotar.ps1 -Bin rust-teste\dist\WacOS-Unica\bin   o pacote de instalação (dist\WacOS-<data>.zip)
 ```
+
+### Publicar um pacote do fork
+
+Compile o commit que receberá a tag com o mesmo identificador de versão:
+
+```powershell
+powershell -File rust-teste\build-rust.ps1 -Unica -Versao develop-2026-12-03 -Zip
+```
+
+Anexe `rust-teste/dist/WacOS-Unica.zip` a um lançamento publicado no [fork SilyNoMeta/WacOS](https://github.com/SilyNoMeta/WacOS/releases)
+com a mesma tag. A tag começa com uma letra ou um número e pode conter letras, números, pontos, sublinhados e
+hífens. O pacote criado com `tools/empacotar.ps1` a partir da mesma compilação também é aceito com o nome
+`WacOS-AAAA-MM-DD.zip`.
+
+O script `tools/publicar.ps1` pertence ao fluxo de publicação do projeto de origem. Para publicar no fork,
+siga os passos acima.
 
 ## Estrutura
 

@@ -584,38 +584,18 @@ pub fn armazenamento() -> Page {
     p
 }
 
-// ---- Atualização do WacOS pelo GitHub (tools\atualizar-github.ps1). Ao abrir a página o Ajustes confere sozinho,
-// numa thread, a versão instalada (bin\versao.txt), a mais nova publicada e os commits que faltam; o botão só
-// aparece quando há o que instalar e roda o mesmo script, que baixa e troca só o que mudou.
-#[derive(Clone, Default)]
-struct Upd {
-    state: i32, // 0 nada, 1 procurando, 2 pronto
-    atual: String,
-    novo: String,
-    data: String,
-    erro: String,
-    faltam: Vec<String>,
+use comum::atualizacao::{self as updater, Conferencia, Estado};
+
+#[derive(Clone)]
+enum Upd {
+    Procurando,
+    Pronto(Conferencia),
 }
+
 static UPD: Mutex<Option<Upd>> = Mutex::new(None);
+
 pub fn bin_dir() -> String {
     exe_dir().to_string_lossy().to_string()
-}
-/// a instalação que o GitHub atualiza. A edição em Rust (Programs\WacOS-Rust) não tem tools\: quem atualiza é a
-/// instalação normal (Programs\WacOS), que traz as duas edições na mesma release; o WacOSSetup --atualizar dela volta
-/// para o C++, atualiza, atualiza o Rust e troca de volta (issue #238: aqui ficava "desconhecida" e "não deu para conferir")
-fn upd_root() -> String {
-    let b = bin_dir();
-    let root = b.rsplit_once('\\').map(|x| x.0.to_string()).unwrap_or(b);
-    if std::path::Path::new(&format!("{root}\\tools\\atualizar-github.ps1")).exists() {
-        return root;
-    }
-    match std::env::var("LOCALAPPDATA") {
-        Ok(l) if std::path::Path::new(&format!("{l}\\Programs\\WacOS\\tools\\atualizar-github.ps1")).exists() => format!("{l}\\Programs\\WacOS"),
-        _ => root,
-    }
-}
-fn upd_script() -> String {
-    format!("{}\\tools\\atualizar-github.ps1", upd_root())
 }
 /// roda escondido e espera (código de saída)
 pub fn run_hidden(cmd: &str, wait_ms: u32) -> u32 {
@@ -640,139 +620,107 @@ pub fn run_hidden(cmd: &str, wait_ms: u32) -> u32 {
 fn upd_check() {
     {
         let mut u = UPD.lock().unwrap();
-        let st = u.get_or_insert_with(Upd::default);
-        if st.state == 1 {
+        if matches!(*u, Some(Upd::Procurando)) {
             return;
         }
-        st.state = 1;
+        *u = Some(Upd::Procurando);
     }
     std::thread::spawn(|| {
-        let mut u = Upd { state: 2, ..Default::default() };
-        if !std::path::Path::new(&upd_script()).exists() {
-            // issue #326: só a edição em Rust instalada (sem a instalação normal e o script dela): a versão vem do
-            // bin\versao.txt e a mais nova direto do GitHub
-            let versao = std::fs::read_to_string(format!("{}\\versao.txt", bin_dir())).unwrap_or_default();
-            u.atual = versao.trim_start_matches('\u{feff}').lines().next().unwrap_or("").trim().to_string();
-            match comum::rede::get("api.github.com", "/repos/renzyxx/WacOS/releases/latest", "WacOS", 4 << 20) {
-                Some(b) => {
-                    let j = String::from_utf8_lossy(&b).to_string();
-                    u.novo = comum::rede::json_field(&j, "tag_name");
-                    let d = comum::rede::json_field(&j, "published_at");
-                    if d.len() >= 10 {
-                        u.data = format!("{}/{}/{}", &d[8..10], &d[5..7], &d[0..4]);
-                    }
-                }
-                None => u.erro = tr("não deu para conferir agora"),
-            }
-            if u.novo.is_empty() && u.erro.is_empty() {
-                u.erro = tr("não deu para conferir agora");
-            }
-            *UPD.lock().unwrap() = Some(u);
-            rebuild();
-            return;
-        }
-        let f = std::env::temp_dir().join(format!("wac{:x}.tmp", unsafe { GetTickCount() }));
-        let f = f.to_string_lossy().to_string();
-        let cmd = format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" -Verificar -Saida \"{f}\" -Bin \"{}\\bin\"", upd_script(), upd_root());
-        run_hidden(&cmd, 45000); // rede parada: encerra o script
-        match std::fs::read(&f) {
-            Ok(b) => {
-                let s = String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').to_string();
-                for l in s.lines() {
-                    let l = l.trim_end_matches('\r').trim_start_matches('\u{feff}');
-                    if let Some(v) = l.strip_prefix("atual=") {
-                        u.atual = v.into();
-                    } else if let Some(v) = l.strip_prefix("novo=") {
-                        u.novo = v.into();
-                    } else if let Some(v) = l.strip_prefix("data=") {
-                        u.data = v.into();
-                    } else if let Some(v) = l.strip_prefix("erro=") {
-                        u.erro = v.into();
-                    } else if let Some(v) = l.strip_prefix("commit=") {
-                        u.faltam.push(v.into());
-                    }
-                }
-            }
-            Err(_) => u.erro = tr("não deu para conferir agora"),
-        }
-        let _ = std::fs::remove_file(&f);
-        if u.novo.is_empty() && u.erro.is_empty() {
-            u.erro = tr("não deu para conferir agora");
-        }
-        *UPD.lock().unwrap() = Some(u);
+        *UPD.lock().unwrap() = Some(Upd::Pronto(updater::conferir()));
         rebuild();
     });
 }
-use comum::windows::Win32::System::SystemInformation::GetTickCount;
+
+fn versao_exibida(procurando: bool, versao: &str) -> String {
+    if procurando {
+        tr("Procurando…")
+    } else if versao.is_empty() {
+        tr("desconhecida")
+    } else {
+        versao.into()
+    }
+}
+
 pub fn atualizacao() -> Page {
     let i = sys::about();
     let mut p = Page::default();
-    let mut u = UPD.lock().unwrap().clone().unwrap_or_default();
-    if u.state == 0 {
-        if crate::modo_foto() {
-            u = Upd { state: 2, atual: "build-32".into(), novo: "build-32".into(), data: "23/11/2026".into(), ..Default::default() }; // a foto não sai para a rede
-        } else {
-            upd_check();
-            u.state = 1;
-        }
-    }
-    let tem = u.state == 2 && !u.novo.is_empty() && u.novo != u.atual;
-    let mut rows = vec![
-        value_s("Versão instalada", &if u.atual.is_empty() { tr(if u.state == 2 { "desconhecida" } else { "Procurando…" }) } else { u.atual.clone() }),
-        value_s("Versão mais nova", &if u.state == 1 {
-            tr("Procurando…")
-        } else if !u.erro.is_empty() {
-            u.erro.clone()
-        } else {
-            format!("{}{}", u.novo, if u.data.is_empty() { String::new() } else { format!(" ({})", u.data) })
+    let status = UPD.lock().unwrap().clone();
+    let (procurando, u) = match status {
+        Some(Upd::Pronto(u)) => (false, u),
+        None if crate::modo_foto() => (false, Conferencia {
+            fork: Estado::Atual,
+            atual: "build-32".into(),
+            mais_recente: "build-32".into(),
+            upstream: Estado::Atual,
+            upstream_atual: "build-32".into(),
+            upstream_mais_recente: "build-32".into(),
+            ..Default::default()
         }),
+        _ => {
+            upd_check();
+            (true, Conferencia::default())
+        }
+    };
+    let tem = u.instalavel();
+    let ultima = match u.fork {
+        Estado::SemVersao => tr("Nenhuma versão instalável publicada"),
+        Estado::Erro if !procurando => tr("não deu para conferir agora"),
+        _ => versao_exibida(procurando, &u.mais_recente),
+    };
+    let mut rows = vec![
+        value_s("Versão instalada", &versao_exibida(procurando, &u.atual)),
+        value_s("Versão mais nova", &ultima),
     ];
     if tem {
-        let label = if u.faltam.is_empty() { tr("Há uma versão nova do WacOS.") } else { format!("{}{}", u.faltam.len(), tr(if u.faltam.len() == 1 { " mudança para instalar." } else { " mudanças para instalar." })) };
-        rows.push(button(&label, "Atualizar Agora", || {
-            // o instalador do WacOS (WacOSSetup.exe, na pasta da instalação): baixa, confere e instala, com janela própria
-            let setup = format!("{}\\WacOSSetup.exe", upd_root());
-            if !std::path::Path::new(&upd_script()).exists() {
-                // issue #326: sem a instalação normal, a página da versão nova (o WacOS-Rust.zip está nela)
-                shell_open("https://github.com/renzyxx/WacOS/releases/latest", None);
-                return;
-            }
-            if std::path::Path::new(&setup).exists() {
-                shell_open(&setup, Some("--atualizar"));
-                return;
-            }
-            let mut c = wz(&format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\"", upd_script()));
-            let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
-            let mut pi = PROCESS_INFORMATION::default();
-            unsafe {
-                if CreateProcessW(PCWSTR::null(), PWSTR(c.as_mut_ptr()), None, None, false, CREATE_NEW_CONSOLE, None, PCWSTR::null(), &si, &mut pi).is_ok() {
-                    let _ = CloseHandle(pi.hThread);
-                    let _ = CloseHandle(pi.hProcess);
-                }
+        let versao = u.novo.clone();
+        rows.push(button("Há uma versão nova do WacOS.", "Atualizar Agora", move || {
+            if updater::instalar(&versao, true).is_err() {
+                upd_check();
             }
         }, ""));
-    } else if u.state == 2 && u.erro.is_empty() {
+    } else if u.fork == Estado::Atual {
         rows.push(note(&tr("O WacOS está atualizado.")));
     }
     rows.push(button("Confere de novo no GitHub.", "Procurar Atualizações", || {
-        if let Some(u) = UPD.lock().unwrap().as_mut() {
-            u.state = 0;
-        }
+        upd_check();
         rebuild();
     }, ""));
-    p.groups.push(g(rows, "WacOS", ""));
+    p.groups.push(g(rows, "WacOS · SilyNoMeta/WacOS", ""));
+    let upstream_ultima = match u.upstream {
+        Estado::SemVersao => tr("Nenhuma versão publicada"),
+        Estado::Erro if !procurando => tr("não deu para conferir agora"),
+        _ => versao_exibida(procurando, &u.upstream_mais_recente),
+    };
+    let upstream_atual = if u.upstream == Estado::Atual && !u.upstream_mais_recente.is_empty() {
+        &u.upstream_mais_recente
+    } else {
+        &u.upstream_atual
+    };
+    let mut upstream = vec![
+        value_s("Versão de origem incluída", &versao_exibida(procurando, upstream_atual)),
+        value_s("Versão mais nova", &upstream_ultima),
+    ];
+    match u.upstream {
+        Estado::Disponivel => {
+            let url = u.upstream_url().to_string();
+            upstream.push(button("Há uma versão mais recente no projeto de origem.", "Ver versão no GitHub", move || {
+                shell_open(&url, None);
+            }, ""));
+        }
+        Estado::Atual => upstream.push(note(&tr("A versão de origem mais recente já está incluída."))),
+        Estado::Desconhecido => upstream.push(note(&tr("A versão de origem incluída é desconhecida."))),
+        _ => {}
+    }
+    p.groups.push(g(upstream, "Projeto de origem · renzyxx/WacOS", &tr("As versões do projeto de origem servem como referência.")));
     let (a, b) = set_toggle("avisar_atualizacao", "1");
     let (a2, b2) = set_toggle("atualizacao_automatica", "0");
     p.groups.push(g0(vec![
-        toggle("Avisar quando houver atualização", a, b, "O WacOS confere o GitHub ao entrar e a cada 6 horas e mostra uma notificação quando sai uma versão nova."),
-        toggle("Instalar atualizações automaticamente", a2, b2, "Quando sai uma versão nova no GitHub, o WacOS baixa e instala sozinho, mantendo seus ajustes. Ele fecha e abre de novo para aplicar."),
+        toggle("Avisar quando houver atualização", a, b, &tr("Ao entrar e a cada 6 horas, o WacOS procura versões novas nesta edição e no projeto de origem.")),
+        toggle("Instalar atualizações automaticamente", a2, b2, &tr("O WacOS instala automaticamente as atualizações desta edição, mantém seus ajustes e reinicia para aplicar.")),
     ]));
-    if tem && !u.faltam.is_empty() {
-        let mut ch: Vec<Row> = u.faltam.iter().take(15).map(|f| note(&format!("• {f}"))).collect();
-        if u.faltam.len() > 15 {
-            ch.push(note(&format!("… +{}", u.faltam.len() - 15)));
-        }
-        p.groups.push(g(ch, "O que falta", ""));
+    if tem && !u.mudancas.is_empty() {
+        let ch = u.mudancas.iter().take(15).map(|f| note(&format!("• {f}"))).collect();
+        p.groups.push(g(ch, "O que falta nesta edição", ""));
     }
     p.groups.push(g(vec![button("O Windows Update cuida das atualizações deste computador.", "Abrir o Windows Update…", || open_uri("ms-settings:windowsupdate"), "")], "Windows", ""));
     p.groups.push(g0(vec![value_s("Instalado", &format!("{} ({})", i.windows, i.build)), link("Atualizações Automáticas", || open_uri("ms-settings:windowsupdate-options"), 0, 0)]));
