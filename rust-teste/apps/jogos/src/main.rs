@@ -1,6 +1,5 @@
 #![windows_subsystem = "windows"]
 
-mod encore;
 mod library;
 mod photo;
 mod view;
@@ -12,7 +11,7 @@ use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
 use library::{Game, Metadata, Preferences, Store};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -20,6 +19,7 @@ const POLL: usize = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
+    Home,
     Library,
     Favorites,
     Sources,
@@ -34,28 +34,20 @@ enum Action {
     AddFirstFolder,
     RemoveFolder(usize),
     Refresh,
-    Settings,
-    CloseOverlay,
     Select(String),
     GameMenu(String),
     Favorite,
     Play,
+    Resume(String),
+    RecentPrevious,
+    RecentNext,
     Folder,
     Back,
-    ToggleEncore,
-    ToggleChips,
-    OpenEncore,
-    ChooseEncore,
-    PrepareEncore,
 }
 
 enum Update {
     Scan(u64, Vec<Game>),
     Art(String, Metadata),
-    Encore(encore::Availability),
-    EncoreInstalled(u64, HashMap<String, encore::InstallKind>),
-    EncorePrepared(std::result::Result<encore::InstallPreview, String>),
-    EncoreApplied(std::result::Result<String, String>),
 }
 
 struct State {
@@ -65,9 +57,9 @@ struct State {
     selected: Option<String>,
     search: String,
     scroll: f32,
+    recent_offset: usize,
     detail_scroll: f32,
     details: bool,
-    settings: bool,
     matches: Vec<String>,
     prefs: Preferences,
     revision: u64,
@@ -80,9 +72,6 @@ struct State {
     hover: Option<Action>,
     focused: Option<Action>,
     view: view::Resources,
-    encore: Option<encore::Encore>,
-    installed: HashMap<String, encore::InstallKind>,
-    encore_busy: bool,
 }
 
 static APP: Global<Option<State>> = Global::new(None);
@@ -122,6 +111,15 @@ fn visible() -> Vec<Game> {
                 && (query.is_empty() || g.name.to_lowercase().contains(&query))
         })
         .cloned()
+        .collect()
+}
+
+fn recent_games() -> Vec<Game> {
+    let a = state();
+    a.prefs
+        .recently_played
+        .iter()
+        .filter_map(|id| a.games.iter().find(|game| &game.id == id).cloned())
         .collect()
 }
 
@@ -174,7 +172,6 @@ fn update() {
                 a.games = games;
                 a.busy = false;
                 recount();
-                verify_encore();
                 dirty = true;
             }
             Update::Art(id, art) => {
@@ -185,92 +182,12 @@ fn update() {
                     dirty = true;
                 }
             }
-            Update::Encore(available) => {
-                state().encore = Some(available);
-                verify_encore();
-                dirty = true;
-            }
-            Update::EncoreInstalled(revision, installed) if state().revision == revision => {
-                state().installed = installed;
-                dirty = true;
-            }
-            Update::EncorePrepared(result) => {
-                state().encore_busy = false;
-                match result {
-                    Ok(preview) => {
-                        let dialog = format!("{}\n\n{}", preview.game_name, preview.summary);
-                        if app2d::message_box(
-                            &dialog,
-                            &t(
-                                "Preparar com RTX Encore",
-                                "Prepare with RTX Encore",
-                                "Préparer avec RTX Encore",
-                            ),
-                            MB_OKCANCEL | MB_ICONINFORMATION,
-                        ) == IDOK
-                        {
-                            if let Some(engine) = state().encore.clone() {
-                                state().encore_busy = true;
-                                let send = state().send.clone();
-                                std::thread::spawn(move || {
-                                    let _ =
-                                        send.send(Update::EncoreApplied(engine.apply(&preview)));
-                                });
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        app2d::message_box(&error, "RTX Encore", MB_OK | MB_ICONERROR);
-                    }
-                }
-                dirty = true;
-            }
-            Update::EncoreApplied(result) => {
-                state().encore_busy = false;
-                match result {
-                    Ok(message) => {
-                        app2d::message_box(&message, "RTX Encore", MB_OK | MB_ICONINFORMATION);
-                        verify_encore();
-                    }
-                    Err(error) => {
-                        app2d::message_box(&error, "RTX Encore", MB_OK | MB_ICONERROR);
-                    }
-                }
-                dirty = true;
-            }
             _ => {}
         }
     }
     if dirty {
         invalidate();
     }
-}
-
-fn probe_encore() {
-    let a = state();
-    let (send, hub) = (a.send.clone(), a.prefs.encore_hub.clone());
-    std::thread::spawn(move || {
-        let available = hub
-            .as_deref()
-            .map(|path| encore::Encore::with_path(Some(path)))
-            .unwrap_or_else(encore::availability);
-        let _ = send.send(Update::Encore(available));
-    });
-}
-
-fn verify_encore() {
-    let a = state();
-    let Some(engine) = a.encore.clone().filter(|e| e.rtx && a.prefs.encore_enabled) else {
-        return;
-    };
-    let (games, revision, send) = (a.games.clone(), a.revision, a.send.clone());
-    std::thread::spawn(move || {
-        let installed = games
-            .into_iter()
-            .filter_map(|game| engine.installation(&game).map(|kind| (game.id, kind)))
-            .collect();
-        let _ = send.send(Update::EncoreInstalled(revision, installed));
-    });
 }
 
 fn reset_scroll() {
@@ -281,6 +198,9 @@ fn reset_scroll() {
 }
 
 fn persist() {
+    if app2d::modo_foto() {
+        return;
+    }
     if let Err(error) = library::save_preferences(&state().prefs) {
         let context = t(
             "Não foi possível salvar as preferências.",
@@ -320,17 +240,26 @@ fn show_folder(game: &Game) {
 }
 
 fn launch(game: &Game) {
-    if let Err(error) = library::launch(game) {
-        let context = t(
-            "Não foi possível iniciar o jogo",
-            "Couldn’t start the game",
-            "Impossible de lancer le jeu",
-        );
-        app2d::message_box(
-            &format!("{context} « {} ».\n\n{error}", game.name),
-            &title(),
-            MB_OK | MB_ICONERROR,
-        );
+    match library::launch(game) {
+        Ok(()) => {
+            let a = state();
+            a.prefs.record_launch(&game.id);
+            a.recent_offset = 0;
+            persist();
+            invalidate();
+        }
+        Err(error) => {
+            let context = t(
+                "Não foi possível iniciar o jogo",
+                "Couldn’t start the game",
+                "Impossible de lancer le jeu",
+            );
+            app2d::message_box(
+                &format!("{context} « {} ».\n\n{error}", game.name),
+                &title(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
     }
 }
 
@@ -380,10 +309,12 @@ fn dispatch(action: Action, bounds: RectF) {
             reset_scroll();
         }
         Action::Search => {
-            if state().page == Page::Sources {
-                state().page = Page::Library;
-                reset_scroll();
+            let a = state();
+            if matches!(a.page, Page::Home | Page::Sources) {
+                a.page = Page::Library;
             }
+            a.details = false;
+            reset_scroll();
             let search = state().search.clone();
             app2d::field_open(
                 rf(
@@ -441,6 +372,13 @@ fn dispatch(action: Action, bounds: RectF) {
                     state().prefs.manual_folders.push(folder);
                     persist();
                 }
+                if matches!(action, Action::AddFirstFolder) {
+                    let a = state();
+                    a.page = Page::Library;
+                    a.filter = None;
+                    a.search.clear();
+                    reset_scroll();
+                }
                 rescan();
             }
         }
@@ -452,8 +390,6 @@ fn dispatch(action: Action, bounds: RectF) {
             }
         }
         Action::Refresh => rescan(),
-        Action::Settings => state().settings = true,
-        Action::CloseOverlay => state().settings = false,
         Action::Select(id) => {
             let a = state();
             a.selected = Some(id);
@@ -511,74 +447,25 @@ fn dispatch(action: Action, bounds: RectF) {
                 launch(&game);
             }
         }
+        Action::Resume(id) => {
+            if let Some(game) = state().games.iter().find(|g| g.id == id).cloned() {
+                launch(&game);
+            }
+        }
+        Action::RecentPrevious => {
+            let a = state();
+            a.recent_offset = a.recent_offset.saturating_sub(1);
+        }
+        Action::RecentNext => {
+            let a = state();
+            a.recent_offset = a.recent_offset.saturating_add(1);
+        }
         Action::Folder => {
             if let Some(game) = selected() {
                 show_folder(&game);
             }
         }
         Action::Back => state().details = false,
-        Action::ToggleEncore => {
-            state().prefs.encore_enabled = !state().prefs.encore_enabled;
-            persist();
-            verify_encore();
-        }
-        Action::ToggleChips => {
-            state().prefs.encore_chips = !state().prefs.encore_chips;
-            persist();
-        }
-        Action::OpenEncore => {
-            if let Some(available) = state().encore.clone() {
-                if let Err(error) = available.open_hub() {
-                    app2d::message_box(&error, "RTX Encore", MB_OK | MB_ICONERROR);
-                }
-            }
-        }
-        Action::ChooseEncore => {
-            let filters = [
-                ("RTX Encore Hub", "rtx-encore-hub.exe;encorehub.exe"),
-                ("EXE", "*.exe"),
-            ];
-            if let Some(path) = app2d::pick_file(false, &filters, None, None).map(PathBuf::from) {
-                let name = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_ascii_lowercase();
-                if matches!(name.as_str(), "rtx-encore-hub.exe" | "encorehub.exe") {
-                    state().prefs.encore_hub = Some(path);
-                    persist();
-                    probe_encore();
-                } else {
-                    app2d::message_box(
-                        &t(
-                            "Escolha o executável oficial do RTX Encore Hub.",
-                            "Choose the official RTX Encore Hub executable.",
-                            "Sélectionnez l’exécutable officiel de RTX Encore Hub.",
-                        ),
-                        "RTX Encore",
-                        MB_OK | MB_ICONERROR,
-                    );
-                }
-            }
-        }
-        Action::PrepareEncore => {
-            if state().encore_busy {
-                return;
-            }
-            if let (Some(engine), Some(game)) = (state().encore.clone(), selected()) {
-                if engine.cli.is_none() {
-                    if let Err(error) = engine.open_hub_for_game(&game) {
-                        app2d::message_box(&error, "RTX Encore", MB_OK | MB_ICONERROR);
-                    }
-                } else {
-                    state().encore_busy = true;
-                    let send = state().send.clone();
-                    std::thread::spawn(move || {
-                        let _ = send.send(Update::EncorePrepared(engine.preview(&game)));
-                    });
-                }
-            }
-        }
     }
     invalidate();
 }
@@ -593,9 +480,6 @@ fn hit(x: f32, y: f32) -> Option<(RectF, Action)> {
 }
 
 fn scroll(delta: f32, x: f32) {
-    if state().settings {
-        return;
-    }
     let detail = view::detail_at(x) && state().page != Page::Sources;
     let a = state();
     if detail {
@@ -608,9 +492,7 @@ fn scroll(delta: f32, x: f32) {
 
 fn keyboard(hwnd: HWND, key: u16) -> bool {
     if key == VK_ESCAPE.0 {
-        if state().settings {
-            state().settings = false;
-        } else if state().details {
+        if state().details {
             state().details = false;
         } else {
             state().search.clear();
@@ -662,7 +544,7 @@ fn keyboard(hwnd: HWND, key: u16) -> bool {
             .cloned()
         {
             dispatch(action, bounds);
-        } else if key == VK_RETURN.0 && !state().settings {
+        } else if key == VK_RETURN.0 && matches!(state().page, Page::Library | Page::Favorites) {
             if let Some(game) = selected() {
                 dispatch(Action::Select(game.id), RectF::default());
             }
@@ -830,14 +712,14 @@ fn main() {
     let prefs = library::load_preferences();
     *APP.get() = Some(State {
         games: Vec::new(),
-        page: Page::Library,
+        page: Page::Home,
         filter: None,
         selected: None,
         search: String::new(),
         scroll: 0.0,
+        recent_offset: 0,
         detail_scroll: 0.0,
         details: false,
-        settings: false,
         matches: Vec::new(),
         prefs,
         revision: 0,
@@ -850,11 +732,8 @@ fn main() {
         hover: None,
         focused: None,
         view: view::Resources::new(),
-        encore: None,
-        installed: HashMap::new(),
-        encore_busy: false,
     });
-    app2d::set_bar_wanted(42.0);
+    app2d::set_bar_wanted(48.0);
     let (width, height) = photo::requested_size().unwrap_or_else(window_size);
     let Some(hwnd) = app2d::create_main("WacOSGamesWindow", &title(), wnd_proc, width, height)
     else {
@@ -867,7 +746,6 @@ fn main() {
             recount();
         }
     } else {
-        probe_encore();
         unsafe {
             let _ = SetTimer(hwnd, POLL, 70, None);
         }

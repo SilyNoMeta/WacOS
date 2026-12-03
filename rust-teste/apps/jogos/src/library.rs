@@ -54,19 +54,19 @@ pub struct Game {
     pub steam_appid: Option<u32>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Preferences {
     pub favorites: HashSet<String>,
     pub manual_folders: Vec<PathBuf>,
-    pub encore_enabled: bool,
-    pub encore_chips: bool,
-    pub encore_hub: Option<PathBuf>,
+    pub recently_played: Vec<String>,
 }
 
-impl Default for Preferences {
-    fn default() -> Self {
-        Self { favorites: HashSet::new(), manual_folders: Vec::new(), encore_enabled: false, encore_chips: true, encore_hub: None }
+impl Preferences {
+    pub fn record_launch(&mut self, id: &str) {
+        self.recently_played.retain(|entry| entry != id);
+        self.recently_played.insert(0, id.to_owned());
+        self.recently_played.truncate(50);
     }
 }
 
@@ -122,7 +122,7 @@ fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-pub(crate) fn shell_open(target: &OsStr) -> Result<(), String> {
+fn shell_open(target: &OsStr) -> Result<(), String> {
     let wtarget = wide(target);
     let result = unsafe { ShellExecuteW(HWND::default(), PCWSTR::null(), PCWSTR(wtarget.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
     if result.0 as isize > 32 { Ok(()) } else { Err(comum::tr("Não foi possível abrir o jogo.")) }
@@ -773,6 +773,26 @@ pub(crate) mod fixture {
 #[cfg(test)]
 mod tests {
     use super::{fixture::Tree, *};
+
+    #[test]
+    fn launch_history_round_trips_with_existing_preferences() {
+        let tree = Tree::new();
+        let settings = "games.json";
+        tree.write(settings, r#"{"favorites":["steam:620"],"manual_folders":["Arcade"]}"#);
+        let path = tree.path(settings);
+        let mut prefs: Preferences = json_file(&path).unwrap();
+        assert!(prefs.recently_played.is_empty());
+
+        prefs.record_launch("steam:620");
+        prefs.record_launch("epic:game");
+        prefs.record_launch("steam:620");
+        atomic_write(&path, &serde_json::to_vec(&prefs).unwrap()).unwrap();
+
+        let saved: Preferences = json_file(&path).unwrap();
+        assert_eq!(saved.recently_played, ["steam:620", "epic:game"]);
+        assert!(saved.favorites.contains("steam:620"));
+        assert_eq!(saved.manual_folders, [PathBuf::from("Arcade")]);
+    }
 
     #[test]
     fn steam_scans_multiple_libraries_and_prefers_local_client_art() {
