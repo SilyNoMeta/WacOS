@@ -578,6 +578,7 @@ int g_sortCol[T_COUNT] = { 1, 1, 1, 1, 1, 1 };  // índice em COLS[tab]
 bool g_sortAsc[T_COUNT] = { false, false, false, false, false, false };
 DWORD g_sel = 0;                // PID escolhido
 float g_scroll = 0;
+float g_scrollGrab = -1;
 std::wstring g_search;
 bool g_searchFocus;
 std::vector<const Proc*> g_rows;
@@ -749,6 +750,24 @@ const Proc* Selected() { auto it = g_procs.find(g_sel); return it == g_procs.end
 float ListTop() { return TOOLBAR_H + HEADER_H; }
 float ListBottom() { return Client().height - PANEL_H; }
 float MaxScroll() { return std::max(0.f, g_rows.size() * ROW_H + 8 - (ListBottom() - ListTop())); }
+struct Scrollbar {
+    D2D1_RECT_F track, thumb;
+    float limit;
+    float Travel() const { return (track.bottom - track.top) - (thumb.bottom - thumb.top); }
+};
+Scrollbar ListScrollbar() {
+    float top = ListTop(), bottom = ListBottom(), width = Client().width;
+    float height = bottom - top, limit = MaxScroll();
+    if (limit <= 0 || height <= 30) return {};
+    float thumbHeight = std::max(30.f, height * height / (height + limit));
+    float ty = top + (height - thumbHeight) * (std::clamp(g_scroll, 0.f, limit) / limit);
+    return { D2D1::RectF(width - 16, top, width - 6, bottom),
+             D2D1::RectF(width - 13, ty, width - 6, ty + thumbHeight), limit };
+}
+void EndScrollDrag(HWND h) {
+    g_scrollGrab = -1;
+    if (GetCapture() == h) ReleaseCapture();
+}
 float NameW() {  // o nome fica com o que sobra (de 180 a 440; no Tahoe ~420 numa janela de 1228)
     float others = 0;
     for (auto& c : COLS[g_tab]) others += c.w;
@@ -1058,11 +1077,12 @@ void DrawRows(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const Pal& pal) {
     }
     rt->PopAxisAlignedClip();
     // barra de rolagem fina
-    float ms = MaxScroll();
-    if (ms > 0) {
-        float h = bottom - top, th = std::max(30.f, h * h / (h + ms)), ty = top + (h - th) * (g_scroll / ms);
+    auto bar = ListScrollbar();
+    if (bar.limit > 0) {
+        bar.thumb.top += 2;
+        bar.thumb.bottom -= 2;
         br->SetColor(g_dark ? D2D1::ColorF(1, 1, 1, 0.30f) : D2D1::ColorF(0, 0, 0, 0.30f));
-        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(s.width - 11, ty + 2, s.width - 4, ty + th - 2), 3.5f, 3.5f), br);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(bar.thumb, 3.5f, 3.5f), br);
     }
 }
 
@@ -1459,6 +1479,8 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_GETMINMAXINFO: { float sc = Scale(); ((MINMAXINFO*)l)->ptMinTrackSize = { (LONG)(1000 * sc), (LONG)(440 * sc) }; return 0; }
     case WM_SIZE:
         if (g_gfx && w != SIZE_MINIMIZED) { gfx::Resize(LOWORD(l), HIWORD(l)); if (g_tahoe) tahoe::Size(h, LOWORD(l), HIWORD(l), g_dark); }
+        if (w != SIZE_MINIMIZED) g_scroll = std::clamp(g_scroll, 0.f, MaxScroll());
+        if (g_scrollGrab >= 0 && (w == SIZE_MINIMIZED || ListScrollbar().limit <= 0)) EndScrollDrag(h);
         Invalidate();
         return 0;
     case WM_WINDOWPOSCHANGED: if (g_gfx && g_shown) shadow::Update(); break;
@@ -1493,6 +1515,16 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_MOUSEMOVE: {
         float sc = Scale(); D2D1_POINT_2F p{ GET_X_LPARAM(l) / sc, GET_Y_LPARAM(l) / sc };
+        if (g_scrollGrab >= 0) {
+            auto bar = ListScrollbar();
+            if (bar.limit <= 0) EndScrollDrag(h);
+            else {
+                float grabOffset = g_scrollGrab * (bar.thumb.bottom - bar.thumb.top);
+                g_scroll = std::clamp((p.y - bar.track.top - grabOffset) / bar.Travel(), 0.f, 1.f) * bar.limit;
+                Invalidate();
+            }
+            return 0;
+        }
         TRACKMOUSEEVENT t{ sizeof(t), TME_LEAVE, h, 0 }; TrackMouseEvent(&t);
         int hb = -1; for (int k = 0; k < 3; k++) if (In(BtnRect(k), p)) hb = k;
         bool hl = p.x < 82 && p.y < TOOLBAR_H;
@@ -1500,12 +1532,28 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (hb != g_hoverBtn || hl != g_hoverLights) { g_hoverBtn = hb; g_hoverLights = hl; Invalidate(); }
         return 0;
     }
+    case WM_LBUTTONUP: if (g_scrollGrab >= 0) EndScrollDrag(h); return 0;
+    case WM_CANCELMODE: if (g_scrollGrab >= 0) EndScrollDrag(h); break;
+    case WM_CAPTURECHANGED: g_scrollGrab = -1; return 0;
     case WM_MOUSELEAVE: ampliacao::Verde(h, false); if (g_hoverBtn >= 0 || g_hoverLights) { g_hoverBtn = -1; g_hoverLights = false; Invalidate(); } return 0;
     case WM_LBUTTONDBLCLK:
     case WM_LBUTTONDOWN: {
         float sc = Scale(); D2D1_POINT_2F p{ GET_X_LPARAM(l) / sc, GET_Y_LPARAM(l) / sc };
         if (g_sheet != SH_NONE) {
             for (auto& [r, id] : g_sheetBtns) if (In(r, p)) { SheetAction(id); return 0; }
+            return 0;
+        }
+        auto bar = ListScrollbar();
+        if (bar.limit > 0 && In(bar.track, p)) {
+            if (p.y >= bar.thumb.top && p.y < bar.thumb.bottom) {
+                g_scrollGrab = (p.y - bar.thumb.top) / (bar.thumb.bottom - bar.thumb.top);
+                SetCapture(h);
+                if (GetCapture() != h) g_scrollGrab = -1;
+            } else {
+                float page = bar.track.bottom - bar.track.top;
+                g_scroll += p.y < bar.thumb.top ? -page : page;
+                Invalidate();
+            }
             return 0;
         }
         for (int k = 0; k < 3; k++) {
@@ -1577,7 +1625,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_CHAR:
         if (g_searchFocus && w >= 32 && w != 127 && g_search.size() < 60) { g_search += (wchar_t)w; BuildRows(); g_scroll = 0; Invalidate(); }
         return 0;
-    case WM_DESTROY: shadow::Destroy(); PostQuitMessage(0); return 0;
+    case WM_DESTROY: EndScrollDrag(h); shadow::Destroy(); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(h, m, w, l);
 }
