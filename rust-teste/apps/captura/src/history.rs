@@ -35,7 +35,7 @@ impl Filter {
     fn label(self) -> String {
         match self {
             Self::All => localized("Todas as capturas", "All Captures", "Toutes les captures"),
-            Self::Images => localized("Imagens PNG", "PNG Images", "Images PNG"),
+            Self::Images => localized("Imagens", "Images", "Images"),
             Self::Videos => localized("Vídeos MP4", "MP4 Videos", "Vidéos MP4"),
             Self::Gifs => localized("GIFs animados", "Animated GIFs", "GIF animés"),
             Self::Removed => localized("Capturas removidas", "Removed Captures", "Captures retirées"),
@@ -151,10 +151,12 @@ fn collision_suffix(suffix: &str) -> Option<&str> {
 }
 
 fn capture_extension(path: &Path, video: bool) -> bool {
-    let expected = if video { "mp4" } else { "png" };
     path.extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case(expected))
+        .is_some_and(|extension| {
+            if video { extension.eq_ignore_ascii_case("mp4") }
+            else { ["png", "jpg", "jpeg"].iter().any(|expected| extension.eq_ignore_ascii_case(expected)) }
+        })
 }
 
 fn capture_name(path: &Path, video: bool) -> bool {
@@ -167,7 +169,7 @@ fn capture_name(path: &Path, video: bool) -> bool {
     let Some((date, separator)) = (if video {
         stem.strip_prefix("Recording ").map(|rest| (rest, " "))
     } else {
-        const PNG_NAMES: &[(&str, &str)] = &[
+        const SCREENSHOT_NAMES: &[(&str, &str)] = &[
             ("Screenshot ", " at "),
             ("Screenshot ", " "),
             ("Captura de Tela ", " às "),
@@ -183,7 +185,7 @@ fn capture_name(path: &Path, video: bool) -> bool {
             ("Zrzut ekranu ", " o "),
             ("스크린샷 ", " "),
         ];
-        PNG_NAMES.iter().find_map(|(prefix, separator)| {
+        SCREENSHOT_NAMES.iter().find_map(|(prefix, separator)| {
             let rest = stem.strip_prefix(prefix)?;
             rest.get(10..)?
                 .starts_with(separator)
@@ -743,7 +745,7 @@ impl History {
                 text(
                     &rt,
                     &brush,
-                    if gif(&entry.path) { "GIF" } else { "PNG" },
+                    if gif(&entry.path) { "GIF" } else if entry.path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("png")) { "PNG" } else { "JPEG" },
                     &regular,
                     frame,
                     muted,
@@ -838,6 +840,7 @@ unsafe fn entry_menu(hwnd: HWND, point: POINT, row: Option<usize>) {
         ctxmenu::Item::new(if animated { localized("Reproduzir GIF", "Play GIF", "Lire le GIF") } else { tr("Abrir") }, 1),
         ctxmenu::Item::new(localized("Mostrar miniatura novamente", "Show Floating Thumbnail Again", "Afficher de nouveau la miniature"), 2),
         ctxmenu::Item::new(localized("Fixar imagem na tela", "Pin Image on Screen", "Épingler l’image à l’écran"), 3).disabled(video || animated),
+        ctxmenu::Item::new(localized("Informações do arquivo", "File Information", "Informations sur le fichier"), 5),
         ctxmenu::Item::sep(),
         ctxmenu::Item::new(remove, 4),
     ];
@@ -845,6 +848,7 @@ unsafe fn entry_menu(hwnd: HWND, point: POINT, row: Option<usize>) {
         1 => { close(); open_preview(&path.to_string_lossy(), video); }
         2 => { close(); restore_preview(&path, video); }
         3 => { close(); pinned_image::show(&path); }
+        5 => capture_properties(hwnd, &path),
         4 => match set_removed(&path, !removed) {
             Ok(()) => HISTORY.with_borrow_mut(|slot| {
                 if let Some(view) = slot.as_mut() {
@@ -1088,6 +1092,7 @@ mod tests {
             "Screenshot 2026-12-03 at 14.15.16 (1) 3.PNG",
             "Captura de Tela 2026-12-03 às 14.15.16.png",
             "Capture d’écran 2026-12-03 à 14.15.16.png",
+            "Screenshot 2026-12-03 14.15.16.JPG",
         ] {
             assert!(capture_name(Path::new(name), false), "{name}");
         }
@@ -1099,11 +1104,35 @@ mod tests {
             "Screenshot reference.png",
             "Recording backup.mp4",
             "Vacation.png",
+            "Vacation.jpg",
             "Screenshot 2026-12-03 14.15.16 copy.png",
             "Screenshot 2026-12-03 14.15.16.mp4",
         ] {
             assert!(!capture_name(Path::new(name), false), "{name}");
             assert!(!capture_name(Path::new(name), true), "{name}");
         }
+    }
+
+    #[test]
+    fn history_accepts_named_studio_exports_only_when_explicitly_indexed() {
+        let unique = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let folder = std::env::temp_dir().join(format!("wacos-studio-history-test-{unique}"));
+        fs::create_dir(&folder).unwrap();
+        let exported = [folder.join("Walkthrough.gif"), folder.join("Demonstration.mp4")];
+        let unindexed = folder.join("Personal animation.gif");
+        let index = folder.join("test-index.txt");
+        for path in exported.iter().chain([&unindexed]) {
+            fs::write(path, b"non-empty media fixture").unwrap();
+        }
+        fs::write(&index, format!("{}\n{}\n", exported[0].display(), exported[1].display())).unwrap();
+        let entries = collect_from(Some(&index), vec![(folder.clone(), false, false)]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.iter().filter(|entry| Filter::Gifs.includes(entry, false)).count(), 1);
+        assert_eq!(entries.iter().filter(|entry| Filter::Videos.includes(entry, false)).count(), 1);
+        assert!(entries.iter().all(|entry| !Filter::All.includes(entry, true) && Filter::Removed.includes(entry, true)));
+        for path in exported.iter().chain([&unindexed, &index]) {
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(folder).unwrap();
     }
 }

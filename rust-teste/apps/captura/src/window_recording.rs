@@ -1,4 +1,4 @@
-use crate::{capture_device, localized};
+use crate::{capture_device, capture_pool, capture_supported, localized};
 use comum::windows::core::{factory, Error, Interface, Result};
 use comum::windows::Graphics::Capture::*;
 use comum::windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
@@ -8,7 +8,9 @@ use comum::windows::Win32::Foundation::{E_FAIL, HWND};
 use comum::windows::Win32::Graphics::Direct3D11::*;
 use comum::windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use comum::windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use comum::windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsIconic, IsWindowVisible};
+use comum::windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+};
 use std::time::{Duration, Instant};
 
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
@@ -30,30 +32,57 @@ pub(super) struct WindowCapture {
 }
 
 impl WindowCapture {
-    pub(super) fn new(handle: isize, pid: u32, width: i32, height: i32) -> std::result::Result<Self, String> {
+    pub(super) fn new(
+        handle: isize,
+        pid: u32,
+        width: i32,
+        height: i32,
+    ) -> std::result::Result<Self, String> {
         let handle = HWND(handle as *mut _);
         if !window_available(handle, pid) {
-            return Err(localized("A janela selecionada não está mais disponível.", "The selected window is no longer available.", "La fenêtre sélectionnée n’est plus disponible."));
+            return Err(localized(
+                "A janela selecionada não está mais disponível.",
+                "The selected window is no longer available.",
+                "La fenêtre sélectionnée n’est plus disponible.",
+            ));
         }
         Self::open(handle, pid, width as usize, height as usize).map_err(|error| {
-            format!("{} {error}", localized("Não foi possível iniciar a captura isolada da janela.", "Couldn’t start recording the selected window.", "Impossible de démarrer l’enregistrement de cette fenêtre."))
+            format!(
+                "{} {error}",
+                localized(
+                    "Não foi possível iniciar a captura isolada da janela.",
+                    "Couldn’t start recording the selected window.",
+                    "Impossible de démarrer l’enregistrement de cette fenêtre."
+                )
+            )
         })
     }
 
     fn open(handle: HWND, pid: u32, width: usize, height: usize) -> Result<Self> {
-        if !GraphicsCaptureSession::IsSupported()? {
+        if !capture_supported()? {
             return Err(E_FAIL.into());
         }
         let (device, context, graphics_device) = capture_device()?;
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(handle)? };
         let size = item.Size()?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&graphics_device, FORMAT, 2, size)?;
+        let pool = capture_pool(&graphics_device, FORMAT, 2, size)?;
         let session = pool.CreateCaptureSession(&item)?;
         let _ = session.SetIsCursorCaptureEnabled(false);
         let capture = Self {
-            handle, pid, device, context, graphics_device, pool, session, size,
-            staging: None, output: vec![0; width * height * 4], width, height, first_frame: true,
+            handle,
+            pid,
+            device,
+            context,
+            graphics_device,
+            pool,
+            session,
+            size,
+            staging: None,
+            output: vec![0; width * height * 4],
+            width,
+            height,
+            first_frame: true,
         };
         capture.session.StartCapture()?;
         Ok(capture)
@@ -68,14 +97,19 @@ impl WindowCapture {
             if let Ok(frame) = self.pool.TryGetNextFrame() {
                 let result = self.copy(&frame);
                 let _ = frame.Close();
-                let recorded = result.map_err(|error| format!("Windows.Graphics.Capture: {error}"))?;
+                let recorded =
+                    result.map_err(|error| format!("Windows.Graphics.Capture: {error}"))?;
                 self.first_frame &= !recorded;
             }
             if !self.first_frame {
                 return Ok(Some(&self.output));
             }
             if Instant::now() >= deadline {
-                return Err(localized("Nenhum quadro recebido da janela selecionada.", "No video frame received from the selected window.", "Aucune image reçue de la fenêtre sélectionnée."));
+                return Err(localized(
+                    "Nenhum quadro recebido da janela selecionada.",
+                    "No video frame received from the selected window.",
+                    "Aucune image reçue de la fenêtre sélectionnée.",
+                ));
             }
             std::thread::sleep(Duration::from_millis(8));
         }
@@ -96,7 +130,11 @@ impl WindowCapture {
             self.size = size;
             return Ok(false);
         }
-        if self.staging.as_ref().is_none_or(|(w, h, _)| (*w, *h) != (desc.Width, desc.Height)) {
+        if self
+            .staging
+            .as_ref()
+            .is_none_or(|(w, h, _)| (*w, *h) != (desc.Width, desc.Height))
+        {
             let staging_desc = D3D11_TEXTURE2D_DESC {
                 Usage: D3D11_USAGE_STAGING,
                 BindFlags: 0,
@@ -105,18 +143,35 @@ impl WindowCapture {
                 ..desc
             };
             let mut staging = None;
-            unsafe { self.device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
-            self.staging = Some((desc.Width, desc.Height, staging.ok_or_else(|| Error::from(E_FAIL))?));
+            unsafe {
+                self.device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut staging))?
+            };
+            self.staging = Some((
+                desc.Width,
+                desc.Height,
+                staging.ok_or_else(|| Error::from(E_FAIL))?,
+            ));
         }
         let (_, _, staging) = self.staging.as_ref().unwrap();
-        let (width, height) = (desc.Width.min(size.Width as u32) as usize, desc.Height.min(size.Height as u32) as usize);
+        let (width, height) = (
+            desc.Width.min(size.Width as u32) as usize,
+            desc.Height.min(size.Height as u32) as usize,
+        );
         unsafe {
             self.context.CopyResource(staging, &tex);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            self.context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             let stride = mapped.RowPitch as usize;
             let pixels = std::slice::from_raw_parts(mapped.pData.cast(), stride * height);
-            fit_bottom_up(pixels, stride, (width, height), &mut self.output, (self.width, self.height));
+            fit_bottom_up(
+                pixels,
+                stride,
+                (width, height),
+                &mut self.output,
+                (self.width, self.height),
+            );
             self.context.Unmap(staging, 0);
         }
         Ok(true)
@@ -134,14 +189,26 @@ fn window_available(handle: HWND, expected_pid: u32) -> bool {
     let mut pid = 0;
     unsafe {
         GetWindowThreadProcessId(handle, Some(&mut pid));
-        pid != 0 && pid == expected_pid && IsWindowVisible(handle).as_bool() && !IsIconic(handle).as_bool()
+        pid != 0
+            && pid == expected_pid
+            && IsWindowVisible(handle).as_bool()
+            && !IsIconic(handle).as_bool()
     }
 }
 
 /// Windows.Graphics.Capture is top-down. The encoder expects a bottom-up RGB32 DIB.
-fn fit_bottom_up(source: &[u8], stride: usize, (sw, sh): (usize, usize), output: &mut [u8], (width, height): (usize, usize)) {
+fn fit_bottom_up(
+    source: &[u8],
+    stride: usize,
+    (sw, sh): (usize, usize),
+    output: &mut [u8],
+    (width, height): (usize, usize),
+) {
     let scale = (width as f64 / sw as f64).min(height as f64 / sh as f64);
-    let (w, h) = (((sw as f64 * scale).round() as usize).clamp(1, width), ((sh as f64 * scale).round() as usize).clamp(1, height));
+    let (w, h) = (
+        ((sw as f64 * scale).round() as usize).clamp(1, width),
+        ((sh as f64 * scale).round() as usize).clamp(1, height),
+    );
     let (left, top) = ((width - w) / 2, (height - h) / 2);
     if w != width || h != height {
         output.fill(0);
@@ -167,7 +234,9 @@ mod tests {
 
     #[test]
     fn window_frame_ignores_row_padding_and_letterboxes_without_flipping_the_video() {
-        let source = [0, 0, 200, 255, 99, 99, 99, 99, 200, 0, 0, 255, 99, 99, 99, 99];
+        let source = [
+            0, 0, 200, 255, 99, 99, 99, 99, 200, 0, 0, 255, 99, 99, 99, 99,
+        ];
         let mut output = [0; 4 * 2 * 4];
         fit_bottom_up(&source, 8, (1, 2), &mut output, (4, 2));
         assert_eq!(&output[4..8], [200, 0, 0, 255]);
@@ -196,16 +265,51 @@ mod tests {
             let target_brush = CreateSolidBrush(COLORREF(0x0000dc));
             let cover_brush = CreateSolidBrush(COLORREF(0xdc0000));
             for (name, brush) in [(target_class, target_brush), (cover_class, cover_brush)] {
-                let class = WNDCLASSW { hInstance: instance, lpszClassName: name, lpfnWndProc: Some(fixture_proc), hbrBackground: brush, ..Default::default() };
+                let class = WNDCLASSW {
+                    hInstance: instance,
+                    lpszClassName: name,
+                    lpfnWndProc: Some(fixture_proc),
+                    hbrBackground: brush,
+                    ..Default::default()
+                };
                 assert_ne!(RegisterClassW(&class), 0);
             }
-            let target = CreateWindowExW(WS_EX_TOOLWINDOW, target_class, w!(""), WS_POPUP | WS_VISIBLE, 24, 24, 128, 96, None, None, instance, None).unwrap();
+            let target = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                target_class,
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                24,
+                24,
+                128,
+                96,
+                None,
+                None,
+                instance,
+                None,
+            )
+            .unwrap();
             let _ = UpdateWindow(target);
-            let cover = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, cover_class, w!(""), WS_POPUP | WS_VISIBLE, 24, 24, 128, 96, None, None, instance, None).unwrap();
+            let cover = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                cover_class,
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                24,
+                24,
+                128,
+                96,
+                None,
+                None,
+                instance,
+                None,
+            )
+            .unwrap();
             let _ = UpdateWindow(cover);
             let _ = DwmFlush();
             let checked = (|| {
-                let mut recording = WindowCapture::new(target.0 as isize, GetCurrentProcessId(), 128, 96)?;
+                let mut recording =
+                    WindowCapture::new(target.0 as isize, GetCurrentProcessId(), 128, 96)?;
                 let frame = recording.capture()?.ok_or("Target disappeared")?;
                 let middle = (48 * 128 + 64) * 4;
                 Ok::<[u8; 3], String>(frame[middle..middle + 3].try_into().unwrap())
@@ -217,7 +321,10 @@ mod tests {
             let _ = DeleteObject(cover_brush);
             let _ = DeleteObject(target_brush);
             let [b, g, r] = checked.unwrap();
-            assert!(r > 180 && g < 30 && b < 30, "expected target red instead of occluding blue: {r} {g} {b}");
+            assert!(
+                r > 180 && g < 30 && b < 30,
+                "expected target red instead of occluding blue: {r} {g} {b}"
+            );
         }
     }
 }

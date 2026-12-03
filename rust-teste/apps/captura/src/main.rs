@@ -18,13 +18,14 @@ mod shortcut_caption;
 mod scroll_capture;
 mod video_export;
 mod video_studio;
+mod video_timeline;
 
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use comum::app2d::{self, d2d, dw, salvar_png};
-use comum::capture_destination::{self, CaptureKind};
+use comum::capture_destination::{self, CaptureKind, ImageFormat};
 use recording::{Options as RecordingOptions, RecordingAudio, RecordingQuality, Source};
 use comum::windows::core::*;
 use comum::windows::Graphics::Capture::*;
@@ -53,6 +54,7 @@ use comum::windows::Win32::System::Performance::*;
 use comum::windows::Win32::System::Threading::*;
 use comum::windows::Win32::System::WinRT::Direct3D11::*;
 use comum::windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use comum::windows::Win32::System::WinRT::{RoGetActivationFactory, RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use comum::windows::Win32::UI::HiDpi::*;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
 use comum::windows::Win32::UI::Shell::*;
@@ -102,10 +104,15 @@ struct Cfg {
     sel: RECT,
     recording: RecordingOptions,
     preferences: capture_preferences::Preferences,
+    image_format: ImageFormat,
+    jpeg_quality: u8,
+    window_shadow: bool,
+    window_background: u8,
+    window_padding: u16,
 }
 impl Default for Cfg {
     fn default() -> Self {
-        Cfg { dest: 3, other: String::new(), timer: 0, mode: 2, thumb: true, remember: true, pointer: false, copiar: true, has_sel: false, sel: RECT::default(), recording: RecordingOptions::default(), preferences: capture_preferences::Preferences::default() }
+        Cfg { dest: 3, other: String::new(), timer: 0, mode: 2, thumb: true, remember: true, pointer: false, copiar: true, has_sel: false, sel: RECT::default(), recording: RecordingOptions::default(), preferences: capture_preferences::Preferences::default(), image_format: ImageFormat::Png, jpeg_quality: capture_destination::DEFAULT_JPEG_QUALITY, window_shadow: true, window_background: 0, window_padding: 0 }
     }
 }
 fn load_cfg() -> Cfg {
@@ -126,12 +133,20 @@ fn load_cfg() -> Cfg {
             "lembrar" => c.remember = n != 0,
             "ponteiro" => c.pointer = n != 0,
             "copiar" => c.copiar = n != 0,
+            capture_destination::IMAGE_FORMAT_SETTING => c.image_format = ImageFormat::from_setting(v.trim()),
+            capture_destination::JPEG_QUALITY_SETTING => c.jpeg_quality = capture_destination::parse_jpeg_quality(v),
+            "janela_sombra" => c.window_shadow = n != 0,
+            "janela_fundo" => c.window_background = n.clamp(0, 2) as u8,
+            "janela_margem" => c.window_padding = n.clamp(0, 256) as u16,
             "video_audio" => c.recording.audio = match n { 1 => RecordingAudio::Microphone, 2 => RecordingAudio::System, 3 => RecordingAudio::MicrophoneAndSystem, _ => RecordingAudio::Off },
             "video_qualidade" => c.recording.quality = if n == 1 { RecordingQuality::Original } else { RecordingQuality::Efficient },
             "video_cursor" => c.recording.pointer = n == 1,
             "video_camera" => c.recording.camera = n == 1,
+            "video_camera_id" => c.recording.camera_id = v.trim().parse().unwrap_or(0),
             "video_apresentacao" => c.recording.presentation = n == 1,
             "video_teclas" => c.recording.keys = n == 1,
+            "video_fps" => c.recording.fps = if n == 15 || n == 60 { n as u32 } else { 30 },
+            "video_gif" => c.recording.gif = n == 1,
             "selecao" => {
                 let p: Vec<i32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                 if p.len() == 4 && p[2] - p[0] >= 4 && p[3] - p[1] >= 4 {
@@ -151,13 +166,18 @@ fn save_cfg(update_destination: bool) {
     let c = &a().cfg;
     let b = |x: bool| x as i32;
     if let Err(error) = capture_destination::update_capture_settings(|settings| {
+        settings.insert("video_camera_id".into(), c.recording.camera_id.to_string());
         c.preferences.save(settings);
+        settings.insert(capture_destination::IMAGE_FORMAT_SETTING.into(), c.image_format.extension().into());
+        settings.insert(capture_destination::JPEG_QUALITY_SETTING.into(), c.jpeg_quality.to_string());
         for (key, value) in [
             ("temporizador", c.timer), ("modo", c.mode), ("miniatura", b(c.thumb)),
             ("lembrar", b(c.remember)), ("ponteiro", b(c.pointer)), ("copiar", b(c.copiar)),
+            ("janela_sombra", b(c.window_shadow)), ("janela_fundo", c.window_background as i32), ("janela_margem", c.window_padding as i32),
             ("video_audio", match c.recording.audio { RecordingAudio::Off => 0, RecordingAudio::Microphone => 1, RecordingAudio::System => 2, RecordingAudio::MicrophoneAndSystem => 3 }),
             ("video_qualidade", b(c.recording.quality == RecordingQuality::Original)), ("video_cursor", b(c.recording.pointer)), ("video_camera", b(c.recording.camera)),
             ("video_apresentacao", b(c.recording.presentation)), ("video_teclas", b(c.recording.keys)),
+            ("video_fps", c.recording.fps as i32), ("video_gif", b(c.recording.gif)),
         ] {
             settings.insert(key.into(), value.to_string());
         }
@@ -328,18 +348,31 @@ fn wic() -> &'static IWICImagingFactory {
     &a().wic
 }
 fn encode_png(im: &Img, dpi: f32, st: &IStream) -> bool {
+    encode_capture(wic(), im, dpi, st, None).is_ok()
+}
+
+fn matte_white(channel: u8, alpha: u8) -> u8 {
+    let alpha = u32::from(alpha);
+    ((u32::from(channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8
+}
+
+fn encode_capture(factory: &IWICImagingFactory, im: &Img, dpi: f32, st: &IStream, jpeg_quality: Option<u8>) -> Result<()> {
     (|| -> Result<()> {
         unsafe {
-            let enc = wic().CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+            let container = if jpeg_quality.is_some() { &GUID_ContainerFormatJpeg } else { &GUID_ContainerFormatPng };
+            let enc = factory.CreateEncoder(container, std::ptr::null())?;
             enc.Initialize(st, WICBitmapEncoderNoCache)?;
             let mut fr: Option<IWICBitmapFrameEncode> = None;
             let mut bag: Option<IPropertyBag2> = None;
             enc.CreateNewFrame(&mut fr, &mut bag)?;
             let fr = fr.ok_or_else(|| Error::from(E_FAIL))?;
+            if let Some(quality) = jpeg_quality {
+                app2d::wic_jpeg_quality(bag.as_ref().ok_or_else(|| Error::from(E_FAIL))?, quality)?;
+            }
             fr.Initialize(bag.as_ref())?;
             fr.SetSize(im.w as u32, im.h as u32)?;
             fr.SetResolution(dpi as f64, dpi as f64)?; // como o Mac grava 144 ppp nas telas Retina
-            let mut fmt = if im.alpha { GUID_WICPixelFormat32bppBGRA } else { GUID_WICPixelFormat24bppBGR };
+            let mut fmt = if im.alpha && jpeg_quality.is_none() { GUID_WICPixelFormat32bppBGRA } else { GUID_WICPixelFormat24bppBGR };
             fr.SetPixelFormat(&mut fmt)?;
             if fmt == GUID_WICPixelFormat32bppBGRA {
                 let mut b = im.px.clone();
@@ -356,7 +389,13 @@ fn encode_png(im: &Img, dpi: f32, st: &IStream) -> bool {
                     for x in 0..im.w as usize {
                         let s = (y * im.w as usize + x) * 4;
                         let d = y * stride + x * 3;
-                        b[d..d + 3].copy_from_slice(&im.px[s..s + 3]);
+                        if im.alpha {
+                            for channel in 0..3 {
+                                b[d + channel] = matte_white(im.px[s + channel], im.px[s + 3]);
+                            }
+                        } else {
+                            b[d..d + 3].copy_from_slice(&im.px[s..s + 3]);
+                        }
                     }
                 }
                 fr.WritePixels(im.h as u32, stride as u32, &b)?;
@@ -365,14 +404,17 @@ fn encode_png(im: &Img, dpi: f32, st: &IStream) -> bool {
             enc.Commit()
         }
     })()
-    .is_ok()
 }
 fn save_png(im: &Img, dpi: f32, path: &str) -> bool {
+    save_image(im, dpi, path, None)
+}
+
+fn save_image(im: &Img, dpi: f32, path: &str, quality: Option<u8>) -> bool {
     let ok = (|| unsafe {
         let s = wic().CreateStream().ok()?;
         let p = wz(path);
         s.InitializeFromFilename(pc(&p), GENERIC_WRITE.0).ok()?;
-        encode_png(im, dpi, &s.cast().ok()?).then_some(())
+        encode_capture(wic(), im, dpi, &s.cast().ok()?, quality).ok()
     })()
     .is_some();
     if !ok {
@@ -514,14 +556,34 @@ fn capture_device() -> Result<(ID3D11Device, ID3D11DeviceContext, IDirect3DDevic
     }
 }
 
+// Workers start and tear down separate COM apartments. Request factories in the current
+// apartment rather than retaining the generated WinRT statics across worker lifetimes.
+fn capture_supported() -> Result<bool> {
+    unsafe {
+        let factory: IGraphicsCaptureSessionStatics = RoGetActivationFactory(&HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession"))?;
+        let mut supported = false;
+        (factory.vtable().IsSupported)(factory.as_raw(), &mut supported).ok()?;
+        Ok(supported)
+    }
+}
+
+fn capture_pool(device: &IDirect3DDevice, format: DirectXPixelFormat, buffers: i32, size: comum::windows::Graphics::SizeInt32) -> Result<Direct3D11CaptureFramePool> {
+    unsafe {
+        let factory: IDirect3D11CaptureFramePoolStatics2 = RoGetActivationFactory(&HSTRING::from("Windows.Graphics.Capture.Direct3D11CaptureFramePool"))?;
+        let mut pool = std::ptr::null_mut();
+        (factory.vtable().CreateFreeThreaded)(factory.as_raw(), device.as_raw(), format, buffers, size, &mut pool).ok()?;
+        Type::from_abi(pool)
+    }
+}
+
 fn wgc_capture(h: HWND, efb: RECT, mon: Option<HMONITOR>) -> Option<Img> {
     let (hh, mm) = (h.0 as isize, mon.map(|m| m.0 as isize));
     std::thread::spawn(move || -> Option<Img> {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            RoInitialize(RO_INIT_MULTITHREADED).ok()?;
             let r = (|| -> Result<Option<Img>> {
                 let (dev, ctx, wdev) = capture_device()?;
-                if !GraphicsCaptureSession::IsSupported()? {
+                if !capture_supported()? {
                     return Ok(None);
                 }
                 let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
@@ -529,7 +591,7 @@ fn wgc_capture(h: HWND, efb: RECT, mon: Option<HMONITOR>) -> Option<Img> {
                     Some(m) => interop.CreateForMonitor(HMONITOR(m as *mut c_void))?,
                     None => interop.CreateForWindow(HWND(hh as *mut c_void))?,
                 };
-                let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&wdev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, item.Size()?)?;
+                let pool = capture_pool(&wdev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, item.Size()?)?;
                 let ses = pool.CreateCaptureSession(&item)?;
                 let _ = ses.SetIsCursorCaptureEnabled(false);
                 let _ = ses.SetIsBorderRequired(false);
@@ -583,7 +645,7 @@ fn wgc_capture(h: HWND, efb: RECT, mon: Option<HMONITOR>) -> Option<Img> {
                 let _ = pool.Close();
                 Ok(out)
             })();
-            CoUninitialize();
+            RoUninitialize();
             r.ok().flatten()
         }
     })
@@ -657,6 +719,39 @@ fn with_shadow(win: &Img, sc: f32) -> Img {
         }
     }
     Img { w: ow, h: oh, px, alpha: true }
+}
+fn window_backdrop(image: Img, padding: i32, color: Option<[u8; 3]>) -> Img {
+    if image.w <= 0 || image.h <= 0 || (padding == 0 && color.is_none()) {
+        return image;
+    }
+    let (width, height) = (image.w + 2 * padding, image.h + 2 * padding);
+    let mut px = vec![0; width as usize * height as usize * 4];
+    if let Some(color) = color {
+        for pixel in px.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[color[0], color[1], color[2], 255]);
+        }
+    }
+    let stride = image.w as usize * 4;
+    for (row, source) in image.px.chunks_exact(stride).enumerate() {
+        let offset = ((row + padding as usize) * width as usize + padding as usize) * 4;
+        let dest = &mut px[offset..offset + stride];
+        if let Some(color) = color {
+            for (p, s) in dest.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
+                let a = if image.alpha { u32::from(s[3]) } else { 255 };
+                for c in 0..3 {
+                    p[c] = ((u32::from(s[c]) * a + u32::from(color[c]) * (255 - a) + 127) / 255) as u8;
+                }
+            }
+        } else {
+            dest.copy_from_slice(source);
+            if !image.alpha {
+                for alpha in dest[3..].iter_mut().step_by(4) {
+                    *alpha = 255;
+                }
+            }
+        }
+    }
+    Img { w: width, h: height, px, alpha: color.is_none() }
 }
 fn win11() -> bool {
     type Fn_ = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> i32;
@@ -921,11 +1016,13 @@ fn deliver(ims: &mut [Img], dpis: &[f32], clip: bool, wh: &Mon, retake: i32) {
         return;
     }
     let mut first = String::new();
+    let format = a().cfg.image_format;
+    let quality = (format == ImageFormat::Jpeg).then(|| a().cfg.jpeg_quality);
     for (im, dpi) in ims.iter().zip(dpis) {
         if im.w <= 0 {
             continue;
         }
-        let file = match capture_destination::unique_capture_path(CaptureKind::Screenshot) {
+        let file = match capture_destination::unique_screenshot_path(format) {
             Ok(file) => file,
             Err(error) => {
                 capture_error(&localized("Não foi possível salvar a captura.", "Couldn’t save the screenshot.", "Impossible d’enregistrer la capture d’écran."), &error.to_string());
@@ -933,7 +1030,7 @@ fn deliver(ims: &mut [Img], dpis: &[f32], clip: bool, wh: &Mon, retake: i32) {
             }
         };
         let path = file.to_string_lossy();
-        if save_png(im, *dpi, &path) {
+        if save_image(im, *dpi, &path, quality) {
             history::remember(&file);
             let p = wz(&path);
             unsafe { SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, Some(p.as_ptr() as *const c_void), None) };
@@ -953,6 +1050,16 @@ fn deliver(ims: &mut [Img], dpis: &[f32], clip: bool, wh: &Mon, retake: i32) {
         avisa_shell(false);
     }
     if a().cfg.thumb && !first.is_empty() {
+        if format == ImageFormat::Jpeg && ims[0].alpha {
+            for pixel in ims[0].px.chunks_exact_mut(4) {
+                let alpha = pixel[3];
+                for channel in &mut pixel[..3] {
+                    *channel = matte_white(*channel, alpha);
+                }
+                pixel[3] = 255;
+            }
+            ims[0].alpha = false;
+        }
         show_preview(&ims[0], &first, wh, retake);
     }
 }
@@ -1043,7 +1150,13 @@ fn run(j: Job, frozen: Option<&Shot>) {
             let efb = efb_of(j.w);
             wh = mon_index_at(&mons, center(&efb));
             let sc = wh.map(|i| mons[i].sc).unwrap_or(1.0);
-            ims.push(window_image(j.w, efb, frozen, j.shadow, sc));
+            let image = window_image(j.w, efb, frozen, j.shadow && a().cfg.window_shadow, sc);
+            let backdrop = match a().cfg.window_background {
+                1 => Some([255, 255, 255]),
+                2 => Some([32, 30, 28]),
+                _ => None,
+            };
+            ims.push(window_backdrop(image, (a().cfg.window_padding as f32 * sc).round() as i32, backdrop));
             dpis.push(96.0 * sc);
         }
         JobKind::Recording => unreachable!(),
@@ -1101,6 +1214,7 @@ struct Sess {
     force_file: bool,
     record: bool,
     special: Option<i32>,
+    suppressed_thumb: Option<(String, bool)>,
     mode: Mode,
     shot: Shot,
     mons: Vec<Mon>,
@@ -1133,6 +1247,7 @@ impl Default for Sess {
             force_file: false,
             record: false,
             special: None,
+            suppressed_thumb: None,
             mode: Mode::Region,
             shot: Shot::default(),
             mons: Vec::new(),
@@ -1845,6 +1960,13 @@ fn end_session() {
     s.drag = Drag::None;
     s.shot = Shot::default(); // a foto congelada da tela (~20 MB) não fica na memória do residente
 }
+fn cancel_session() {
+    let thumb = ss().suppressed_thumb.take();
+    end_session();
+    if let Some((path, video)) = thumb {
+        restore_preview(std::path::Path::new(&path), video);
+    }
+}
 fn launch(mut j: Job) {
     let s = ss();
     if let Some(kind) = s.special {
@@ -1943,6 +2065,7 @@ fn default_sel() -> RECT {
 }
 fn show_options() {
     use ctxmenu::Item;
+    const JPEG_PRESETS: [u8; 7] = [50, 65, 75, 85, 90, 95, 100];
     (a().cfg.dest, a().cfg.other) = capture_destination::png_destination();
     let c = a().cfg.clone();
     let mut items = if ss().record {
@@ -1950,19 +2073,26 @@ fn show_options() {
         let quality = c.recording.quality;
         vec![
             Item::new(localized("Áudio", "Audio", "Audio"), 0).disabled(true),
-            Item::new(localized("Sem áudio", "No audio", "Sans audio"), 401).checked(sound == RecordingAudio::Off),
-            Item::new(localized("Microfone", "Microphone", "Microphone"), 402).checked(sound == RecordingAudio::Microphone),
-            Item::new(localized("Som do sistema", "System audio", "Son du système"), 403).checked(sound == RecordingAudio::System),
-            Item::new(localized("Microfone e som do sistema", "Microphone and system audio", "Microphone et son du système"), 407).checked(sound == RecordingAudio::MicrophoneAndSystem),
+            Item::new(localized("Sem áudio", "No audio", "Sans audio"), 401).checked(c.recording.gif || sound == RecordingAudio::Off).disabled(c.recording.gif),
+            Item::new(localized("Microfone", "Microphone", "Microphone"), 402).checked(!c.recording.gif && sound == RecordingAudio::Microphone).disabled(c.recording.gif),
+            Item::new(localized("Som do sistema", "System audio", "Son du système"), 403).checked(!c.recording.gif && sound == RecordingAudio::System).disabled(c.recording.gif),
+            Item::new(localized("Microfone e som do sistema", "Microphone and system audio", "Microphone et son du système"), 407).checked(!c.recording.gif && sound == RecordingAudio::MicrophoneAndSystem).disabled(c.recording.gif),
             Item::sep(),
-            Item::new(localized("Registrar cursor e cliques para edição", "Track pointer and clicks for editing", "Suivre le pointeur et les clics pour le montage"), 408).checked(c.recording.pointer),
-            Item::new(localized("Câmera editável no Studio", "Editable camera in Studio", "Caméra modifiable dans Studio"), 409).checked(c.recording.camera),
+            Item::new(localized("Registrar cursor e cliques para edição", "Track pointer and clicks for editing", "Suivre le pointeur et les clics pour le montage"), 408).checked(!c.recording.gif && c.recording.pointer).disabled(c.recording.gif),
+            Item::new(localized("Câmera editável no Studio", "Editable camera in Studio", "Caméra modifiable dans Studio"), 409).checked(!c.recording.gif && c.recording.camera).disabled(c.recording.gif),
+            Item::new(localized("Escolher câmera…", "Choose camera…", "Choisir la caméra…"), 417).disabled(c.recording.gif),
             Item::new(localized("Mostrar atalhos usados", "Show keyboard shortcuts used", "Afficher les raccourcis utilisés"), 410).checked(c.recording.keys),
             Item::new(localized("Modo de apresentação", "Presentation mode", "Mode présentation"), 411).checked(c.recording.presentation),
             Item::sep(),
             Item::new(localized("Qualidade", "Quality", "Qualité"), 0).disabled(true),
-            Item::new(localized("Até 1080p", "Up to 1080p", "Jusqu’à 1080p"), 405).checked(quality == RecordingQuality::Efficient),
-            Item::new(localized("Original (até 4K)", "Original (up to 4K)", "Originale (jusqu’en 4K)"), 406).checked(quality == RecordingQuality::Original),
+            Item::new(localized("Até 1080p", "Up to 1080p", "Jusqu’à 1080p"), 405).checked(!c.recording.gif && quality == RecordingQuality::Efficient).disabled(c.recording.gif),
+            Item::new(localized("Original (até 4K)", "Original (up to 4K)", "Originale (jusqu’en 4K)"), 406).checked(!c.recording.gif && quality == RecordingQuality::Original).disabled(c.recording.gif),
+            Item::new(localized("15 quadros/s", "15 fps", "15 images/s"), 412).checked(c.recording.fps == 15),
+            Item::new(localized("30 quadros/s", "30 fps", "30 images/s"), 413).checked(c.recording.fps == 30 || (c.recording.gif && c.recording.fps == 60)),
+            Item::new(localized("60 quadros/s", "60 fps", "60 images/s"), 414).checked(!c.recording.gif && c.recording.fps == 60).disabled(c.recording.gif),
+            Item::sep(),
+            Item::new("MP4", 415).checked(!c.recording.gif),
+            Item::new(localized("GIF (até 720p, sem áudio)", "GIF (up to 720p, no audio)", "GIF (jusqu’à 720p, sans audio)"), 416).checked(c.recording.gif),
             Item::sep(),
             Item::new(localized("Pasta das gravações…", "Recording folder…", "Dossier des enregistrements…"), 404),
         ]
@@ -1982,6 +2112,30 @@ fn show_options() {
     }
     if !ss().record {
         items.push(Item::new(tr("Outro Local…"), 105));
+        let quality = localized("Qualidade JPEG", "JPEG Quality", "Qualité JPEG");
+        let qualities = JPEG_PRESETS.iter().enumerate().map(|(index, &value)| {
+            Item::new(format!("{value} %"), 542 + index as i32).checked(c.jpeg_quality == value)
+        }).collect();
+        items.push(Item::sep());
+        items.push(Item::new(localized("Formato da imagem", "Image Format", "Format d’image"), 0).sub(vec![
+            Item::new("PNG", 540).checked(c.image_format == ImageFormat::Png),
+            Item::new("JPEG", 541).checked(c.image_format == ImageFormat::Jpeg),
+            Item::sep(),
+            Item::new(format!("{quality} · {} %", c.jpeg_quality), 0).sub(qualities).disabled(c.image_format != ImageFormat::Jpeg),
+        ]));
+        if ss().mode == Mode::Window {
+            let padding = [0, 24, 48, 80].into_iter().enumerate().map(|(index, px)| {
+                Item::new(format!("{px} px"), 554 + index as i32).checked(c.window_padding == px)
+            }).collect();
+            items.push(Item::new(localized("Aparência da janela", "Window Appearance", "Apparence de la fenêtre"), 0).sub(vec![
+                Item::new(localized("Sombra da janela", "Window Shadow", "Ombre de la fenêtre"), 550).checked(c.window_shadow),
+                Item::sep(),
+                Item::new(localized("Fundo transparente", "Transparent Background", "Fond transparent"), 551).checked(c.window_background == 0),
+                Item::new(localized("Fundo branco", "White Background", "Fond blanc"), 552).checked(c.window_background == 1),
+                Item::new(localized("Fundo escuro", "Dark Background", "Fond sombre"), 553).checked(c.window_background == 2),
+                Item::new(localized("Margem", "Padding", "Marge"), 0).sub(padding),
+            ]));
+        }
     }
     items.extend(c.preferences.menus(ss().mode == Mode::Region, ss().record));
     items.extend([
@@ -2054,6 +2208,12 @@ fn show_options() {
     }
     let cfg = &mut a().cfg;
     match id {
+        540 => cfg.image_format = ImageFormat::Png,
+        541 => cfg.image_format = ImageFormat::Jpeg,
+        542..=548 => cfg.jpeg_quality = JPEG_PRESETS[(id - 542) as usize],
+        550 => cfg.window_shadow = !cfg.window_shadow,
+        551..=553 => cfg.window_background = (id - 551) as u8,
+        554..=557 => cfg.window_padding = [0, 24, 48, 80][(id - 554) as usize],
         101 => cfg.dest = 0,
         102 => cfg.dest = 1,
         103 => cfg.dest = 2,
@@ -2092,9 +2252,29 @@ fn show_options() {
         409 => cfg.recording.camera = !cfg.recording.camera,
         410 => cfg.recording.keys = !cfg.recording.keys,
         411 => cfg.recording.presentation = !cfg.recording.presentation,
+        412 => cfg.recording.fps = 15,
+        413 => cfg.recording.fps = 30,
+        414 => cfg.recording.fps = 60,
+        415 => cfg.recording.gif = false,
+        416 => cfg.recording.gif = true,
+        417 => match recording::camera_recording::choices() {
+            Ok(devices) if !devices.is_empty() => {
+                let mut cameras = vec![Item::new(localized("Automática", "Automatic", "Automatique"), 1).checked(cfg.recording.camera_id == 0)];
+                for (i, (camera_id, name)) in devices.iter().enumerate() {
+                    cameras.push(Item::new(name, i as i32 + 2).checked(cfg.recording.camera_id == *camera_id));
+                }
+                match ctxmenu::show_items(oh, p, &cameras) {
+                    0 => (),
+                    1 => cfg.recording.camera_id = 0,
+                    selected => if let Some((id, _)) = devices.get((selected - 2) as usize) { cfg.recording.camera_id = *id; },
+                }
+            }
+            Ok(_) => recording_error(&localized("Nenhuma câmera compatível foi encontrada.", "No compatible camera is available.", "Aucune caméra compatible n’est disponible.")),
+            Err(error) => recording_error(&error),
+        },
         _ => {}
     }
-    if matches!(id, 101..=106 | 201..=203 | 301..=304 | 401..=403 | 405..=411) {
+    if matches!(id, 101..=106 | 201..=203 | 301..=304 | 401..=403 | 405..=417 | 540..=548 | 550..=557) {
         save_cfg(matches!(id, 101..=106));
     }
     ss().hot = -1;
@@ -2104,7 +2284,7 @@ fn show_options() {
 fn bar_click(b: usize) {
     let s = ss();
     match b {
-        B_CLOSE => end_session(),
+        B_CLOSE => cancel_session(),
         B_SCREEN | B_RSCREEN => {
             s.mode = Mode::Screen;
             s.record = b == B_RSCREEN;
@@ -2136,9 +2316,9 @@ fn start_session(kind: i32, flags: isize) {
     let clip = flags & FLAG_CLIPBOARD != 0;
     let force_file = flags & FLAG_FILE != 0;
     let direct = flags & FLAG_DIRECT != 0;
-    let had = a().thumb.is_some();
+    let prior = a().thumb.as_ref().map(|thumb| (thumb.path.clone(), thumb.video));
     destroy_thumb();
-    if had {
+    if prior.is_some() {
         unsafe {
             let _ = DwmFlush(); // a miniatura não pode sair na foto
         }
@@ -2176,6 +2356,7 @@ fn start_session(kind: i32, flags: isize) {
         return;
     }
     s.on = true;
+    s.suppressed_thumb = prior;
     s.bar = kind == 5 || (!direct && matches!(kind, RECORD_SCREEN | RECORD_WINDOW | RECORD_REGION));
     s.clip = clip;
     s.force_file = force_file;
@@ -2390,7 +2571,7 @@ fn on_key(vk: u16, down: bool) {
             invalidate_all();
             return;
         }
-        end_session();
+        cancel_session();
         return;
     }
     if vk == VK_SPACE.0 {
@@ -2728,7 +2909,8 @@ fn start_recording(mut rect: RECT, window: HWND, process: u32, options: Recordin
     let mons = monitors();
     let Some(mon) = mon_index_at(&mons, center(&rect)).or_else(|| mons.iter().position(|m| m.primary)) else { return };
     let monitor = mons[mon];
-    let path = match capture_destination::unique_capture_path(CaptureKind::Recording) {
+    let path = if options.gif { capture_destination::unique_animation_path() } else { capture_destination::unique_capture_path(CaptureKind::Recording) };
+    let path = match path {
         Ok(path) => path,
         Err(error) => {
             recording_error(&error.to_string());
@@ -2876,10 +3058,11 @@ fn thumb_menu(h: HWND) {
         items.push(Item::new(tr("Copiar"), 4));
         items.push(Item::new(localized("Fixar imagem na tela", "Pin Image on Screen", "Épingler l’image à l’écran"), 10));
     } else if video {
-        items.push(Item::new(localized("Reproduzir", "Play", "Lire"), 9));
+        items.push(Item::new(localized("Reproduzir original", "Play original", "Lire l’original"), 9));
     }
     items.extend([
         Item::new(tr("Mostrar no Finder"), 3),
+        Item::new(localized("Informações do arquivo", "File Information", "Informations sur le fichier"), 11),
         Item::new(localized("Refazer", "Retake", "Reprendre"), 7).disabled(a().thumb.as_ref().is_none_or(|t| t.retake == 0)),
         Item::sep(),
         Item::new(tr("Apagar"), 5),
@@ -2916,6 +3099,7 @@ fn thumb_menu(h: HWND) {
             destroy_thumb();
             pinned_image::show(std::path::Path::new(&path));
         }
+        11 => capture_properties(h, std::path::Path::new(&path)),
         3 => {
             let p = wz(&path);
             unsafe {
@@ -2949,14 +3133,27 @@ fn thumb_menu(h: HWND) {
             }
         }
         5 => {
-            // para a Lixeira (dá para desfazer)
+            // Move the original and its own Studio tracks in a single undoable Shell operation.
+            let original = std::path::Path::new(&path);
             let mut from = w(&path);
-            from.extend([0, 0]);
-            let mut op = SHFILEOPSTRUCTW { wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()), fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT).0 as u16, ..Default::default() };
-            unsafe {
-                let _ = SHFileOperationW(&mut op);
+            from.push(0);
+            if video {
+                for track in [pointer_trace::path(original), recording::camera_recording::path(original)] {
+                    if track.is_file() {
+                        use std::os::windows::ffi::OsStrExt;
+                        from.extend(track.as_os_str().encode_wide());
+                        from.push(0);
+                    }
+                }
             }
-            destroy_thumb();
+            from.push(0);
+            let mut op = SHFILEOPSTRUCTW { wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()), fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT).0 as u16, ..Default::default() };
+            let result = unsafe { SHFileOperationW(&mut op) };
+            if result == 0 && !op.fAnyOperationsAborted.as_bool() {
+                destroy_thumb();
+            } else if result != 0 {
+                capture_error(&localized("Não foi possível mover a captura para a Lixeira.", "Couldn’t move the capture to the Recycle Bin.", "Impossible de déplacer la capture dans la Corbeille."), &format!("0x{result:04X}"));
+            }
         }
         6 => thumb_out(),
         7 => unsafe {
@@ -2973,6 +3170,12 @@ fn thumb_menu(h: HWND) {
             destroy_thumb();
         }
         _ => {}
+    }
+}
+fn capture_properties(owner: HWND, path: &std::path::Path) {
+    let value = wz(&path.to_string_lossy());
+    if !unsafe { SHObjectProperties(owner, SHOP_FILEPATH, pc(&value), None) }.as_bool() {
+        capture_error(&localized("Não foi possível abrir as informações do arquivo.", "Couldn’t open file information.", "Impossible d’ouvrir les informations du fichier."), &path.to_string_lossy());
     }
 }
 fn open_preview(path: &str, video: bool) {
@@ -3486,5 +3689,80 @@ fn main() {
         hotkeys::shutdown();
         destroy_overlays();
         OleUninitialize();
+    }
+}
+
+#[cfg(test)]
+mod image_codec_tests {
+    use super::*;
+
+    #[test]
+    fn window_capture_preserves_transparency_or_composes_optional_padding_on_a_solid_background() {
+        let frame = || Img {
+            w: 2, h: 1, px: vec![0, 0, 0, 0, 0, 128, 240, 128], alpha: true,
+        };
+        let plain = window_backdrop(frame(), 0, None);
+        assert_eq!((plain.w, plain.h, plain.alpha), (2, 1, true));
+
+        let transparent = window_backdrop(frame(), 1, None);
+        assert_eq!((transparent.w, transparent.h, transparent.alpha), (4, 3, true));
+        let pixel = |img: &Img, x, y| <[u8; 4]>::try_from(&img.px[((y * img.w + x) * 4) as usize..][..4]).unwrap();
+        assert_eq!(pixel(&transparent, 0, 0), [0, 0, 0, 0]);
+        assert_eq!(pixel(&transparent, 2, 1), [0, 128, 240, 128]);
+
+        let backdrop = window_backdrop(frame(), 1, Some([255, 255, 255]));
+        assert_eq!((backdrop.w, backdrop.h, backdrop.alpha), (4, 3, false));
+        assert_eq!(pixel(&backdrop, 0, 0), [255, 255, 255, 255]);
+        assert_eq!(pixel(&backdrop, 1, 1), [255, 255, 255, 255]);
+        assert_eq!(pixel(&backdrop, 2, 1), [127, 191, 247, 255]);
+    }
+
+    #[test]
+    fn wic_writes_true_jpeg_with_selected_quality_dimensions_and_dpi() {
+        unsafe {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+            let (width, height) = (128i32, 96i32);
+            let mut px = vec![255; (width * height * 4) as usize];
+            let mut noise = 7u32;
+            for pixel in px.chunks_exact_mut(4) {
+                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                pixel[..3].copy_from_slice(&noise.to_le_bytes()[1..]);
+            }
+            // Transparent screenshot pixels are composited onto white for JPEG.
+            for row in px.chunks_exact_mut(width as usize * 4) {
+                row[..64].fill(0);
+            }
+            let image = Img { w: width, h: height, px, alpha: true };
+            let encode = |quality| {
+                let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).unwrap();
+                encode_capture(&factory, &image, 144.0, &stream, Some(quality)).unwrap();
+                let mut status = STATSTG::default();
+                stream.Stat(&mut status, STATFLAG_NONAME).unwrap();
+                let mem = GetHGlobalFromStream(&stream).unwrap();
+                let header = std::slice::from_raw_parts(GlobalLock(mem).cast::<u8>(), 3);
+                assert_eq!(header, [0xFF, 0xD8, 0xFF]);
+                let _ = GlobalUnlock(mem);
+                stream.Seek(0, STREAM_SEEK_SET, None).unwrap();
+                let file = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).unwrap();
+                assert_eq!(file.GetContainerFormat().unwrap(), GUID_ContainerFormatJpeg);
+                let frame = file.GetFrame(0).unwrap();
+                let (mut w, mut h) = (0, 0);
+                frame.GetSize(&mut w, &mut h).unwrap();
+                assert_eq!((w, h), (width as u32, height as u32));
+                let (mut x, mut y) = (0.0, 0.0);
+                frame.GetResolution(&mut x, &mut y).unwrap();
+                assert_eq!((x, y), (144.0, 144.0));
+                let decoded = factory.CreateFormatConverter().unwrap();
+                decoded.Initialize(&frame, &GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).unwrap();
+                let mut white = [0; 3];
+                decoded.CopyPixels(&WICRect { X: 4, Y: 40, Width: 1, Height: 1 }, 3, &mut white).unwrap();
+                assert!(white.iter().all(|&channel| channel > 240));
+                status.cbSize
+            };
+            assert!(encode(95) > encode(50));
+            drop(factory);
+            if com { CoUninitialize(); }
+        }
     }
 }

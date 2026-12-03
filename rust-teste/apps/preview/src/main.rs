@@ -11,6 +11,7 @@ mod form;
 mod project;
 mod recognition;
 mod revision;
+mod sharing;
 mod styles;
 
 use std::collections::VecDeque;
@@ -82,6 +83,7 @@ const T_SPOTLIGHT: i32 = 13;
 const T_COUNTER: i32 = 14;
 const T_OCR_AREA: i32 = 15;
 const T_QR_AREA: i32 = 16;
+const T_DRAG_EXPORT: i32 = -2;
 
 const COLORS: [Cor; 7] = [
     Cor { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
@@ -440,6 +442,7 @@ fn tool_name(tool: i32) -> String {
         T_COUNTER => ("Contador", "Step marker", "Repère numéroté"),
         T_OCR_AREA => ("Copiar texto da área", "Copy text from an area", "Copier le texte d’une zone"),
         T_QR_AREA => ("Ler QR da área", "Scan QR in an area", "Lire un QR dans une zone"),
+        T_DRAG_EXPORT => ("Arrastar imagem PNG", "Drag PNG image", "Glisser l’image PNG"),
         extras::TRANSLATE => ("Selecionar e mover", "Select and move", "Sélectionner et déplacer"),
         extras::SAMPLE => ("Conta-gotas", "Eyedropper", "Pipette"),
         _ => ("Recortar", "Crop", "Recadrer"),
@@ -581,6 +584,8 @@ fn markup_tools(anchor: RectF) {
         styles::append_tool_choices(menu);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         app2d::append_menu(menu, MF_STRING, extras::PALETTE as usize, &capture_text("Paleta personalizada…", "Custom colors…", "Couleurs personnalisées…"));
+        app2d::append_menu(menu, MF_STRING, 6, &capture_text("Copiar imagem", "Copy image", "Copier l’image"));
+        app2d::append_menu(menu, MF_STRING, 7, &capture_text("Capturar cor da tela…", "Pick a screen color…", "Prélever une couleur à l’écran…"));
         if !a().pdf && !a().img_px.is_empty() {
             app2d::append_menu(menu, MF_STRING, extras::PICK_COLOR as usize, &tool_name(extras::SAMPLE));
             extras::append_image_commands(menu);
@@ -603,10 +608,16 @@ fn markup_tools(anchor: RectF) {
             recognize(kind, current_page(), None);
         } else if choice == extras::PALETTE {
             extras::choose_palette();
+        } else if choice == 6 {
+            sharing::copy_image();
+        } else if choice == 7 {
+            a().editor.sampling_screen = true;
+            SetCapture(owner);
+            SetCursor(LoadCursorW(None, IDC_CROSS).unwrap_or_default());
         } else if choice == extras::PICK_COLOR {
             a().editor.selected = None;
             a().tool = extras::SAMPLE;
-        } else if choice >= 100 {
+        } else if (100..=150).contains(&choice) {
             end_sign_capture();
             a().editor.selected = None;
             a().tool = choice - 100;
@@ -795,7 +806,7 @@ fn draw_ann(rt: &ID2D1RenderTarget, an: &Ann, r: RectF, z: f32, draft: bool) {
         let p = |q: Ponto| pt(r.left + q.x * z, r.top + q.y * z);
         let round = a().round.clone();
         let wd = (if an.tool == T_HILITE {
-            16.0
+            an.text.parse::<f32>().ok().filter(|value| (8.0..=40.0).contains(value)).unwrap_or(16.0)
         } else if an.tool == T_SIGN {
             2.2
         } else {
@@ -805,8 +816,20 @@ fn draw_ann(rt: &ID2D1RenderTarget, an: &Ann, r: RectF, z: f32, draft: bool) {
             if let Ok(g) = d2d().CreatePathGeometry() {
                 if let Ok(s) = g.Open() {
                     s.BeginFigure(p(an.pts[0]), D2D1_FIGURE_BEGIN_HOLLOW);
-                    for q in &an.pts[1..] {
-                        s.AddLine(p(*q));
+                    if an.tool == T_PEN && an.pts.len() > 2 {
+                        for pair in an.pts[1..].windows(2) {
+                            let at = p(pair[0]);
+                            let next = p(pair[1]);
+                            let curve = D2D1_QUADRATIC_BEZIER_SEGMENT {
+                                point1: at, point2: pt((at.x + next.x) / 2.0, (at.y + next.y) / 2.0),
+                            };
+                            s.AddQuadraticBezier(&curve);
+                        }
+                        s.AddLine(p(*an.pts.last().unwrap()));
+                    } else {
+                        for q in &an.pts[1..] {
+                            s.AddLine(p(*q));
+                        }
                     }
                     if an.pts.len() == 1 {
                         s.AddLine(p(pt(an.pts[0].x + 0.1, an.pts[0].y)));
@@ -1106,6 +1129,11 @@ fn start_text(page: i32, at: Ponto, x: f32, y: f32, style: i32) {
 
 /// grava um bitmap WIC em PNG (com alfa) ou JPEG
 fn encode(src: &IWICBitmap, out: &str, jpg: bool, dpi: (f64, f64)) -> Result<()> {
+    let quality = if jpg { comum::capture_destination::jpeg_quality() } else { comum::capture_destination::DEFAULT_JPEG_QUALITY };
+    encode_at_quality(src, out, jpg, dpi, quality)
+}
+
+fn encode_at_quality(src: &IWICBitmap, out: &str, jpg: bool, dpi: (f64, f64), quality: u8) -> Result<()> {
     unsafe {
         let wic = &a().wic;
         let (mut wd, mut ht) = (0, 0);
@@ -1116,9 +1144,13 @@ fn encode(src: &IWICBitmap, out: &str, jpg: bool, dpi: (f64, f64)) -> Result<()>
         let enc = wic.CreateEncoder(if jpg { &GUID_ContainerFormatJpeg } else { &GUID_ContainerFormatPng }, std::ptr::null())?;
         enc.Initialize(&st, WICBitmapEncoderNoCache)?;
         let mut fe: Option<IWICBitmapFrameEncode> = None;
-        enc.CreateNewFrame(&mut fe, std::ptr::null_mut())?;
+        let mut bag = None;
+        enc.CreateNewFrame(&mut fe, &mut bag)?;
         let fe = fe.ok_or_else(|| Error::from(E_FAIL))?;
-        fe.Initialize(None)?;
+        if jpg {
+            app2d::wic_jpeg_quality(bag.as_ref().ok_or_else(|| Error::from(E_FAIL))?, quality)?;
+        }
+        fe.Initialize(bag.as_ref())?;
         let fmt = if jpg { GUID_WICPixelFormat24bppBGR } else { GUID_WICPixelFormat32bppBGRA };
         fe.SetSize(wd, ht)?;
         fe.SetResolution(dpi.0, dpi.1)?;
@@ -1250,13 +1282,15 @@ fn analyze_capture(kind: recognition::Kind) {
 }
 
 fn write_capture(path: &Path) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let image = render_export(0, false)?;
+    let jpg = path.extension().and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg"));
+    let image = render_export(0, jpg)?;
     let parent = path.parent().ok_or("Missing screenshot directory")?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
     let tmp = parent.join(format!(".wacos-preview-{}-{stamp}.tmp", std::process::id()));
     std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let result = (|| {
-        encode(&image, &tmp.to_string_lossy(), false, a().img_dpi)?;
+        encode(&image, &tmp.to_string_lossy(), jpg, a().img_dpi)?;
         let destination = wz(&path.to_string_lossy());
         let replacement = wz(&tmp.to_string_lossy());
         unsafe {
@@ -1506,6 +1540,12 @@ unsafe fn paint_markup_bar(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, da
     });
     glyph(rt, br, 0xE712, more);
     a().mbtns.push(MBtn { kind: 4, arg: 0, r: more });
+    if !a().pages.is_empty() {
+        let drag = rf(more.right, cy - 14.0, more.right + 26.0, cy + 14.0);
+        br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, 0.85), col(0.0, 0.0, 0.0, 0.75)));
+        glyph(rt, br, 0xE7AC, drag);
+        a().mbtns.push(MBtn { kind: 5, arg: 0, r: drag });
+    }
     if a().tool == T_SIGN && !capture_edit() && wd > u.right + 200.0 {
         let tip = if a().sign.is_empty() || a().sign_capture { tr("Desenhe a assinatura na página; ela fica guardada.") } else { tr("Clique na página para pôr a assinatura. Botão direito: desenhar outra.") };
         br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, 0.55), col(0.0, 0.0, 0.0, 0.55)));
@@ -1682,7 +1722,12 @@ fn paint() {
             sub = if a().pdf { cf!(tr("Página %d de %d"), current_page() as i32 + 1, a().pages.len() as i32) } else { format!("{} × {}", a().pages[0].w as i32, a().pages[0].h as i32) };
             sub += &format!("   {}%", (zoom() * 100.0).round() as i32);
             if a().markup {
-                sub += &format!("   ·   {}", tool_name(a().hover_tool.unwrap_or(a().tool)));
+                let info = if a().editor.sampling_screen {
+                    capture_text("Clique para capturar a cor", "Click to pick a color", "Cliquez pour prélever une couleur")
+                } else {
+                    tool_name(a().hover_tool.unwrap_or(a().tool))
+                };
+                sub += &format!("   ·   {info}");
             }
             if capture_edit() && a().dirty {
                 sub += &capture_text("   ·   Alterações não salvas", "   ·   Unsaved changes", "   ·   Modifications non enregistrées");
@@ -2110,6 +2155,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
             }
             WM_LBUTTONDOWN => {
+                if a().editor.sampling_screen {
+                    return LRESULT(0);
+                }
                 let s = sc();
                 let (x, y) = (get_x_lparam(l) as f32 / s, get_y_lparam(l) as f32 / s);
                 if let Some(id) = a().btns.iter().find(|b| hit(&b.r, x, y)).map(|b| b.id) {
@@ -2136,6 +2184,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                         1 => extras::color_selected(arg as usize),
                         2 => revision::change(arg != 0),
                         4 => markup_tools(bounds),
+                        5 => sharing::drag_image(),
                         _ if capture_edit() => save_capture(),
                         _ if a().editor.project.is_some() => extras::save_project(false),
                         _ => set_markup(false),
@@ -2207,7 +2256,10 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     if !matches!(tool, T_PEN | T_HILITE | T_SIGN) {
                         pts.push(at);
                     }
-                    a().cur = Ann { page: pg, tool, col: c, pts, text: String::new() };
+                    let text = if tool == T_HILITE && !a().pdf {
+                        effects::highlight_width(&a().img_px, a().img_w, a().img_h, at.x as i32, at.y as i32).to_string()
+                    } else { String::new() };
+                    a().cur = Ann { page: pg, tool, col: c, pts, text };
                     a().drawing = true;
                     SetCapture(h);
                     return LRESULT(0);
@@ -2284,7 +2336,14 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     return LRESULT(0);
                 }
                 let hv = a().btns.iter().rposition(|b| hit(&b.r, x, y)).map(|i| i as i32).unwrap_or(-1);
-                let tool = a().mbtns.iter().find(|b| b.kind == 0 && hit(&b.r, x, y)).map(|b| b.arg);
+                let tool = a().mbtns.iter().find_map(|b| {
+                    if !hit(&b.r, x, y) { return None; }
+                    match b.kind {
+                        0 => Some(b.arg),
+                        5 => Some(T_DRAG_EXPORT),
+                        _ => None,
+                    }
+                });
                 if hv != a().hover_btn || tool != a().hover_tool {
                     a().hover_btn = hv;
                     a().hover_tool = tool;
@@ -2301,6 +2360,18 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
             }
             WM_LBUTTONUP => {
+                if std::mem::take(&mut a().editor.sampling_screen) {
+                    let mut position = POINT::default();
+                    if GetCursorPos(&mut position).is_ok() {
+                        let screen = GetDC(None);
+                        let color = GetPixel(screen, position.x, position.y);
+                        ReleaseDC(None, screen);
+                        extras::apply_sample(color);
+                    }
+                    let _ = ReleaseCapture();
+                    invalidate();
+                    return LRESULT(0);
+                }
                 if a().editor.moving.take().is_some() {
                     let _ = ReleaseCapture();
                     return LRESULT(0);
@@ -2331,6 +2402,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
             }
             WM_CAPTURECHANGED => {
+                a().editor.sampling_screen = false;
                 a().editor.moving = None;
                 a().drawing = false;
                 a().drag = false;
@@ -2378,6 +2450,10 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
             }
             WM_SETCURSOR => {
+                if a().editor.sampling_screen {
+                    SetCursor(LoadCursorW(None, IDC_CROSS).unwrap_or_default());
+                    return LRESULT(1);
+                }
                 if loword(l.0 as usize) == HTCLIENT {
                     let mut p = POINT::default();
                     let _ = GetCursorPos(&mut p);
@@ -2402,6 +2478,11 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_KEYDOWN => {
                 let k = w_.0 as u16;
+                if k == VK_ESCAPE.0 && std::mem::take(&mut a().editor.sampling_screen) {
+                    let _ = ReleaseCapture();
+                    invalidate();
+                    return LRESULT(0);
+                }
                 if k == VK_DELETE.0 {
                     if let Some(index) = a().editor.selected.take().filter(|&index| index < a().anns.len()) {
                         revision::checkpoint(a());
@@ -2420,6 +2501,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 if app2d::key_down(VK_CONTROL.0) {
                     match k {
                         0x4F => open_dialog(),
+                        0x43 => sharing::copy_image(),
                         0x53 if capture_edit() && !app2d::key_down(VK_SHIFT.0) => save_capture(),
                         0x53 if a().editor.project.is_some() && !app2d::key_down(VK_SHIFT.0) => extras::save_project(false),
                         0x53 => export(),
@@ -2698,7 +2780,7 @@ fn main() {
         }
         match arq {
             Some(p) => {
-                if tem_arg("--captura") && ext_of(&p) == "png" {
+                if tem_arg("--captura") && matches!(ext_of(&p).as_str(), "png" | "jpg" | "jpeg") {
                     a().capture = Some(CaptureFile { path: p.clone(), version: None });
                 }
                 open(&p);
@@ -2776,7 +2858,17 @@ mod tests {
         });
         apply_crop(pt(10.0, 10.0), pt(86.0, 66.0));
         assert!(a().dirty);
+        revision::change(false);
+        assert_eq!((a().img_w, a().img_h), (96, 72));
+        assert!(!a().dirty);
+        revision::change(true);
+        assert_eq!((a().img_w, a().img_h), (76, 56));
+        assert!(a().dirty);
         save_capture();
+        assert!(!a().dirty);
+        revision::change(false);
+        assert!(a().dirty);
+        revision::change(true);
         assert!(!a().dirty);
         assert!(!other_editor.is_current());
         assert_eq!(std::fs::metadata(&path).unwrap().created().unwrap(), original_created);
@@ -2794,6 +2886,21 @@ mod tests {
         assert_eq!(pixel(20, 20), [48, 59, 255, 255]);
         assert!((a().img_dpi.0 - 144.0).abs() < 0.1);
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        let jpeg = folder.join("Screenshot fixture.JPEG");
+        let jpeg_path = jpeg.to_string_lossy().into_owned();
+        let output = render_export(0, true).unwrap();
+        encode_at_quality(&output, &jpeg_path, true, (144.0, 144.0), 95).unwrap();
+        a().capture = Some(CaptureFile { path: jpeg_path.clone(), version: None });
+        open(&jpeg_path);
+        apply_crop(pt(2.0, 2.0), pt(68.0, 48.0));
+        save_capture();
+        assert!(!a().dirty);
+        let bytes = std::fs::read(&jpeg).unwrap();
+        assert_eq!(&bytes[..3], &[0xFF, 0xD8, 0xFF]);
+        open(&jpeg_path);
+        assert_eq!((a().img_w, a().img_h), (66, 46));
+        assert!((a().img_dpi.0 - 144.0).abs() < 0.1);
+        std::fs::remove_file(jpeg).unwrap();
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(folder).unwrap();
     }

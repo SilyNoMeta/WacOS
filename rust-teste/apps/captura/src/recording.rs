@@ -28,10 +28,11 @@ mod window_recording;
 use window_recording::WindowCapture;
 #[path = "camera_recording.rs"]
 pub(crate) mod camera_recording;
+use crate::video_export::GifWriter;
 use camera_recording::{Camera, CAMERA_HEIGHT, CAMERA_WIDTH};
 
 const FPS: u32 = 30;
-const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
+#[cfg(test)]
 const FRAME_DURATION: i64 = 10_000_000 / FPS as i64; // unidades de 100 ns
 const RUN: u8 = 0;
 const STOP: u8 = 1;
@@ -57,20 +58,43 @@ pub enum RecordingQuality {
     Original,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(super) struct Options {
     pub audio: RecordingAudio,
     pub quality: RecordingQuality,
     pub pointer: bool,
     pub camera: bool,
+    pub camera_id: u64,
     pub presentation: bool,
     pub keys: bool,
+    pub fps: u32,
+    pub gif: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            audio: RecordingAudio::Off,
+            quality: RecordingQuality::Efficient,
+            pointer: false,
+            camera: false,
+            camera_id: 0,
+            presentation: false,
+            keys: false,
+            fps: FPS,
+            gif: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Source {
     Screen(RECT),
-    Window { handle: isize, process: u32, bounds: RECT },
+    Window {
+        handle: isize,
+        process: u32,
+        bounds: RECT,
+    },
     #[cfg(test)]
     Fixture(RECT),
 }
@@ -101,7 +125,14 @@ impl Recording {
         let thread = thread::Builder::new()
             .name("wacos-recording".into())
             .spawn(move || {
-                let result = run(source, output, options, &worker_control, &worker_paused, poster_sender);
+                let result = run(
+                    source,
+                    output,
+                    options,
+                    &worker_control,
+                    &worker_paused,
+                    poster_sender,
+                );
                 let _ = sender.send(result);
             })
             .map_err(|e| e.to_string())?;
@@ -167,7 +198,11 @@ struct Output {
 
 impl Output {
     fn new(path: PathBuf) -> Self {
-        Self { path, saved: false, camera_path: None }
+        Self {
+            path,
+            saved: false,
+            camera_path: None,
+        }
     }
 }
 
@@ -175,7 +210,9 @@ impl Drop for Output {
     fn drop(&mut self) {
         if !self.saved {
             let _ = std::fs::remove_file(&self.path);
-            if let Some(camera) = &self.camera_path { let _ = std::fs::remove_file(camera); }
+            if let Some(camera) = &self.camera_path {
+                let _ = std::fs::remove_file(camera);
+            }
         }
     }
 }
@@ -204,7 +241,7 @@ fn output_dimensions(width: i32, height: i32, quality: RecordingQuality) -> Opti
 fn run(
     source: Source,
     mut output: Output,
-    options: Options,
+    mut options: Options,
     control: &AtomicU8,
     paused: &AtomicBool,
     poster: mpsc::Sender<(i32, i32, Vec<u8>)>,
@@ -218,9 +255,30 @@ fn run(
         #[cfg(test)]
         Source::Fixture(bounds) => bounds,
     };
-    let (width, height) =
-        output_dimensions(rect.right - rect.left, rect.bottom - rect.top, options.quality)
-            .ok_or("A área de gravação está vazia.")?;
+    let (mut width, mut height) = output_dimensions(
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+        options.quality,
+    )
+    .ok_or("A área de gravação está vazia.")?;
+    let mut fps = if matches!(options.fps, 15 | 30 | 60) {
+        options.fps
+    } else {
+        FPS
+    };
+    if options.gif {
+        options.camera = false;
+        options.audio = RecordingAudio::Off;
+        options.pointer = false;
+        fps = fps.min(30);
+        let scale = (1280.0 / f64::from(width))
+            .min(720.0 / f64::from(height))
+            .min(1.0);
+        width = ((f64::from(width) * scale).round() as i32 & !1).max(2);
+        height = ((f64::from(height) * scale).round() as i32 & !1).max(2);
+    }
+    let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(fps));
+    let frame_duration = TICKS_PER_SECOND / i64::from(fps);
     let _mf = MediaFoundation::start().map_err(|e| format!("Media Foundation: {e}"))?;
     unsafe {
         // A thread é dedicada. A origem negativa dos monitores é mantida na cópia GDI.
@@ -229,33 +287,100 @@ fn run(
     let target = source;
     let mut source = match source {
         Source::Screen(rect) => FrameSource::Screen(Desktop::new(rect, width, height)?),
-        Source::Window { handle, process, .. } => FrameSource::Window(Box::new(WindowCapture::new(handle, process, width, height)?)),
+        Source::Window {
+            handle, process, ..
+        } => FrameSource::Window(Box::new(WindowCapture::new(
+            handle, process, width, height,
+        )?)),
         #[cfg(test)]
-        Source::Fixture(_) => FrameSource::Fixture([35, 155, 75, 255].repeat(width as usize * height as usize)),
+        Source::Fixture(_) => {
+            FrameSource::Fixture([35, 155, 75, 255].repeat(width as usize * height as usize))
+        }
     };
-    let mut writer = Encoder::new(&output.path, width, height, options.audio != RecordingAudio::Off)
-        .map_err(|e| format!("Codificador MP4: {e}"))?;
+    let mut writer = if options.gif {
+        LiveWriter::Gif(
+            GifWriter::new(&output.path, width as usize, height as usize)
+                .map_err(|e| format!("Codificador GIF: {e}"))?,
+            Vec::new(),
+            0,
+        )
+    } else {
+        LiveWriter::Mp4(
+            Encoder::with_fps(
+                &output.path,
+                width,
+                height,
+                options.audio != RecordingAudio::Off,
+                fps,
+            )
+            .map_err(|e| format!("Codificador MP4: {e}"))?,
+        )
+    };
     if control.load(Ordering::Acquire) == CANCEL {
         return Err("Gravação cancelada.".into());
     }
+    let mut pointer = if options.pointer {
+        Some(
+            crate::pointer_trace::PointerTrace::new(&output.path)
+                .map_err(|e| format!("Dados do cursor: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let mut camera = if options.camera {
+        let mut camera = Camera::open(options.camera_id)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while camera
+            .read()
+            .map_err(|error| format!("Câmera: {error}"))?
+            .is_none()
+        {
+            if control.load(Ordering::Acquire) == CANCEL {
+                return Err("Gravação cancelada.".into());
+            }
+            if Instant::now() >= deadline {
+                return Err(super::localized(
+                    "Nenhum quadro recebido da câmera.",
+                    "No video received from the camera.",
+                    "Aucune image reçue de la caméra.",
+                ));
+            }
+            thread::park_timeout(Duration::from_millis(8));
+        }
+        let path = camera_recording::path(&output.path);
+        std::fs::create_dir_all(path.parent().unwrap())
+            .map_err(|error| format!("Câmera: {error}"))?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| format!("Câmera: {error}"))?;
+        output.camera_path = Some(path.clone());
+        let stream =
+            Encoder::with_fps(&path, CAMERA_WIDTH as i32, CAMERA_HEIGHT as i32, false, fps)
+                .map_err(|error| format!("Câmera: {error}"))?;
+        Some((
+            camera,
+            stream,
+            vec![0; CAMERA_WIDTH * CAMERA_HEIGHT * 4],
+            false,
+        ))
+    } else {
+        None
+    };
     let mut audio = if options.audio == RecordingAudio::Off {
         None
     } else {
-        Some(AudioMixer::start(options.audio).map_err(|e| format!("Fonte de áudio indisponível: {e}"))?)
+        Some(
+            AudioMixer::start(options.audio)
+                .map_err(|e| format!("Fonte de áudio indisponível: {e}"))?,
+        )
     };
-    let mut pointer = if options.pointer {
-        Some(crate::pointer_trace::PointerTrace::new(&output.path).map_err(|e| format!("Dados do cursor: {e}"))?)
-    } else { None };
-    let mut camera = if options.camera {
-        let camera = Camera::open()?;
-        let path = camera_recording::path(&output.path);
-        std::fs::create_dir_all(path.parent().unwrap()).map_err(|error| format!("Câmera: {error}"))?;
-        std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|error| format!("Câmera: {error}"))?;
-        output.camera_path = Some(path.clone());
-        let stream = Encoder::new(&path, CAMERA_WIDTH as i32, CAMERA_HEIGHT as i32, false).map_err(|error| format!("Câmera: {error}"))?;
-        Some((camera, stream, vec![0; CAMERA_WIDTH * CAMERA_HEIGHT * 4], false))
-    } else { None };
-    let mut captions = if options.keys { crate::shortcut_caption::Caption::new(width as usize, height as usize) } else { None };
+    let mut captions = if options.keys {
+        crate::shortcut_caption::Caption::new(width as usize, height as usize)
+    } else {
+        None
+    };
     let mut composed = Vec::new();
     let start = Instant::now();
     let mut pause_started = None;
@@ -271,24 +396,32 @@ fn run(
         }
         if state == RUN && paused.load(Ordering::Acquire) {
             if pause_started.is_none() {
-                if let Some(audio) = &mut audio {
-                    audio.drain(&writer, video_end, video_end).map_err(|e| format!("Captura de áudio: {e}"))?;
+                if let (Some(audio), LiveWriter::Mp4(encoder)) = (&mut audio, &writer) {
+                    audio
+                        .drain(encoder, video_end, video_end)
+                        .map_err(|e| format!("Captura de áudio: {e}"))?;
                     audio.timeline.pending.clear();
                 }
-                if let Some(captions) = &mut captions { captions.clear(); }
+                if let Some(captions) = &mut captions {
+                    captions.clear();
+                }
                 pause_started = Some(Instant::now());
             }
             if let Some(audio) = &mut audio {
-                audio.discard().map_err(|e| format!("Captura de áudio: {e}"))?;
+                audio
+                    .discard()
+                    .map_err(|e| format!("Captura de áudio: {e}"))?;
             }
-            thread::park_timeout(FRAME_INTERVAL);
+            thread::park_timeout(frame_interval);
             continue;
         }
         if let Some(begin) = pause_started.take() {
             let elapsed = begin.elapsed();
             pause_time += elapsed;
             if let Some(audio) = &mut audio {
-                audio.discard().map_err(|e| format!("Captura de áudio: {e}"))?;
+                audio
+                    .discard()
+                    .map_err(|e| format!("Captura de áudio: {e}"))?;
                 audio.origin += (elapsed.as_nanos() / 100) as i64;
             }
         }
@@ -305,69 +438,135 @@ fn run(
             FrameSource::Window(window) => match window.capture()? {
                 Some(frame) => frame,
                 None if samples > 0 => break,
-                None => return Err(super::localized("A janela selecionada não está mais disponível.", "The selected window is no longer available.", "La fenêtre sélectionnée n’est plus disponible.")),
+                None => {
+                    return Err(super::localized(
+                        "A janela selecionada não está mais disponível.",
+                        "The selected window is no longer available.",
+                        "La fenêtre sélectionnée n’est plus disponible.",
+                    ))
+                }
             },
         };
         if let Some((camera, stream, pixels, written)) = &mut camera {
-            if let Some((sample, layout)) = camera.read().map_err(|error| format!("Câmera: {error}"))? {
+            if let Some((sample, layout)) =
+                camera.read().map_err(|error| format!("Câmera: {error}"))?
+            {
                 camera_recording::render_track(pixels, sample, layout);
-                stream.write(pixels, timestamp).map_err(|error| format!("Câmera: {error}"))?;
+                stream
+                    .write(pixels, timestamp)
+                    .map_err(|error| format!("Câmera: {error}"))?;
                 *written = true;
             }
         }
         if let Some(captions) = &mut captions {
             composed.clear();
             composed.extend_from_slice(frame);
-            captions.draw(&mut composed, (width as usize, height as usize), target, timestamp);
+            captions.draw(
+                &mut composed,
+                (width as usize, height as usize),
+                target,
+                timestamp,
+            );
             frame = &composed;
         }
         writer
             .write(frame, timestamp)
-            .map_err(|e| format!("Quadro MP4: {e}"))?;
+            .map_err(|e| format!("Quadro da gravação: {e}"))?;
         if let Some(pointer) = &mut pointer {
-            pointer.record(target, timestamp, (width, height)).map_err(|e| format!("Dados do cursor: {e}"))?;
+            pointer
+                .record(target, timestamp, (width, height))
+                .map_err(|e| format!("Dados do cursor: {e}"))?;
         }
         if samples == 0 {
             let _ = poster.send(make_poster(frame, width, height));
         }
-        video_end = timestamp + FRAME_DURATION;
-        if let Some(audio) = &mut audio {
+        video_end = timestamp + frame_duration;
+        if let (Some(audio), LiveWriter::Mp4(encoder)) = (&mut audio, &writer) {
             audio
                 .drain(
-                    &mut writer,
+                    encoder,
                     video_end,
                     (video_end - TICKS_PER_SECOND / 10).max(0),
                 )
                 .map_err(|e| format!("Captura de áudio: {e}"))?;
         }
         samples += 1;
-        thread::park_timeout(FRAME_INTERVAL.saturating_sub(frame_start.elapsed()));
+        thread::park_timeout(frame_interval.saturating_sub(frame_start.elapsed()));
     }
-    if let Some(mut audio) = audio {
-        if pause_started.is_none() {
-            audio.drain(&writer, video_end, video_end).map_err(|e| format!("Captura de áudio: {e}"))?;
-        }
+    if let (Some(mut audio), LiveWriter::Mp4(encoder), None) = (audio, &writer, pause_started) {
+        audio
+            .drain(encoder, video_end, video_end)
+            .map_err(|e| format!("Captura de áudio: {e}"))?;
     }
     if let Some((camera, stream, _, written)) = camera {
         drop(camera);
         if written {
-            stream.finish().map_err(|error| format!("Câmera: {error}"))?;
+            stream
+                .finish()
+                .map_err(|error| format!("Câmera: {error}"))?;
         } else {
             drop(stream);
-            if let Some(path) = output.camera_path.take() { let _ = std::fs::remove_file(path); }
+            if let Some(path) = output.camera_path.take() {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
     writer
-        .finish()
-        .map_err(|e| format!("Finalização MP4: {e}"))?;
+        .finish(video_end)
+        .map_err(|e| format!("Finalização da gravação: {e}"))?;
     if control.load(Ordering::Acquire) == CANCEL {
         return Err("Gravação cancelada.".into());
     }
     if let Some(pointer) = pointer {
-        pointer.finish().map_err(|e| format!("Dados do cursor: {e}"))?;
+        pointer
+            .finish()
+            .map_err(|e| format!("Dados do cursor: {e}"))?;
     }
     output.saved = true;
     Ok(())
+}
+
+enum LiveWriter {
+    Mp4(Encoder),
+    Gif(GifWriter, Vec<u8>, i64),
+}
+
+impl LiveWriter {
+    fn write(
+        &mut self,
+        frame: &[u8],
+        at: i64,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        match self {
+            Self::Mp4(encoder) => encoder.write(frame, at)?,
+            Self::Gif(writer, last, before) => {
+                if !last.is_empty() {
+                    writer.write(last, gif_delay(*before, at))?;
+                }
+                last.clear();
+                last.extend_from_slice(frame);
+                *before = at;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self, end: i64) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        match self {
+            Self::Mp4(encoder) => encoder.finish()?,
+            Self::Gif(mut writer, last, before) => {
+                if !last.is_empty() {
+                    writer.write(&last, gif_delay(before, end))?;
+                }
+                writer.finish()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn gif_delay(before: i64, after: i64) -> u16 {
+    (after / 100_000 - before / 100_000).clamp(1, i64::from(u16::MAX)) as u16
 }
 
 enum FrameSource {
@@ -578,6 +777,7 @@ fn video_type(
 }
 
 impl Encoder {
+    #[cfg(test)]
     fn new(
         path: &Path,
         width: i32,
@@ -587,7 +787,13 @@ impl Encoder {
         Self::with_fps(path, width, height, audio, FPS)
     }
 
-    pub(super) fn with_fps(path: &Path, width: i32, height: i32, audio: bool, fps: u32) -> comum::windows::core::Result<Self> {
+    pub(super) fn with_fps(
+        path: &Path,
+        width: i32,
+        height: i32,
+        audio: bool,
+        fps: u32,
+    ) -> comum::windows::core::Result<Self> {
         unsafe {
             let path = wide_path(path);
             let writer = MFCreateSinkWriterFromURL(PCWSTR(path.as_ptr()), None, None)?;
@@ -595,7 +801,7 @@ impl Encoder {
             mp4.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(fps) << 32) | 1)?;
             mp4.SetUINT32(
                 &MF_MT_AVG_BITRATE,
-                (width as u32 * height as u32 * 4).max(300_000),
+                (width as u32 * height as u32 * 4 * fps / FPS).max(300_000),
             )?;
             let stream = writer.AddStream(&mp4)?;
             let input = video_type(&MFVideoFormat_RGB32, width, height)?;
@@ -627,8 +833,21 @@ impl Encoder {
         }
     }
 
-    pub(super) fn write(&mut self, data: &[u8], timestamp: i64) -> comum::windows::core::Result<()> {
+    pub(super) fn write(
+        &mut self,
+        data: &[u8],
+        timestamp: i64,
+    ) -> comum::windows::core::Result<()> {
         self.write_sample(self.stream, data, timestamp, self.frame_duration)
+    }
+
+    pub(super) fn write_for(
+        &self,
+        data: &[u8],
+        timestamp: i64,
+        duration: i64,
+    ) -> comum::windows::core::Result<()> {
+        self.write_sample(self.stream, data, timestamp, duration)
     }
 
     pub(super) fn write_audio(&self, data: &[u8], frame: i64) -> comum::windows::core::Result<()> {
@@ -718,7 +937,11 @@ impl AudioInput {
             )?;
             let capture: IAudioCaptureClient = client.GetService()?;
             client.Start()?;
-            Ok(Self { client, capture, next_frame: 0 })
+            Ok(Self {
+                client,
+                capture,
+                next_frame: 0,
+            })
         }
     }
 
@@ -748,7 +971,8 @@ impl AudioInput {
                 } else {
                     timeline.written.max(self.next_frame)
                 };
-                let skip = (self.next_frame.max(timeline.written) - first).clamp(0, i64::from(frames));
+                let skip =
+                    (self.next_frame.max(timeline.written) - first).clamp(0, i64::from(frames));
                 if !silent && skip < i64::from(frames) {
                     let packet = slice::from_raw_parts(data, bytes);
                     timeline.add(first + skip, &packet[skip as usize * AUDIO_FRAME_BYTES..]);
@@ -784,8 +1008,14 @@ impl MixBuffer {
     fn add(&mut self, at: i64, data: &[u8]) {
         let first = (at - self.written).max(0) as usize;
         let count = data.len() / AUDIO_FRAME_BYTES;
-        self.pending.resize(self.pending.len().max(first + count), [0; 2]);
-        for (frame, sample) in self.pending.iter_mut().skip(first).zip(data.chunks_exact(AUDIO_FRAME_BYTES)) {
+        self.pending
+            .resize(self.pending.len().max(first + count), [0; 2]);
+        for (frame, sample) in self
+            .pending
+            .iter_mut()
+            .skip(first)
+            .zip(data.chunks_exact(AUDIO_FRAME_BYTES))
+        {
             frame[0] += i32::from(i16::from_le_bytes([sample[0], sample[1]]));
             frame[1] += i32::from(i16::from_le_bytes([sample[2], sample[3]]));
         }
@@ -796,7 +1026,9 @@ impl MixBuffer {
         for _ in 0..count {
             let frame = self.pending.pop_front().unwrap_or([0; 2]);
             for value in frame {
-                bytes.extend_from_slice(&(value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16).to_le_bytes());
+                bytes.extend_from_slice(
+                    &(value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16).to_le_bytes(),
+                );
             }
         }
         self.written += count as i64;
@@ -813,10 +1045,16 @@ struct AudioMixer {
 impl AudioMixer {
     fn start(source: RecordingAudio) -> comum::windows::core::Result<Self> {
         let mut inputs = Vec::new();
-        if matches!(source, RecordingAudio::Microphone | RecordingAudio::MicrophoneAndSystem) {
+        if matches!(
+            source,
+            RecordingAudio::Microphone | RecordingAudio::MicrophoneAndSystem
+        ) {
             inputs.push(AudioInput::start(false)?);
         }
-        if matches!(source, RecordingAudio::System | RecordingAudio::MicrophoneAndSystem) {
+        if matches!(
+            source,
+            RecordingAudio::System | RecordingAudio::MicrophoneAndSystem
+        ) {
             inputs.push(AudioInput::start(true)?);
         }
         let (mut counter, mut frequency) = (0, 0);
@@ -824,18 +1062,30 @@ impl AudioMixer {
             QueryPerformanceFrequency(&mut frequency)?;
             QueryPerformanceCounter(&mut counter)?;
         }
-        let origin = (i128::from(counter) * i128::from(TICKS_PER_SECOND) / i128::from(frequency)) as i64;
-        Ok(Self { inputs, timeline: MixBuffer::default(), origin, report: Vec::with_capacity(AUDIO_FRAME_BYTES * 4800) })
+        let origin =
+            (i128::from(counter) * i128::from(TICKS_PER_SECOND) / i128::from(frequency)) as i64;
+        Ok(Self {
+            inputs,
+            timeline: MixBuffer::default(),
+            origin,
+            report: Vec::with_capacity(AUDIO_FRAME_BYTES * 4800),
+        })
     }
 
-    fn drain(&mut self, encoder: &Encoder, video_end: i64, pad_to: i64) -> comum::windows::core::Result<()> {
+    fn drain(
+        &mut self,
+        encoder: &Encoder,
+        video_end: i64,
+        pad_to: i64,
+    ) -> comum::windows::core::Result<()> {
         for input in &mut self.inputs {
             input.drain(self.origin, video_end, &mut self.timeline)?;
         }
         let end = audio_frames_at(pad_to);
         while self.timeline.written < end {
             let start = self.timeline.written;
-            self.timeline.pop((end - start).min(4800) as usize, &mut self.report);
+            self.timeline
+                .pop((end - start).min(4800) as usize, &mut self.report);
             encoder.write_audio(&self.report, start)?;
         }
         Ok(())
@@ -846,7 +1096,9 @@ impl AudioMixer {
             unsafe {
                 while input.capture.GetNextPacketSize()? != 0 {
                     let (mut data, mut frames, mut flags) = (ptr::null_mut(), 0, 0);
-                    input.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                    input
+                        .capture
+                        .GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
                     input.capture.ReleaseBuffer(frames)?;
                 }
             }
@@ -862,11 +1114,26 @@ mod tests {
     #[test]
     #[ignore = "requires Windows Media Foundation codecs but uses generated pixels only"]
     fn pause_omits_wall_clock_pause_from_recording_timestamps() {
-        let path = std::env::temp_dir().join(format!("wacos-pause-fixture-{}.mp4", std::process::id()));
-        std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
-        let rect = RECT { left: 0, top: 0, right: 320, bottom: 240 };
-        let mut recording = Recording::start_with_options(Source::Fixture(rect), path.clone(), Options::default()).unwrap();
-        assert!(recording.poster.recv_timeout(Duration::from_secs(3)).is_ok());
+        let path =
+            std::env::temp_dir().join(format!("wacos-pause-fixture-{}.mp4", std::process::id()));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 320,
+            bottom: 240,
+        };
+        let mut recording =
+            Recording::start_with_options(Source::Fixture(rect), path.clone(), Options::default())
+                .unwrap();
+        assert!(recording
+            .poster
+            .recv_timeout(Duration::from_secs(3))
+            .is_ok());
         std::thread::sleep(Duration::from_millis(145));
         recording.pause(true);
         std::thread::sleep(Duration::from_millis(700));
@@ -875,18 +1142,90 @@ mod tests {
         recording.stop();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if let Some(result) = recording.result() { result.unwrap(); break; }
+            if let Some(result) = recording.result() {
+                result.unwrap();
+                break;
+            }
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
         let _mf = MediaFoundation::start().unwrap();
         let duration = unsafe {
-            let reader = MFCreateSourceReaderFromURL(PCWSTR(wide_path(&path).as_ptr()), None).unwrap();
-            let length = reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION).unwrap();
+            let reader =
+                MFCreateSourceReaderFromURL(PCWSTR(wide_path(&path).as_ptr()), None).unwrap();
+            let length = reader
+                .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+                .unwrap();
             u64::try_from(&length).unwrap()
         };
         std::fs::remove_file(path).unwrap();
-        assert!((1_900_000..6_500_000).contains(&duration), "paused duration was written into the MP4: {duration}");
+        assert!(
+            (1_900_000..6_500_000).contains(&duration),
+            "paused duration was written into the MP4: {duration}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Windows Imaging Component; source is generated pixels only"]
+    fn direct_gif_recording_writes_multiple_frames_at_the_selected_rate() {
+        let path =
+            std::env::temp_dir().join(format!("wacos-live-gif-fixture-{}.gif", std::process::id()));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 320,
+            bottom: 240,
+        };
+        let mut recording = Recording::start_with_options(
+            Source::Fixture(rect),
+            path.clone(),
+            Options {
+                gif: true,
+                fps: 15,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        assert!(recording
+            .poster
+            .recv_timeout(Duration::from_secs(3))
+            .is_ok());
+        std::thread::sleep(Duration::from_millis(230));
+        recording.stop();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(result) = recording.result() {
+                result.unwrap();
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _mf = MediaFoundation::start().unwrap();
+        let count = unsafe {
+            use comum::windows::Win32::Graphics::Imaging::*;
+            let wic: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL).unwrap();
+            let decoder = wic
+                .CreateDecoderFromFilename(
+                    PCWSTR(wide_path(&path).as_ptr()),
+                    None,
+                    comum::windows::Win32::Foundation::GENERIC_READ,
+                    WICDecodeMetadataCacheOnLoad,
+                )
+                .unwrap();
+            decoder.GetFrameCount().unwrap()
+        };
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            (3..=5).contains(&count),
+            "expected approximately four frames at 15 fps, got {count}"
+        );
     }
 
     #[test]
@@ -897,7 +1236,17 @@ mod tests {
         mix.add(2, &[stereo(30000, -32000), stereo(1500, -1500)].concat());
         let mut output = Vec::new();
         mix.pop(5, &mut output);
-        assert_eq!(output, [stereo(0, 0), stereo(20000, -20000), stereo(31000, i16::MIN), stereo(1500, -1500), stereo(0, 0)].concat());
+        assert_eq!(
+            output,
+            [
+                stereo(0, 0),
+                stereo(20000, -20000),
+                stereo(31000, i16::MIN),
+                stereo(1500, -1500),
+                stereo(0, 0)
+            ]
+            .concat()
+        );
     }
 
     #[test]

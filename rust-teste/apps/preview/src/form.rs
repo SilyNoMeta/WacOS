@@ -2,13 +2,23 @@ use super::*;
 
 /// A small owner-modal numeric form used for precise image and canvas sizes.
 pub fn numbers(title: &str, fields: &[(&str, u32)], owner: HWND) -> Option<Vec<u32>> {
+    numeric_form(title, fields, None, owner).map(|(values, _)| values)
+}
+
+pub fn numeric_form(
+    title: &str,
+    fields: &[(&str, u32)],
+    checkbox: Option<(&str, bool)>,
+    owner: HWND,
+) -> Option<(Vec<u32>, bool)> {
     if fields.is_empty() {
         return None;
     }
     struct Form {
         finished: bool,
         inputs: Vec<HWND>,
-        result: Option<Vec<u32>>,
+        result: Option<(Vec<u32>, bool)>,
+        checkbox: HWND,
     }
 
     unsafe extern "system" fn procedure(
@@ -41,7 +51,10 @@ pub fn numbers(title: &str, fields: &[(&str, u32)], owner: HWND) -> Option<Vec<u
                     })
                     .collect::<Option<Vec<_>>>();
                 if let Some(values) = values {
-                    (*state).result = Some(values);
+                    let checked = !(*state).checkbox.is_invalid()
+                        && SendMessageW((*state).checkbox, BM_GETCHECK, WPARAM(0), LPARAM(0)).0
+                            == 1;
+                    (*state).result = Some((values, checked));
                     (*state).finished = true;
                 } else {
                     let error = wz(&capture_text(
@@ -74,10 +87,12 @@ pub fn numbers(title: &str, fields: &[(&str, u32)], owner: HWND) -> Option<Vec<u
             finished: false,
             inputs: Vec::new(),
             result: None,
+            checkbox: HWND::default(),
         };
         let px = |n: i32| (n as f32 * sc()).round() as i32;
         let width = px(340);
-        let height = px(85 + fields.len() as i32 * 38);
+        let check_height = if checkbox.is_some() { 34 } else { 0 };
+        let height = px(85 + fields.len() as i32 * 38 + check_height);
         let mut rect = RECT::default();
         GetWindowRect(owner, &mut rect).ok()?;
         let title = wz(title);
@@ -153,6 +168,30 @@ pub fn numbers(title: &str, fields: &[(&str, u32)], owner: HWND) -> Option<Vec<u
             }
         }
         let y = 15 + fields.len() as i32 * 38;
+        if let Some((label, checked)) = checkbox {
+            if let Some(control) = child(
+                w!("BUTTON"),
+                label,
+                WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+                RECT {
+                    left: 18,
+                    top: y,
+                    right: 290,
+                    bottom: 24,
+                },
+                3,
+            ) {
+                state.checkbox = control;
+                SendMessageW(control, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(0));
+                SendMessageW(
+                    control,
+                    BM_SETCHECK,
+                    WPARAM(usize::from(checked)),
+                    LPARAM(0),
+                );
+            }
+        }
+        let y = y + check_height;
         for (id, x, label, style) in [
             (
                 2,
@@ -212,5 +251,86 @@ pub fn numbers(title: &str, fields: &[(&str, u32)], owner: HWND) -> Option<Vec<u
         let _ = DestroyWindow(hwnd);
         let _ = SetForegroundWindow(owner);
         state.result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "opens a synthetic native Preview form on the interactive desktop"]
+    fn native_resize_form_accepts_exact_dimensions() {
+        init_app(None);
+        unsafe {
+            let main = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("WacOS Preview · QA"),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                720,
+                560,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            a().hwnd = main;
+            let _ = ShowWindow(main, SW_SHOWNORMAL);
+            let default = format!("{} · {} DPI", idioma::locale(), GetDpiForWindow(main));
+            println!("{default}");
+            let actor = std::thread::spawn(|| {
+                let deadline = Instant::now() + std::time::Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if let Ok(dialog) = FindWindowW(w!("WacOSPreviewNumericForm"), None) {
+                        let mut process = 0;
+                        GetWindowThreadProcessId(dialog, Some(&mut process));
+                        if process == std::process::id() {
+                            if let Ok(width) = GetDlgItem(dialog, 10) {
+                                if let (Ok(height), Ok(checkbox)) =
+                                    (GetDlgItem(dialog, 11), GetDlgItem(dialog, 3))
+                                {
+                                    SendMessageW(
+                                        width,
+                                        WM_SETTEXT,
+                                        WPARAM(0),
+                                        LPARAM(w!("320").0 as isize),
+                                    );
+                                    SendMessageW(
+                                        height,
+                                        WM_SETTEXT,
+                                        WPARAM(0),
+                                        LPARAM(w!("180").0 as isize),
+                                    );
+                                    assert_eq!(
+                                        SendMessageW(checkbox, BM_GETCHECK, WPARAM(0), LPARAM(0)).0,
+                                        1
+                                    );
+                                    SendMessageW(checkbox, BM_CLICK, WPARAM(0), LPARAM(0));
+                                    let _ = PostMessageW(dialog, WM_COMMAND, WPARAM(1), LPARAM(0));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                panic!("Resize dialog not found");
+            });
+            let dialog = capture_text("Redimensionar", "Resize", "Redimensionner");
+            let values = numeric_form(
+                &dialog,
+                &[("Largeur (px)", 96), ("Hauteur (px)", 72)],
+                Some(("Centrer le contenu visible", true)),
+                main,
+            );
+            actor.join().unwrap();
+            assert_eq!(values, Some((vec![320, 180], false)));
+            DestroyWindow(main).unwrap();
+        }
     }
 }

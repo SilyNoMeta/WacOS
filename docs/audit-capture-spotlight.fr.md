@@ -31,6 +31,10 @@ Une fonction de Capture doit être accessible depuis l’outil installé. Pour l
 
 Le moteur OCR utilise les langues disponibles dans Windows. Les supports de travail du Studio sont locaux. Les pistes de caméra et de pointeur servent au montage lorsque leurs options sont activées. La vidéo exportée peut être partagée seule. Le mode présentation sait suspendre les notifications de WacOS. Le démarrage programmatique d’une session de concentration Windows complète est une fonctionnalité à accès restreint. [Documentation Microsoft](https://learn.microsoft.com/en-us/uwp/api/windows.ui.shell.focussessionmanager.trystartfocussession)
 
+Le format image par défaut reste le PNG. Le JPEG se choisit avec sa qualité dans les options de Capture. En JPEG, la transparence est composée sur blanc. Un test a vérifié la signature JPEG, les dimensions et la résolution du fichier à sa réouverture. Pour le glisser-déposer depuis l’éditeur, une cible OLE locale a reçu un unique PNG aplati, avec masque opaque et sans métadonnées textuelles ou EXIF. La remise des données à la cible a été vérifiée indépendamment du déplacement physique de la souris vers une autre application.
+
+Le Studio peut retirer plusieurs intervalles à l’intérieur d’une vidéo et annuler une coupe. Un essai avec trois scènes et du son synthétiques a vérifié les deux passages conservés, la continuité du son à la jonction et le résultat des exports MP4 et GIF. Le suivi du pointeur, les clics, la caméra et l’affichage des combinaisons de touches sont optionnels. Les combinaisons affichées sont incrustées pendant l’enregistrement.
+
 ## Spotlight
 
 Alfred documente les actions contextuelles sur un résultat et les recherches de fichiers par mot-clé. Raycast propose aussi un catalogue de commandes utilisables au clavier. Pour WacOS, les cas prioritaires sont la recherche indexée, les actions sur fichiers et l’identification d’un processus par nom, PID ou port local. [Alfred](https://www.alfredapp.com/help/features/) · [Raycast](https://www.raycast.com/)

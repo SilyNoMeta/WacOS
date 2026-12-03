@@ -70,6 +70,7 @@ pub struct Editor {
     pub crop_aspect: (u32, u32),
     pub history: revision::History,
     pub move_recorded: bool,
+    pub sampling_screen: bool,
     custom: COLORREF,
     favorites: [COLORREF; 16],
     background: Option<Background>,
@@ -175,10 +176,23 @@ pub fn choose_palette() {
     }
 }
 
+pub fn apply_sample(color: COLORREF) {
+    if color.0 == u32::MAX {
+        return;
+    }
+    a().editor.custom = color;
+    a().editor.save();
+    color_selected(COLORS.len());
+}
+
 pub fn color_selected(index: usize) {
     a().color = index;
     let fill = selected_color();
-    if let Some(selected) = a().editor.selected.filter(|&selected| selected < a().anns.len()) {
+    if let Some(selected) = a()
+        .editor
+        .selected
+        .filter(|&selected| selected < a().anns.len())
+    {
         revision::checkpoint(a());
         a().anns[selected].col = fill;
     }
@@ -359,7 +373,12 @@ fn flip(vertical: bool) {
     bake_rotation();
     let state = a();
     revision::checkpoint(state);
-    canvas::flip(Arc::make_mut(&mut state.img_px).as_mut_slice(), state.img_w, state.img_h, vertical);
+    canvas::flip(
+        Arc::make_mut(&mut state.img_px).as_mut_slice(),
+        state.img_w,
+        state.img_h,
+        vertical,
+    );
     for annotation in &mut state.anns {
         for p in &mut annotation.pts {
             if vertical {
@@ -370,7 +389,12 @@ fn flip(vertical: bool) {
         }
     }
     for layer in &mut state.editor.layers {
-        canvas::flip(Arc::make_mut(&mut layer.pixels).as_mut_slice(), layer.width, layer.height, vertical);
+        canvas::flip(
+            Arc::make_mut(&mut layer.pixels).as_mut_slice(),
+            layer.width,
+            layer.height,
+            vertical,
+        );
         layer.screen_bitmap = None;
         let b = layer.bounds;
         layer.bounds = if vertical {
@@ -609,10 +633,34 @@ const RESIZE: i32 = 40;
 const RESIZE_EXACT: i32 = 45;
 const BG_CUSTOM: i32 = 36;
 const BG_IMAGE: i32 = 37;
+const BG_AUTO: i32 = 38;
 const LOAD_PRESET: i32 = 50;
 const SAVE_PRESET: i32 = 53;
 const CROP_RATIO: i32 = 60;
+const FACTORY_BACKGROUND: i32 = 200;
 const RATIOS: [(u32, u32); 5] = [(0, 0), (1, 1), (4, 3), (16, 9), (9, 16)];
+const FACTORY: [(&str, &str, &str, u32); 20] = [
+    ("Papel", "Paper", "Papier", 0xF5F5F4),
+    ("Noite", "Night", "Nuit", 0x26221F),
+    ("Areia", "Sand", "Sable", 0xBCD7E8),
+    ("Argila", "Clay", "Argile", 0x93B5D9),
+    ("Blush", "Blush", "Blush", 0xD6D5F6),
+    ("Orquídea", "Orchid", "Orchidée", 0xDEB2DF),
+    ("Lavanda", "Lavender", "Lavande", 0xF1DEF3),
+    ("Íris", "Iris", "Iris", 0xA57680),
+    ("Gelo", "Ice", "Glace", 0xF3E6D0),
+    ("Céu", "Sky", "Ciel", 0xF6DBAB),
+    ("Oceano", "Ocean", "Océan", 0x8B6319),
+    ("Mar profundo", "Deep sea", "Abysses", 0x4F3122),
+    ("Menta", "Mint", "Menthe", 0xD4EFE2),
+    ("Sálvia", "Sage", "Sauge", 0xAECAAF),
+    ("Floresta", "Forest", "Forêt", 0x3D5A36),
+    ("Lima", "Lime", "Citron vert", 0xBFE99A),
+    ("Sol", "Sun", "Soleil", 0xA6E5F8),
+    ("Pêssego", "Peach", "Pêche", 0xB2D3F9),
+    ("Pôr do sol", "Sunset", "Coucher de soleil", 0x689CE8),
+    ("Borgonha", "Burgundy", "Bordeaux", 0x42347D),
+];
 
 pub unsafe fn append_image_commands(menu: HMENU) {
     let group = |name: String, commands: &[(i32, String)]| {
@@ -783,6 +831,14 @@ pub unsafe fn append_image_commands(menu: HMENU) {
                     "Image d’arrière-plan…",
                 ),
             ),
+            (
+                BG_AUTO,
+                capture_text(
+                    "Cor automática da imagem",
+                    "Automatic color from image",
+                    "Couleur automatique d’après l’image",
+                ),
+            ),
         ],
     );
     let mut presets = Vec::new();
@@ -824,6 +880,21 @@ pub unsafe fn append_image_commands(menu: HMENU) {
             (CROP_RATIO + 4, "9:16".into()),
         ],
     );
+    let factory = FACTORY
+        .iter()
+        .enumerate()
+        .map(|(index, (pt, en, fr, _))| {
+            (FACTORY_BACKGROUND + index as i32, capture_text(pt, en, fr))
+        })
+        .collect::<Vec<_>>();
+    group(
+        capture_text(
+            "Cores de fundo integradas",
+            "Built-in backgrounds",
+            "Fonds intégrés",
+        ),
+        &factory,
+    );
 }
 
 pub fn image_command(command: i32) {
@@ -839,6 +910,11 @@ pub fn image_command(command: i32) {
         }
         BG_LIGHT => background(Background::new(32, (0, 0), 0xF5F5F2)),
         BG_DARK => background(Background::new(64, (0, 0), 0x282424)),
+        BG_AUTO => {
+            let mut config = Background::new(48, (0, 0), canvas::auto_color(&a().img_px));
+            config.balance = true;
+            background(config);
+        }
         BG_SQUARE | BG_WIDE | BG_TALL => {
             let (w, h) = [(1, 1), (16, 9), (9, 16)][(command - BG_SQUARE) as usize];
             if let Some(color) = pick_color(a().editor.custom) {
@@ -863,27 +939,23 @@ pub fn image_command(command: i32) {
                 "Proportions · hauteur",
             );
             let balance = capture_text(
-                "Autoajuste (0/1)",
-                "Auto-balance (0/1)",
-                "Équilibrage automatique (0/1)",
+                "Centralizar o conteúdo visível",
+                "Center visible content",
+                "Centrer le contenu visible",
             );
             let owner = a().hwnd;
-            if let Some(values) = form::numbers(
+            if let Some((values, center)) = form::numeric_form(
                 &title,
-                &[
-                    (&padding, 48),
-                    (&ratio_width, 16),
-                    (&ratio_height, 9),
-                    (&balance, 1),
-                ],
+                &[(&padding, 48), (&ratio_width, 16), (&ratio_height, 9)],
+                Some((&balance, true)),
                 owner,
             ) {
-                if values[0] > 512 || values[1] > 32 || values[2] > 32 || values[3] > 1 {
+                if values[0] > 512 || values[1] > 32 || values[2] > 32 {
                     canvas_error();
                     return;
                 }
                 let mut config = Background::new(values[0], (values[1], values[2]), 0xFFFFFF);
-                config.balance = values[3] == 1;
+                config.balance = center;
                 if command == BG_IMAGE {
                     let Some(path) = pick_file(false, FILTERS, None, None) else {
                         return;
@@ -930,6 +1002,13 @@ pub fn image_command(command: i32) {
             a().tool = T_CROP;
             a().editor.selected = None;
             a().editor.selected_layer = None;
+        }
+        FACTORY_BACKGROUND..=219 => {
+            background(Background::new(
+                48,
+                (0, 0),
+                FACTORY[(command - FACTORY_BACKGROUND) as usize].3,
+            ));
         }
         _ => {}
     }
@@ -1005,7 +1084,5 @@ pub fn sample(at: Ponto) {
     })() else {
         return;
     };
-    a().editor.custom = color;
-    a().editor.save();
-    color_selected(COLORS.len());
+    apply_sample(color);
 }

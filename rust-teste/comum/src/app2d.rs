@@ -541,6 +541,18 @@ pub fn salvar_png(bmp: &IWICBitmap, caminho: &str) -> windows::core::Result<()> 
     }
 }
 
+/// Propriedade VT_R4 do codificador JPEG do Windows, aplicada antes de Initialize.
+pub fn wic_jpeg_quality(
+    bag: &windows::Win32::System::Com::StructuredStorage::IPropertyBag2,
+    quality: u8,
+) -> windows::core::Result<()> {
+    use windows::Win32::System::Com::StructuredStorage::PROPBAG2;
+    let mut name = wz("ImageQuality");
+    let property = PROPBAG2 { pstrName: PWSTR(name.as_mut_ptr()), ..Default::default() };
+    let value = VARIANT::from(quality.clamp(1, 100) as f32 / 100.0);
+    unsafe { bag.Write(1, &property, &value) }
+}
+
 extern "system" fn foto_pre(_: HWND, _: u32, id: usize, _: u32) {
     unsafe {
         let _ = KillTimer(None, id);

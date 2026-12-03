@@ -34,10 +34,18 @@ impl Scene {
             rotation: app.rot,
             pixels: app.img_px.clone(),
             annotations: app.anns.clone(),
-            layers: app.editor.layers.iter().map(|layer| project::Layer {
-                width: layer.width, height: layer.height, bounds: layer.bounds,
-                pixels: layer.pixels.clone(), screen_bitmap: None,
-            }).collect(),
+            layers: app
+                .editor
+                .layers
+                .iter()
+                .map(|layer| project::Layer {
+                    width: layer.width,
+                    height: layer.height,
+                    bounds: layer.bounds,
+                    pixels: layer.pixels.clone(),
+                    screen_bitmap: None,
+                })
+                .collect(),
         }
     }
 
@@ -45,7 +53,8 @@ impl Scene {
         app.editor.history.current = self.revision;
         app.dirty = self.revision != app.editor.history.saved;
         app.img_px = self.pixels;
-        (app.img_w, app.img_h, app.img_dpi, app.rot) = (self.width, self.height, self.dpi, self.rotation);
+        (app.img_w, app.img_h, app.img_dpi, app.rot) =
+            (self.width, self.height, self.dpi, self.rotation);
         app.anns = self.annotations;
         app.editor.layers = self.layers;
         app.editor.selected = None;
@@ -63,7 +72,9 @@ pub fn checkpoint(app: &mut App) {
     history.current = history.serial;
     app.dirty = true;
 
-    while history.past.len() > MAX_STEPS || (history.past.len() > 1 && bytes(&history.past) > MAX_BYTES) {
+    while history.past.len() > MAX_STEPS
+        || (history.past.len() > 1 && bytes(&history.past) > MAX_BYTES)
+    {
         history.past.pop_front();
     }
 }
@@ -76,9 +87,15 @@ fn bytes(history: &VecDeque<Scene>) -> usize {
         for layer in &scene.layers {
             images.insert(Arc::as_ptr(&layer.pixels) as usize, layer.pixels.len());
         }
-        annotations += scene.annotations.iter().map(|an|
-            std::mem::size_of::<Ann>() + an.pts.len() * std::mem::size_of::<Ponto>() + an.text.len()
-        ).sum::<usize>();
+        annotations += scene
+            .annotations
+            .iter()
+            .map(|an| {
+                std::mem::size_of::<Ann>()
+                    + an.pts.len() * std::mem::size_of::<Ponto>()
+                    + an.text.len()
+            })
+            .sum::<usize>();
     }
     annotations + images.values().sum::<usize>()
 }
@@ -89,13 +106,21 @@ pub fn mark_saved(app: &mut App) {
 }
 
 pub fn available(app: &App, redo: bool) -> bool {
-    if redo { !app.editor.history.future.is_empty() } else { !app.editor.history.past.is_empty() }
+    if redo {
+        !app.editor.history.future.is_empty()
+    } else {
+        !app.editor.history.past.is_empty()
+    }
 }
 
 pub fn change(redo: bool) {
     commit_text();
     let app = a();
-    let snapshot = if redo { app.editor.history.future.pop_back() } else { app.editor.history.past.pop_back() };
+    let snapshot = if redo {
+        app.editor.history.future.pop_back()
+    } else {
+        app.editor.history.past.pop_back()
+    };
     let Some(snapshot) = snapshot else { return };
     let current = Scene::new(app);
     if redo {

@@ -118,6 +118,35 @@ pub fn alpha_bounds(pixels: &[u8], width: u32, height: u32) -> Option<(u32, u32,
     (left < right && top < bottom).then_some((left, top, right, bottom))
 }
 
+pub fn auto_color(pixels: &[u8]) -> u32 {
+    let mut groups = [(0u32, [0u32; 3]); 512];
+    let step = (pixels.len() / 4 / 24_000).max(1);
+    for pixel in pixels
+        .chunks_exact(4)
+        .step_by(step)
+        .filter(|pixel| pixel[3] > 240)
+    {
+        let [b, g, r] = [pixel[0], pixel[1], pixel[2]];
+        let extent = u32::from(b.max(g).max(r) - b.min(g).min(r));
+        let weight = 1 + extent / 12;
+        let index = usize::from(b / 32) + usize::from(g / 32) * 8 + usize::from(r / 32) * 64;
+        let (count, sums) = &mut groups[index];
+        *count += weight;
+        for (sum, color) in sums.iter_mut().zip([r, g, b]) {
+            *sum += u32::from(color) * weight;
+        }
+    }
+    let Some((count, sums)) = groups
+        .into_iter()
+        .max_by_key(|(count, _)| *count)
+        .filter(|(count, _)| *count > 0)
+    else {
+        return 0xECE8E0;
+    };
+    let [r, g, b] = sums.map(|sum| ((sum / count) * 3 + 255 * 2) / 5);
+    r | (g << 8) | (b << 16)
+}
+
 pub fn crop_pixels(pixels: &[u8], width: u32, bounds: (u32, u32, u32, u32)) -> Vec<u8> {
     let (left, top, right, bottom) = bounds;
     let mut result = Vec::with_capacity(((right - left) * (bottom - top) * 4) as usize);

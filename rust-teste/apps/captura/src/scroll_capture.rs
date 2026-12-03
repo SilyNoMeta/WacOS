@@ -124,7 +124,7 @@ impl Stitch {
             return Update::Same;
         };
         let (length, across) = self.axis.dimensions(&frame);
-        if (self.extent + delta) * across > LIMIT_PIXELS || self.extent + delta > 32_000 {
+        if (self.extent + delta) * across > LIMIT_PIXELS || self.extent + delta > 16_384 {
             return Update::Full;
         }
         let remaining = (length - delta) as i32;

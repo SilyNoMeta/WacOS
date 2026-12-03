@@ -27,6 +27,45 @@ pub enum CaptureKind {
     Recording,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageFormat {
+    #[default]
+    Png,
+    Jpeg,
+}
+
+impl ImageFormat {
+    pub fn from_setting(value: &str) -> Self {
+        if value.eq_ignore_ascii_case("jpeg") || value.eq_ignore_ascii_case("jpg") {
+            Self::Jpeg
+        } else {
+            Self::Png
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+        }
+    }
+}
+
+pub const IMAGE_FORMAT_SETTING: &str = "imagem_formato";
+pub const JPEG_QUALITY_SETTING: &str = "imagem_qualidade_jpeg";
+pub const DEFAULT_JPEG_QUALITY: u8 = 90;
+
+pub fn parse_jpeg_quality(value: &str) -> u8 {
+    value.trim().parse::<u8>().ok().filter(|quality| (1..=100).contains(quality))
+        .unwrap_or(DEFAULT_JPEG_QUALITY)
+}
+
+pub fn jpeg_quality() -> u8 {
+    png_settings_path().ok().and_then(|path| crate::ajustes::ler(&path).ok())
+        .and_then(|settings| settings.get(JPEG_QUALITY_SETTING).map(|value| parse_jpeg_quality(value)))
+        .unwrap_or(DEFAULT_JPEG_QUALITY)
+}
+
 impl CaptureKind {
     fn file_type(self) -> (&'static str, &'static str) {
         match self {
@@ -243,17 +282,34 @@ pub fn validate_folder(path: &Path) -> io::Result<()> {
 /// Reserva um arquivo novo para evitar sobrescrever capturas mesmo em pedidos simultâneos.
 /// O chamador remove o arquivo se a captura falhar.
 pub fn unique_capture_path(kind: CaptureKind) -> io::Result<PathBuf> {
+    reserve_timestamped(kind, kind.file_type().1)
+}
+
+pub fn unique_animation_path() -> io::Result<PathBuf> {
+    reserve_timestamped(CaptureKind::Recording, "gif")
+}
+
+pub fn unique_screenshot_path(format: ImageFormat) -> io::Result<PathBuf> {
+    reserve_timestamped(CaptureKind::Screenshot, format.extension())
+}
+
+fn reserve_timestamped(kind: CaptureKind, extension: &str) -> io::Result<PathBuf> {
     let folder = capture_folder(kind)?;
     let t = unsafe { GetLocalTime() };
     let stamp = format!(
         "{:04}-{:02}-{:02} {:02}.{:02}.{:02}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     );
-    reserve_capture_path(&folder, kind, &stamp)
+    reserve_capture_path_with_extension(&folder, kind, &stamp, extension)
 }
 
+#[cfg(test)]
 fn reserve_capture_path(folder: &Path, kind: CaptureKind, stamp: &str) -> io::Result<PathBuf> {
-    let (prefix, extension) = kind.file_type();
+    reserve_capture_path_with_extension(folder, kind, stamp, kind.file_type().1)
+}
+
+fn reserve_capture_path_with_extension(folder: &Path, kind: CaptureKind, stamp: &str, extension: &str) -> io::Result<PathBuf> {
+    let (prefix, _) = kind.file_type();
     for n in 0..10_000 {
         let file = if n == 0 {
             format!("{prefix} {stamp}.{extension}")
@@ -337,6 +393,7 @@ mod tests {
         fs::write(&png, b"existing capture").unwrap();
         let other_png = reserve_capture_path(&dir.0, CaptureKind::Screenshot, stamp).unwrap();
         let mp4 = reserve_capture_path(&dir.0, CaptureKind::Recording, stamp).unwrap();
+        let jpg = reserve_capture_path_with_extension(&dir.0, CaptureKind::Screenshot, stamp, ImageFormat::Jpeg.extension()).unwrap();
         assert_eq!(fs::read(png).unwrap(), b"existing capture");
         assert_eq!(
             other_png.file_name().unwrap(),
@@ -346,6 +403,10 @@ mod tests {
             mp4.file_name().unwrap(),
             "Recording 2026-12-03 14.15.16.mp4"
         );
+        assert_eq!(jpg.file_name().unwrap(), "Screenshot 2026-12-03 14.15.16.jpg");
+        assert_eq!(ImageFormat::from_setting(""), ImageFormat::Png);
+        assert_eq!(parse_jpeg_quality(""), DEFAULT_JPEG_QUALITY);
+        assert_eq!(parse_jpeg_quality("73"), 73);
     }
 
     #[test]

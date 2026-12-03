@@ -55,9 +55,21 @@ struct Colors {
 fn colors(dark: bool) -> Colors {
     let rgb = comum::app2d::colorref;
     if dark {
-        Colors { background: rgb(30, 30, 33), list: rgb(38, 38, 41), text: rgb(242, 242, 247), button: rgb(55, 55, 59), border: rgb(86, 86, 91) }
+        Colors {
+            background: rgb(30, 30, 33),
+            list: rgb(38, 38, 41),
+            text: rgb(242, 242, 247),
+            button: rgb(55, 55, 59),
+            border: rgb(86, 86, 91),
+        }
     } else {
-        Colors { background: rgb(247, 247, 249), list: rgb(255, 255, 255), text: rgb(29, 29, 31), button: rgb(255, 255, 255), border: rgb(191, 191, 197) }
+        Colors {
+            background: rgb(247, 247, 249),
+            list: rgb(255, 255, 255),
+            text: rgb(29, 29, 31),
+            button: rgb(255, 255, 255),
+            border: rgb(191, 191, 197),
+        }
     }
 }
 
@@ -94,26 +106,47 @@ pub fn show() {
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
         let monitors = super::monitors();
-        let Some(monitor) = monitors.iter().find(|monitor| super::in_rc(&monitor.rc, cursor)).or(monitors.first()) else {
+        let Some(monitor) = monitors
+            .iter()
+            .find(|monitor| super::in_rc(&monitor.rc, cursor))
+            .or(monitors.first())
+        else {
             return;
         };
         let style = WS_CAPTION | WS_SYSMENU;
         let ex = WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME;
         let work = monitor.work;
         // Preserve os controles em telas cujo espaço útil é menor que o tamanho preferido.
-        let scale = monitor.sc
+        let scale = monitor
+            .sc
             .min((work.right - work.left) as f32 / 666.0)
             .min((work.bottom - work.top) as f32 / 450.0);
         let px = |dip: i32| (dip as f32 * scale).round() as i32;
-        let mut outer = RECT { left: 0, top: 0, right: px(640), bottom: px(402) };
+        let mut outer = RECT {
+            left: 0,
+            top: 0,
+            right: px(640),
+            bottom: px(402),
+        };
         let dpi = (monitor.sc * 96.0).round() as u32;
         let _ = AdjustWindowRectExForDpi(&mut outer, style, false, ex, dpi);
         let width = outer.right - outer.left;
         let height = outer.bottom - outer.top;
         let title = wz(&tr(TITLE));
-        let Ok(window) = CreateWindowExW(ex, CLASS, pc(&title), style,
-            (work.left + work.right - width) / 2, (work.top + work.bottom - height) / 2,
-            width, height, None, None, instance, None) else {
+        let Ok(window) = CreateWindowExW(
+            ex,
+            CLASS,
+            pc(&title),
+            style,
+            (work.left + work.right - width) / 2,
+            (work.top + work.bottom - height) / 2,
+            width,
+            height,
+            None,
+            None,
+            instance,
+            None,
+        ) else {
             return;
         };
         let dark = comum::app2d::dark();
@@ -123,51 +156,149 @@ pub fn show() {
             let _ = DwmSetWindowAttribute(window, attribute, (&color as *const COLORREF).cast(), 4);
         };
         let dark_value = i32::from(dark);
-        let _ = DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark_value as *const i32).cast(), 4);
+        let _ = DwmSetWindowAttribute(
+            window,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_value as *const i32).cast(),
+            4,
+        );
         set_frame(DWMWA_CAPTION_COLOR, shade.background);
         set_frame(DWMWA_TEXT_COLOR, shade.text);
         set_frame(DWMWA_BORDER_COLOR, shade.border);
-        let classes = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES };
+        let classes = INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_LISTVIEW_CLASSES,
+        };
         let _ = InitCommonControlsEx(&classes);
 
         let mut metrics = NONCLIENTMETRICSW {
             cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
             ..Default::default()
         };
-        let _ = SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, metrics.cbSize,
-            Some(&mut metrics as *mut _ as *mut c_void), 0, (scale * 96.0).round() as u32);
+        let _ = SystemParametersInfoForDpi(
+            SPI_GETNONCLIENTMETRICS.0,
+            metrics.cbSize,
+            Some(&mut metrics as *mut _ as *mut c_void),
+            0,
+            (scale * 96.0).round() as u32,
+        );
         let font = CreateFontIndirectW(&metrics.lfMessageFont);
         let child = |class, text: &str, styles, ex, id, rect: [i32; 4]| {
             let text = wz(&tr(text));
             let [x, y, width, height] = rect.map(px);
-            let control = CreateWindowExW(ex, class, pc(&text), WS_CHILD | WS_VISIBLE | styles,
-                x, y, width, height, window, HMENU(id as *mut c_void), instance, None).unwrap_or_default();
+            let control = CreateWindowExW(
+                ex,
+                class,
+                pc(&text),
+                WS_CHILD | WS_VISIBLE | styles,
+                x,
+                y,
+                width,
+                height,
+                window,
+                HMENU(id as *mut c_void),
+                instance,
+                None,
+            )
+            .unwrap_or_default();
             SendMessageW(control, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(0));
             control
         };
-        child(w!("STATIC"), "Ações e atalhos globais", WINDOW_STYLE(0), WINDOW_EX_STYLE(0), 0usize, [24, 21, 592, 21]);
-        let list = child(WC_LISTVIEWW, "", WS_TABSTOP | WINDOW_STYLE(LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER),
-            WINDOW_EX_STYLE(0), LIST, [24, 49, 592, 230]);
-        let theme = if dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
+        child(
+            w!("STATIC"),
+            "Ações e atalhos globais",
+            WINDOW_STYLE(0),
+            WINDOW_EX_STYLE(0),
+            0usize,
+            [24, 21, 592, 21],
+        );
+        let list = child(
+            WC_LISTVIEWW,
+            "",
+            WS_TABSTOP
+                | WINDOW_STYLE(LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER),
+            WINDOW_EX_STYLE(0),
+            LIST,
+            [24, 49, 592, 230],
+        );
+        let theme = if dark {
+            w!("DarkMode_Explorer")
+        } else {
+            w!("Explorer")
+        };
         let _ = SetWindowTheme(list, theme, PCWSTR::null());
-        SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, WPARAM(0), LPARAM((LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize));
-        SendMessageW(list, LVM_SETBKCOLOR, WPARAM(0), LPARAM(shade.list.0 as isize));
-        SendMessageW(list, LVM_SETTEXTBKCOLOR, WPARAM(0), LPARAM(CLR_NONE as isize));
-        SendMessageW(list, LVM_SETTEXTCOLOR, WPARAM(0), LPARAM(shade.text.0 as isize));
+        SendMessageW(
+            list,
+            LVM_SETEXTENDEDLISTVIEWSTYLE,
+            WPARAM(0),
+            LPARAM((LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize),
+        );
+        SendMessageW(
+            list,
+            LVM_SETBKCOLOR,
+            WPARAM(0),
+            LPARAM(shade.list.0 as isize),
+        );
+        SendMessageW(
+            list,
+            LVM_SETTEXTBKCOLOR,
+            WPARAM(0),
+            LPARAM(CLR_NONE as isize),
+        );
+        SendMessageW(
+            list,
+            LVM_SETTEXTCOLOR,
+            WPARAM(0),
+            LPARAM(shade.text.0 as isize),
+        );
         let header = HWND(SendMessageW(list, LVM_GETHEADER, WPARAM(0), LPARAM(0)).0 as *mut c_void);
         let _ = SetWindowTheme(header, theme, PCWSTR::null());
         for (index, label, width) in [(0, "Ação", 275), (1, "Atalho", 307)] {
             let mut name = wz(&tr(label));
-            let column = LVCOLUMNW { mask: LVCF_TEXT | LVCF_WIDTH, cx: px(width), pszText: comum::windows::core::PWSTR(name.as_mut_ptr()), ..Default::default() };
-            SendMessageW(list, LVM_INSERTCOLUMNW, WPARAM(index), LPARAM((&column as *const LVCOLUMNW) as isize));
+            let column = LVCOLUMNW {
+                mask: LVCF_TEXT | LVCF_WIDTH,
+                cx: px(width),
+                pszText: comum::windows::core::PWSTR(name.as_mut_ptr()),
+                ..Default::default()
+            };
+            SendMessageW(
+                list,
+                LVM_INSERTCOLUMNW,
+                WPARAM(index),
+                LPARAM((&column as *const LVCOLUMNW) as isize),
+            );
         }
-        let status = child(w!("STATIC"), HELP, WINDOW_STYLE(0), WINDOW_EX_STYLE(0), STATUS, [24, 293, 592, 42]);
-        let button = |label, id, rect| child(w!("BUTTON"), label, WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32), WINDOW_EX_STYLE(0), id, rect);
+        let status = child(
+            w!("STATIC"),
+            HELP,
+            WINDOW_STYLE(0),
+            WINDOW_EX_STYLE(0),
+            STATUS,
+            [24, 293, 592, 42],
+        );
+        let button = |label, id, rect| {
+            child(
+                w!("BUTTON"),
+                label,
+                WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                WINDOW_EX_STYLE(0),
+                id,
+                rect,
+            )
+        };
         let edit = button(CHANGE, EDIT, [24, 350, 118, 32]);
         button("&Limpar", CLEAR, [150, 350, 110, 32]);
         button("&Restaurar padrões", RESET, [268, 350, 194, 32]);
         button("&Fechar", CLOSE, [510, 350, 106, 32]);
-        let ui = Controls { window, list, status, edit, font, background, colors: shade };
+        let ui = Controls {
+            window,
+            list,
+            status,
+            edit,
+            font,
+            background,
+            colors: shade,
+        };
         UI.set(Some(ui));
         let _ = SetWindowSubclass(header, Some(header_proc), 1, 0);
         refresh(ui, 0);
@@ -177,7 +308,14 @@ pub fn show() {
     }
 }
 
-unsafe extern "system" fn header_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
+unsafe extern "system" fn header_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
     if let Some(ui) = UI.get().filter(|_| message == WM_PAINT) {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(window, &mut ps);
@@ -194,8 +332,18 @@ unsafe extern "system" fn header_proc(window: HWND, message: u32, wparam: WPARAM
         SetTextColor(dc, ui.colors.text);
         for (index, label) in ["Ação", "Atalho"].into_iter().enumerate() {
             let mut item = RECT::default();
-            if SendMessageW(window, HDM_GETITEMRECT, WPARAM(index), LPARAM((&mut item as *mut RECT) as isize)).0 != 0 {
-                let edge = RECT { left: item.right - 1, ..item };
+            if SendMessageW(
+                window,
+                HDM_GETITEMRECT,
+                WPARAM(index),
+                LPARAM((&mut item as *mut RECT) as isize),
+            )
+            .0 != 0
+            {
+                let edge = RECT {
+                    left: item.right - 1,
+                    ..item
+                };
                 FillRect(dc, &edge, border);
                 item.left += 6;
                 let mut title = wz(&tr(label));
@@ -234,15 +382,39 @@ unsafe fn refresh(ui: Controls, selected: usize) {
         };
         let mut action = wz(&binding.action.label());
         let mut chord = wz(&shortcut);
-        let mut item = LVITEMW { mask: LVIF_TEXT, iItem: index as i32, pszText: comum::windows::core::PWSTR(action.as_mut_ptr()), ..Default::default() };
-        SendMessageW(ui.list, LVM_INSERTITEMW, WPARAM(0), LPARAM((&item as *const LVITEMW) as isize));
+        let mut item = LVITEMW {
+            mask: LVIF_TEXT,
+            iItem: index as i32,
+            pszText: comum::windows::core::PWSTR(action.as_mut_ptr()),
+            ..Default::default()
+        };
+        SendMessageW(
+            ui.list,
+            LVM_INSERTITEMW,
+            WPARAM(0),
+            LPARAM((&item as *const LVITEMW) as isize),
+        );
         item.iSubItem = 1;
         item.pszText = comum::windows::core::PWSTR(chord.as_mut_ptr());
-        SendMessageW(ui.list, LVM_SETITEMTEXTW, WPARAM(index), LPARAM((&item as *const LVITEMW) as isize));
+        SendMessageW(
+            ui.list,
+            LVM_SETITEMTEXTW,
+            WPARAM(index),
+            LPARAM((&item as *const LVITEMW) as isize),
+        );
     }
     let state = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
-    let item = LVITEMW { state, stateMask: state, ..Default::default() };
-    SendMessageW(ui.list, LVM_SETITEMSTATE, WPARAM(selected), LPARAM((&item as *const LVITEMW) as isize));
+    let item = LVITEMW {
+        state,
+        stateMask: state,
+        ..Default::default()
+    };
+    SendMessageW(
+        ui.list,
+        LVM_SETITEMSTATE,
+        WPARAM(selected),
+        LPARAM((&item as *const LVITEMW) as isize),
+    );
 }
 
 unsafe fn status(ui: Controls, message: &str) {
@@ -256,11 +428,23 @@ unsafe fn draw_button(ui: Controls, item: &DRAWITEMSTRUCT) {
     FillRect(dc, &bounds, ui.background);
     let has = |flag: ODS_FLAGS| item.itemState.0 & flag.0 != 0;
     let engaged = has(ODS_SELECTED);
-    let face = CreateSolidBrush(if engaged { ui.colors.border } else { ui.colors.button });
+    let face = CreateSolidBrush(if engaged {
+        ui.colors.border
+    } else {
+        ui.colors.button
+    });
     let edge = CreatePen(PS_SOLID, 1, ui.colors.border);
     let (old_brush, old_pen) = (SelectObject(dc, face), SelectObject(dc, edge));
     let radius = (bounds.bottom - bounds.top) / 3;
-    let _ = RoundRect(dc, bounds.left, bounds.top, bounds.right, bounds.bottom, radius, radius);
+    let _ = RoundRect(
+        dc,
+        bounds.left,
+        bounds.top,
+        bounds.right,
+        bounds.bottom,
+        radius,
+        radius,
+    );
     SelectObject(dc, old_brush);
     SelectObject(dc, old_pen);
     let _ = DeleteObject(face);
@@ -288,7 +472,11 @@ unsafe fn start_capture(ui: Controls, action: Action) {
         status(ui, &tr("Não foi possível iniciar a gravação do atalho."));
         return;
     };
-    CAPTURE.set(Some(Capture { action, hook, pressed: None }));
+    CAPTURE.set(Some(Capture {
+        action,
+        hook,
+        pressed: None,
+    }));
     hotkeys::pause();
     let _ = SetWindowTextW(ui.edit, pc(&wz(&tr(CANCEL))));
     status(ui, &tr("Pressione o novo atalho. Esc cancela."));
@@ -308,14 +496,19 @@ unsafe extern "system" fn key_hook(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         if code == HC_ACTION as i32 && GetForegroundWindow() == ui.window {
             let key = VIRTUAL_KEY((*(lparam.0 as *const KBDLLHOOKSTRUCT)).vkCode as u16);
             match key {
-                VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_MENU | VK_LMENU | VK_RMENU |
-                VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_LWIN | VK_RWIN => {}
+                VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_MENU | VK_LMENU | VK_RMENU
+                | VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_LWIN | VK_RWIN => {}
                 _ => {
                     if wparam.0 == WM_KEYDOWN as usize || wparam.0 == WM_SYSKEYDOWN as usize {
                         if capture.pressed.is_none() {
                             let mut modifiers = HOT_KEY_MODIFIERS(0);
-                            for (vk, flag) in [(VK_CONTROL, MOD_CONTROL), (VK_MENU, MOD_ALT), (VK_SHIFT, MOD_SHIFT),
-                                (VK_LWIN, MOD_WIN), (VK_RWIN, MOD_WIN)] {
+                            for (vk, flag) in [
+                                (VK_CONTROL, MOD_CONTROL),
+                                (VK_MENU, MOD_ALT),
+                                (VK_SHIFT, MOD_SHIFT),
+                                (VK_LWIN, MOD_WIN),
+                                (VK_RWIN, MOD_WIN),
+                            ] {
                                 if GetAsyncKeyState(vk.0.into()) < 0 {
                                     modifiers |= flag;
                                 }
@@ -327,7 +520,12 @@ unsafe extern "system" fn key_hook(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                         if key == pressed {
                             capture.pressed = None;
                             CAPTURE.set(Some(capture));
-                            let _ = PostMessageW(ui.window, KEY_CAPTURED, WPARAM(key.0 as usize), LPARAM(modifiers.0 as isize));
+                            let _ = PostMessageW(
+                                ui.window,
+                                KEY_CAPTURED,
+                                WPARAM(key.0 as usize),
+                                LPARAM(modifiers.0 as isize),
+                            );
                         }
                     }
                     return LRESULT(1);
@@ -338,11 +536,24 @@ unsafe extern "system" fn key_hook(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     CallNextHookEx(None, code, wparam, lparam)
 }
 
-unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     let Some(ui) = UI.get().filter(|ui| ui.window == window) else {
         return DefWindowProcW(window, message, wparam, lparam);
     };
-    let selected = || SendMessageW(ui.list, LVM_GETNEXTITEM, WPARAM(usize::MAX), LPARAM(LVNI_SELECTED as isize)).0 as usize;
+    let selected = || {
+        SendMessageW(
+            ui.list,
+            LVM_GETNEXTITEM,
+            WPARAM(usize::MAX),
+            LPARAM(LVNI_SELECTED as isize),
+        )
+        .0 as usize
+    };
     match message {
         WM_COMMAND => {
             let index = selected();
@@ -360,19 +571,38 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                     if let Some(action) = action {
                         let result = hotkeys::set(action, None);
                         refresh(ui, index);
-                        status(ui, &result.map_or_else(|error| error.label(), |()| tr("Atalho removido.")));
+                        status(
+                            ui,
+                            &result.map_or_else(|error| error.label(), |()| tr("Atalho removido.")),
+                        );
                     }
                 }
                 (RESET, 0) => {
                     stop_capture(ui);
-                    let prompt = wz(&tr("Restaurar todos os atalhos de captura aos valores padrão?"));
-                    if MessageBoxW(window, pc(&prompt), pc(&wz(&tr(TITLE))), MB_YESNO | MB_ICONQUESTION) == IDYES {
+                    let prompt = wz(&tr(
+                        "Restaurar todos os atalhos de captura aos valores padrão?",
+                    ));
+                    if MessageBoxW(
+                        window,
+                        pc(&prompt),
+                        pc(&wz(&tr(TITLE))),
+                        MB_YESNO | MB_ICONQUESTION,
+                    ) == IDYES
+                    {
                         let result = hotkeys::reset();
                         refresh(ui, index);
-                        status(ui, &result.map_or_else(|error| error.label(), |()| tr("Atalhos padrão restaurados.")));
+                        status(
+                            ui,
+                            &result.map_or_else(
+                                |error| error.label(),
+                                |()| tr("Atalhos padrão restaurados."),
+                            ),
+                        );
                     }
                 }
-                (CLOSE, 0) => { let _ = DestroyWindow(window); }
+                (CLOSE, 0) => {
+                    let _ = DestroyWindow(window);
+                }
                 _ => {}
             }
         }
@@ -409,19 +639,34 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                     stop_capture(ui);
                 } else if let Some(chord) = Chord::new(modifiers, key) {
                     stop_capture(ui);
-                    let index = hotkeys::ALL.iter().position(|action| *action == capture.action).unwrap_or(0);
-                    let swapped = hotkeys::bindings().into_iter()
-                        .find(|binding| binding.action != capture.action && binding.chord == Some(chord));
+                    let index = hotkeys::ALL
+                        .iter()
+                        .position(|action| *action == capture.action)
+                        .unwrap_or(0);
+                    let swapped = hotkeys::bindings().into_iter().find(|binding| {
+                        binding.action != capture.action && binding.chord == Some(chord)
+                    });
                     let result = hotkeys::set(capture.action, Some(chord));
                     refresh(ui, index);
-                    let notice = result.map_or_else(|error| error.label(), |()| {
-                        swapped.map_or_else(|| tr("Atalho atualizado."), |binding|
-                            tr("Atalhos trocados com {ação}.").replace("{ação}", &binding.action.label()))
-                    });
+                    let notice = result.map_or_else(
+                        |error| error.label(),
+                        |()| {
+                            swapped.map_or_else(
+                                || tr("Atalho atualizado."),
+                                |binding| {
+                                    tr("Atalhos trocados com {ação}.")
+                                        .replace("{ação}", &binding.action.label())
+                                },
+                            )
+                        },
+                    );
                     status(ui, &notice);
                     let _ = SetFocus(ui.list);
                 } else {
-                    status(ui, &tr("Combinação inválida. Tente outro atalho ou pressione Esc."));
+                    status(
+                        ui,
+                        &tr("Combinação inválida. Tente outro atalho ou pressione Esc."),
+                    );
                 }
             }
         }

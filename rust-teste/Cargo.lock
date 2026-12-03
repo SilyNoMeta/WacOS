@@ -251,6 +251,7 @@ dependencies = [
  "quircs",
  "wacos-comum",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

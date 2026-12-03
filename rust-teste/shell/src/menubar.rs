@@ -2442,12 +2442,16 @@ fn recording_status() -> (usize, usize) {
 }
 
 pub fn capture_status(flags: usize, duration: isize) {
+    let before = recording_status();
     let suppressed = capture_presentation();
-    *GRAVACAO.get() = (flags & 7, duration.max(0) as usize, unsafe { GetTickCount() });
+    let next = (flags & 7, duration.max(0) as usize);
+    *GRAVACAO.get() = (next.0, next.1, unsafe { GetTickCount() });
     if !suppressed && capture_presentation() {
         crate::notificacoes::silence_banners();
     }
-    render_all();
+    if next != before {
+        render_all();
+    }
 }
 
 pub fn capture_presentation() -> bool {
@@ -2482,6 +2486,7 @@ fn menu_captura(hit: i32) {
         it(&tr("Gravar a tela inteira"), 4).disabled(gravando),
         it(&tr("Gravar uma região"), 5).disabled(gravando),
         sep(),
+        it(&tr("Controles de captura…"), 37).disabled(gravando),
         it(&tr("Outras capturas"), 0).sub(vec![
             it(&tr("Captura com rolagem vertical"), 30),
             it(&tr("Captura com rolagem horizontal"), 31),
@@ -2495,8 +2500,8 @@ fn menu_captura(hit: i32) {
             it(&tr("Fechar imagens fixadas"), 36),
         ]),
         it(&tr("Atalhos de captura…"), 8),
-        pasta("Pasta das capturas PNG", 10, capture_destination::png_destination().0 == 3),
-        pasta("Pasta das gravações MP4", 20, shell::setting(capture_destination::VIDEO_FOLDER_SETTING, "").is_empty()),
+        pasta("Pasta das capturas de imagem", 10, capture_destination::png_destination().0 == 3),
+        pasta("Pasta das gravações de vídeo", 20, shell::setting(capture_destination::VIDEO_FOLDER_SETTING, "").is_empty()),
     ]);
     let op = show_at(hit, &itens);
     let comando = match op {
@@ -2517,6 +2522,7 @@ fn menu_captura(hit: i32) {
         34 => "--restore-thumbnail",
         35 => "--unlock-pins",
         36 => "--close-pins",
+        37 => "--barra",
         10..=12 | 20..=22 => {
             let tipo = if op < 20 { CaptureKind::Screenshot } else { CaptureKind::Recording };
             if let Err(erro) = pasta_captura(tipo, op % 10) {

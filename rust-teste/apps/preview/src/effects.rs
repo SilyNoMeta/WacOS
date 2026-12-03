@@ -7,6 +7,45 @@ pub struct Patch {
     pub bgra: Vec<u8>,
 }
 
+pub fn highlight_width(source: &[u8], width: u32, height: u32, x: i32, y: i32) -> f32 {
+    let (width, height) = (width as i32, height as i32);
+    if source.is_empty() || width < 24 || height < 12 {
+        return 16.0;
+    }
+    let left = (x - 34).clamp(0, width - 2);
+    let right = (x + 48).clamp(left + 1, width - 1);
+    let top = (y - 24).clamp(0, height - 1);
+    let bottom = (y + 24).clamp(top, height - 1);
+    let intensity = |x: i32, y: i32| {
+        let p = &source[((y * width + x) * 4) as usize..];
+        (i32::from(p[0]) + 2 * i32::from(p[1]) + i32::from(p[2])) / 4
+    };
+    let textlike = |yy| {
+        let edges = (left..right)
+            .filter(|&xx| (intensity(xx, yy) - intensity(xx + 1, yy)).abs() > 35)
+            .count();
+        (2..=((right - left) as usize / 2)).contains(&edges)
+    };
+    let nearest = (top..=bottom)
+        .filter(|&row| textlike(row))
+        .min_by_key(|row| (row - y).abs());
+    if let Some(center) = nearest.filter(|&row| (row - y).abs() <= 7) {
+        let min = (top..=center)
+            .rev()
+            .take_while(|&row| textlike(row))
+            .last()
+            .unwrap_or(center);
+        let max = (center..=bottom)
+            .take_while(|&row| textlike(row))
+            .last()
+            .unwrap_or(center);
+        if (3..=32).contains(&(max - min)) {
+            return (max - min + 5).clamp(8, 40) as f32;
+        }
+    }
+    16.0
+}
+
 pub fn patch(
     source: &[u8],
     width: u32,
