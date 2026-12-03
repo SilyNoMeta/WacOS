@@ -157,17 +157,26 @@ pub fn default_folder(kind: CaptureKind) -> io::Result<PathBuf> {
 }
 
 pub fn capture_folder(kind: CaptureKind) -> io::Result<PathBuf> {
-    let (path, create) = match kind {
+    let (path, create) = resolved_folder(kind)?;
+    if create {
+        fs::create_dir_all(&path)?;
+    }
+    Ok(path)
+}
+
+/// Retorna o destino sem criar a pasta padrão (por exemplo, ao consultar o histórico).
+pub fn capture_folder_for_read(kind: CaptureKind) -> io::Result<PathBuf> {
+    resolved_folder(kind).map(|(path, _)| path)
+}
+
+fn resolved_folder(kind: CaptureKind) -> io::Result<(PathBuf, bool)> {
+    match kind {
         CaptureKind::Screenshot => resolve_png_folder(png_destination()),
         CaptureKind::Recording => {
             let path = crate::ajustes::setting(VIDEO_FOLDER_SETTING, "");
             resolve_video_folder(path)
         }
-    }?;
-    if create {
-        fs::create_dir_all(&path)?;
     }
-    Ok(path)
 }
 
 // 0/1/2/3/4: Mesa, Documentos, Área de Transferência, pasta padrão, pasta escolhida.

@@ -1059,7 +1059,7 @@ fn cell(p: &Proc, k: K) -> String {
         K::Threads => thousands(p.threads as u64),
         K::Handles => thousands(p.handles as u64),
         K::Mem => bytes(p.mem as f64),
-        K::Energy => pct(p.energy),
+        K::Energy => format!("{} pts", pct(p.energy)),
         K::Written => bytes(p.wr as f64),
         K::Read => bytes(p.rd as f64),
         K::Conn => thousands(p.conns as u64),
@@ -1645,6 +1645,10 @@ unsafe fn draw_panel(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, pal: &Pa
         T_ENERGY => {
             let impacto = co.energy_total.map_or_else(|| "—".into(), |v| format!("≈{} pts", pct(v)));
             stats(rt, br, pal, l_, &[s("Impacto Energético:", impacto, t), s("Processos:", thousands(co.proc_count as u64), t)]);
+            let formula = &tf("11");
+            let (left, right) = (l_.left + 11.5, l_.right - 10.0);
+            text(rt, br, &tr("CPU (%) × processadores lógicos"), formula, rf(left, by + 48.0, right, by + 64.0), pal.text2);
+            text(rt, br, &tr("+ 0,5 × MB/s do disco físico"), formula, rf(left, by + 64.0, right, by + 80.0), pal.text2);
             title_in(m_, "IMPACTO ENERGÉTICO");
             graph(rt, br, g, &co.h_energy, blue, None, blue, false, false);
             let mut ps = SYSTEM_POWER_STATUS::default();
@@ -2184,7 +2188,11 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 invalidate();
             }
-            WM_WINDOWPOSCHANGED => sombra_update(),
+            WM_WINDOWPOSCHANGED => {
+                sombra_update();
+                // O processamento padrão envia WM_SIZE e atualiza o tamanho do alvo de desenho.
+                return DefWindowProcW(h, m, w_, l);
+            }
             WM_SETTINGCHANGE => {
                 a().tahoe = read_tahoe();
                 a().dark = app2d::dark();

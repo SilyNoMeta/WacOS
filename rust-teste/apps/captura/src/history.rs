@@ -1,0 +1,931 @@
+use super::*;
+use comum::windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+use comum::windows::Win32::System::Time::FileTimeToSystemTime;
+use comum::windows::Win32::UI::Controls::SetScrollInfo;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::time::SystemTime;
+
+const WINDOW: PCWSTR = w!("WacOSCaptureHistory");
+const TIMER: usize = 1;
+const PAD: f32 = 18.0;
+const HEADER: f32 = 58.0;
+const GAP: f32 = 12.0;
+const ROW: f32 = 162.0;
+const CARD: f32 = ROW - GAP;
+
+struct Capture {
+    path: PathBuf,
+    video: bool,
+    modified: SystemTime,
+    timestamp: String,
+    thumb: ThumbState,
+}
+
+enum ThumbState {
+    New,
+    Pending,
+    Ready(Pixels, Option<ID2D1Bitmap>),
+    Failed,
+}
+
+type Pixels = (u32, u32, Vec<u8>);
+type Thumbnails = (usize, Option<Pixels>);
+
+struct History {
+    hwnd: HWND,
+    entries: Vec<Capture>,
+    list: Option<Receiver<Vec<Capture>>>,
+    jobs: SyncSender<(usize, PathBuf)>,
+    images: Receiver<Thumbnails>,
+    target: Option<ID2D1HwndRenderTarget>,
+    scroll: i32,
+    wheel: i32,
+    selected: Option<usize>,
+    cached: std::ops::Range<usize>,
+    refresh_requested: bool,
+    dark: bool,
+}
+
+thread_local! {
+    static HISTORY: RefCell<Option<History>> = const { RefCell::new(None) };
+}
+
+fn index_path() -> Option<PathBuf> {
+    ajustes::caminho_padrao().map(|settings| settings.with_file_name("captura-historico.txt"))
+}
+
+pub(super) fn remember(path: &Path) {
+    // Win32 capture names cannot contain line breaks. One write keeps each record together.
+    if let (Some(index), Some(path)) = (index_path(), path.to_str()) {
+        let _ = fs::create_dir_all(index.parent().unwrap());
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(index) {
+            let _ = file.write_all(format!("{path}\n").as_bytes());
+        }
+    }
+    HISTORY.with(|state| {
+        if let Some(view) = state.borrow_mut().as_mut() {
+            view.refresh_requested = true;
+        }
+    });
+}
+
+fn matches_mask(text: &str, mask: &[u8]) -> bool {
+    text.len() == mask.len()
+        && text.bytes().zip(mask).all(|(c, &m)| {
+            if m == b'0' {
+                c.is_ascii_digit()
+            } else {
+                c == m
+            }
+        })
+}
+
+fn number(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|c| c.is_ascii_digit())
+}
+
+fn collision_suffix(suffix: &str) -> Option<&str> {
+    let Some(rest) = suffix.strip_prefix(" (") else {
+        return Some(suffix);
+    };
+    let (n, remaining) = rest.split_once(')')?;
+    number(n).then_some(remaining)
+}
+
+fn capture_name(path: &Path, video: bool) -> bool {
+    let Some(extension) = path.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if !extension.eq_ignore_ascii_case(if video { "mp4" } else { "png" }) {
+        return false;
+    }
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some((date, separator)) = (if video {
+        stem.strip_prefix("Recording ").map(|rest| (rest, " "))
+    } else {
+        const PNG_NAMES: &[(&str, &str)] = &[
+            ("Screenshot ", " at "),
+            ("Screenshot ", " "),
+            ("Captura de Tela ", " às "),
+            ("Capture d’écran ", " à "),
+            ("スクリーンショット ", " "),
+            ("Istantanea ", " alle "),
+            ("截屏 ", " "),
+            ("Ảnh màn hình ", " lúc "),
+            ("Captura de pantalla ", " a las "),
+            ("Ekran Resmi ", " "),
+            ("Снимок экрана ", " в "),
+            ("Bildschirmfoto ", " um "),
+            ("Zrzut ekranu ", " o "),
+            ("스크린샷 ", " "),
+        ];
+        PNG_NAMES.iter().find_map(|(prefix, separator)| {
+            let rest = stem.strip_prefix(prefix)?;
+            rest.get(10..)?
+                .starts_with(separator)
+                .then_some((rest, *separator))
+        })
+    }) else {
+        return false;
+    };
+    let Some((date, time)) = date.get(..10).zip(date.get(10 + separator.len()..)) else {
+        return false;
+    };
+    let Some((time, suffix)) = time.get(..8).zip(time.get(8..)) else {
+        return false;
+    };
+    matches_mask(date, b"0000-00-00")
+        && matches_mask(time, b"00.00.00")
+        && collision_suffix(suffix).is_some_and(|suffix| {
+            suffix.is_empty() || (!video && suffix.strip_prefix(' ').is_some_and(number))
+        })
+}
+
+// Unlike a user-selected general folder, the Windows libraries also contain
+// captures from Snipping Tool, Game Bar and Ledge with different filename formats.
+fn capture_library_name(path: &Path, video: bool) -> bool {
+    let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    if !extension.eq_ignore_ascii_case(if video { "mp4" } else { "png" }) {
+        return false;
+    }
+    let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return false;
+    };
+    let prefixes: &[&str] = if video {
+        &["Recording ", "Enregistrement "]
+    } else {
+        &[
+            "Screenshot ",
+            "Capture ",
+            "Capture d’écran ",
+            "Capture d'écran ",
+            "Screen Shot ",
+        ]
+    };
+    prefixes.iter().any(|prefix| {
+        let Some(rest) = name.strip_prefix(prefix) else {
+            return false;
+        };
+        let numbered = rest.strip_prefix('(').and_then(|n| n.strip_suffix(')'));
+        if numbered.is_some_and(number) {
+            return !video;
+        }
+        [b"0000-00-00 00-00-00".as_slice(), b"0000-00-00 000000"]
+            .into_iter()
+            .any(|mask| {
+                rest.get(..mask.len())
+                    .is_some_and(|stamp| matches_mask(stamp, mask))
+                    && rest
+                        .get(mask.len()..)
+                        .and_then(collision_suffix)
+                        .is_some_and(str::is_empty)
+            })
+    }) || (video
+        && name.rsplit_once(" - ").is_some_and(|(_, stamp)| {
+            // Game Bar uses "<app> - YYYY-MM-DD HH-MM-SS".
+            matches_mask(stamp, b"0000-00-00 00-00-00")
+        }))
+}
+
+fn local_timestamp(ticks: u64) -> String {
+    let utc = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut time = SYSTEMTIME::default();
+    let mut local = FILETIME::default();
+    unsafe {
+        if FileTimeToLocalFileTime(&utc, &mut local).is_err()
+            || FileTimeToSystemTime(&local, &mut time).is_err()
+        {
+            return String::new();
+        }
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
+    )
+}
+
+fn collect_captures() -> Vec<Capture> {
+    let mut folders = Vec::new();
+    for (kind, video) in [
+        (CaptureKind::Screenshot, false),
+        (CaptureKind::Recording, true),
+    ] {
+        let default = capture_destination::default_folder(kind).ok();
+        if let Ok(folder) = capture_destination::capture_folder_for_read(kind) {
+            if default.as_ref() != Some(&folder) {
+                folders.push((folder, video, false));
+            }
+        }
+        if let Some(folder) = default {
+            folders.push((folder, video, true));
+        }
+    }
+    for id in [&FOLDERID_Desktop, &FOLDERID_Documents] {
+        let folder = PathBuf::from(known(id, KF_FLAG_DONT_VERIFY));
+        if folder.is_absolute() && !folders.iter().any(|(path, _, _)| path == &folder) {
+            folders.push((folder, false, false));
+        }
+    }
+    collect_from(index_path().as_deref(), folders)
+}
+
+fn collect_from(index: Option<&Path>, folders: Vec<(PathBuf, bool, bool)>) -> Vec<Capture> {
+    use std::os::windows::fs::MetadataExt;
+    let mut found = BTreeMap::new();
+    let mut add = |path: PathBuf, video: bool| {
+        if !path.is_absolute() {
+            return;
+        }
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            return;
+        };
+        if !metadata.is_file() || metadata.len() == 0 {
+            return;
+        }
+        let key = path.to_string_lossy().to_ascii_lowercase();
+        let modified = metadata
+            .created()
+            .or_else(|_| metadata.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        found.entry(key).or_insert_with(|| Capture {
+            path,
+            video,
+            modified,
+            timestamp: local_timestamp(metadata.creation_time()),
+            thumb: ThumbState::New,
+        });
+    };
+    if let Some(Ok(contents)) = index.map(fs::read_to_string) {
+        for line in contents.lines() {
+            let path = PathBuf::from(line);
+            if capture_name(&path, false) {
+                add(path, false);
+            } else if capture_name(&path, true) {
+                add(path, true);
+            }
+        }
+    }
+    for (folder, video, library) in folders {
+        if let Ok(files) = fs::read_dir(folder) {
+            for file in files.flatten() {
+                let path = file.path();
+                if capture_name(&path, video) || (library && capture_library_name(&path, video)) {
+                    add(path, video);
+                }
+            }
+        }
+    }
+    let mut captures: Vec<_> = found.into_values().collect();
+    captures.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| b.path.cmp(&a.path))
+    });
+    captures
+}
+
+fn start_worker(
+    load: impl FnOnce() -> Vec<Capture> + Send + 'static,
+) -> (
+    Receiver<Vec<Capture>>,
+    SyncSender<(usize, PathBuf)>,
+    Receiver<Thumbnails>,
+) {
+    let (list_tx, list_rx) = mpsc::channel();
+    let (jobs_tx, jobs_rx) = mpsc::sync_channel::<(usize, PathBuf)>(12);
+    let (img_tx, img_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        if list_tx.send(load()).is_err() {
+            return;
+        }
+        // The Shell's thumbnail provider returns decoded PNGs and real video frames.
+        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        while let Ok((index, path)) = jobs_rx.recv() {
+            let pixels = initialized
+                .then(|| {
+                    shell_thumbnail(
+                        path.to_str()?,
+                        430,
+                        SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY,
+                    )
+                })
+                .flatten();
+            if img_tx.send((index, pixels)).is_err() {
+                break;
+            }
+        }
+        if initialized {
+            unsafe { CoUninitialize() };
+        }
+    });
+    (list_rx, jobs_tx, img_rx)
+}
+
+pub(super) fn close() {
+    if let Some(hwnd) = HISTORY.with(|state| state.borrow().as_ref().map(|view| view.hwnd)) {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+pub(super) fn show() {
+    if HISTORY.with(|state| state.borrow().is_some()) {
+        close();
+        return;
+    }
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            lpszClassName: WINDOW,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let mut cursor = POINT::default();
+        let _ = GetCursorPos(&mut cursor);
+        let Some(monitor) = monitors()
+            .into_iter()
+            .find(|monitor| in_rc(&monitor.rc, cursor))
+            .or_else(|| monitors().into_iter().next())
+        else {
+            return;
+        };
+        let work = monitor.work;
+        let width = ((746.0 * monitor.sc) as i32).min(work.right - work.left);
+        let height = ((430.0 * monitor.sc) as i32).min(work.bottom - work.top);
+        let title = wz(&localized(
+            "Histórico de capturas",
+            "Capture History",
+            "Historique des captures",
+        ));
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WINDOW,
+            pc(&title),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VSCROLL,
+            work.left + (work.right - work.left - width) / 2,
+            work.top + ((22.0 * monitor.sc) as i32).min(work.bottom - work.top - height),
+            width,
+            height,
+            None,
+            None,
+            instance,
+            None,
+        ) else {
+            return;
+        };
+        let dark: i32 = i32::from(app2d::dark());
+        let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(20), &dark as *const _ as _, 4);
+        let (list, jobs, images) = start_worker(collect_captures);
+        HISTORY.with(|state| {
+            *state.borrow_mut() = Some(History {
+                hwnd,
+                entries: Vec::new(),
+                list: Some(list),
+                jobs,
+                images,
+                target: None,
+                scroll: 0,
+                wheel: 0,
+                selected: None,
+                cached: 0..0,
+                refresh_requested: false,
+                dark: dark != 0,
+            })
+        });
+        let _ = SetTimer(hwnd, TIMER, 45, None);
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+impl History {
+    fn layout(&self) -> (f32, f32, f32, usize, f32) {
+        let scale = (unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0).max(1.0);
+        let mut client = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut client);
+        }
+        let width = client.right as f32 / scale;
+        let height = client.bottom as f32 / scale;
+        let columns = ((width - 2.0 * PAD + GAP) / 190.0).floor().clamp(1.0, 3.0) as usize;
+        let card_width =
+            ((width - 2.0 * PAD - (columns - 1) as f32 * GAP) / columns as f32).max(1.0);
+        (scale, width, height, columns, card_width)
+    }
+
+    fn set_scroll(&mut self, scroll: i32) {
+        let (_, _, height, columns, _) = self.layout();
+        let content = self.entries.len().div_ceil(columns) as f32 * ROW + PAD;
+        let page = (height - HEADER).max(1.0) as i32;
+        self.scroll = scroll.clamp(0, (content as i32 - page).max(0));
+        let info = SCROLLINFO {
+            cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
+            nMax: content as i32 - 1,
+            nPage: page as u32,
+            nPos: self.scroll,
+            ..Default::default()
+        };
+        unsafe {
+            SetScrollInfo(self.hwnd, SB_VERT, &info, true);
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    fn hit(&self, x: i32, y: i32) -> Option<usize> {
+        let (scale, _, _, columns, card_width) = self.layout();
+        let x = x as f32 / scale - PAD;
+        let client_y = y as f32 / scale;
+        let y = client_y - HEADER + self.scroll as f32;
+        if x < 0.0 || client_y < HEADER || x % (card_width + GAP) >= card_width || y % ROW >= CARD {
+            return None;
+        }
+        let col = (x / (card_width + GAP)) as usize;
+        let index = (y / ROW) as usize * columns + col;
+        (col < columns && index < self.entries.len()).then_some(index)
+    }
+
+    fn select(&mut self, index: usize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let (_, _, height, cols, _) = self.layout();
+        let index = index.min(self.entries.len() - 1);
+        self.selected = Some(index);
+        let top = (index / cols) as f32 * ROW;
+        let scroll = (self.scroll as f32).clamp((top + CARD - (height - HEADER)).min(top), top);
+        self.set_scroll(scroll as i32);
+    }
+
+    fn tick(&mut self) {
+        use mpsc::TryRecvError;
+        if std::mem::take(&mut self.refresh_requested) {
+            let (list, jobs, images) = start_worker(collect_captures);
+            self.list = Some(list);
+            self.jobs = jobs;
+            self.images = images;
+        }
+        if let Some(list) = &self.list {
+            match list.try_recv() {
+                Ok(entries) => {
+                    let selected = self.selected.map(|index| &self.entries[index].path);
+                    self.selected = selected
+                        .and_then(|path| entries.iter().position(|entry| &entry.path == path));
+                    self.entries = entries;
+                    self.list = None;
+                    self.cached = 0..0;
+                    self.set_scroll(self.scroll);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.list = None;
+                    self.set_scroll(self.scroll);
+                }
+                Err(TryRecvError::Empty) => return,
+            }
+        }
+        let (_, _, height, cols, _) = self.layout();
+        let first = (self.scroll as f32 / ROW) as usize * cols;
+        let last = (first + ((height - HEADER).max(0.0) / ROW).ceil() as usize * cols + cols)
+            .min(self.entries.len());
+        let nearby = first.saturating_sub(3 * cols)..(last + 3 * cols).min(self.entries.len());
+        let mut dirty = false;
+        while let Ok((index, data)) = self.images.try_recv() {
+            self.entries[index].thumb = match data {
+                Some(pixels) if nearby.contains(&index) => ThumbState::Ready(pixels, None),
+                Some(_) => ThumbState::New,
+                None => ThumbState::Failed,
+            };
+            dirty |= (first..last).contains(&index);
+        }
+        for index in self.cached.clone() {
+            if !nearby.contains(&index)
+                && matches!(self.entries[index].thumb, ThumbState::Ready(..))
+            {
+                self.entries[index].thumb = ThumbState::New;
+            }
+        }
+        self.cached = nearby;
+        for index in first..last {
+            let entry = &mut self.entries[index];
+            if matches!(entry.thumb, ThumbState::New)
+                && self.jobs.try_send((index, entry.path.clone())).is_ok()
+            {
+                entry.thumb = ThumbState::Pending;
+            }
+        }
+        if dirty {
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+        }
+    }
+
+    unsafe fn draw(&mut self) {
+        let (scale, width, height, cols, card_width) = self.layout();
+        let size = D2D_SIZE_U {
+            width: (width * scale).round() as u32,
+            height: (height * scale).round() as u32,
+        };
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        if self.target.is_none() {
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: scale * 96.0,
+                dpiY: scale * 96.0,
+                ..Default::default()
+            };
+            self.target = d2d()
+                .CreateHwndRenderTarget(
+                    &props,
+                    &D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                        hwnd: self.hwnd,
+                        pixelSize: size,
+                        presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+                    },
+                )
+                .ok();
+        }
+        let Some(target) = &self.target else { return };
+        if target.GetPixelSize() != size {
+            let _ = target.Resize(&size);
+        }
+        target.SetDpi(scale * 96.0, scale * 96.0);
+        let Ok(rt) = target.cast::<ID2D1RenderTarget>() else {
+            return;
+        };
+        let (base, card, preview, ink, muted) = if self.dark {
+            (
+                rgb(27, 28, 31, 1.0),
+                rgb(39, 40, 45, 1.0),
+                rgb(17, 18, 21, 1.0),
+                rgb(244, 244, 248, 1.0),
+                rgb(173, 175, 186, 1.0),
+            )
+        } else {
+            (
+                rgb(245, 246, 249, 1.0),
+                rgb(255, 255, 255, 1.0),
+                rgb(226, 229, 236, 1.0),
+                rgb(30, 34, 43, 1.0),
+                rgb(86, 93, 109, 1.0),
+            )
+        };
+        let Ok(brush) = rt.CreateSolidColorBrush(&ink, None) else {
+            return;
+        };
+        let head = fmt(20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        let label = fmt(11.0, DWRITE_FONT_WEIGHT_NORMAL);
+        let regular = fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL);
+        let play = fmt(18.0, DWRITE_FONT_WEIGHT_MEDIUM);
+        rt.BeginDraw();
+        rt.Clear(Some(&base));
+        let title = localized("Recentes", "Recent captures", "Captures récentes");
+        text(
+            &rt,
+            &brush,
+            &title,
+            &head,
+            rf(PAD, 7.0, width - PAD, HEADER - 4.0),
+            ink,
+            LEAD,
+        );
+        if self.entries.is_empty() {
+            let message = if self.list.is_some() {
+                localized("Carregando…", "Loading…", "Chargement…")
+            } else {
+                localized(
+                    "Nenhuma captura salva",
+                    "No saved captures",
+                    "Aucune capture enregistrée",
+                )
+            };
+            text(
+                &rt,
+                &brush,
+                &message,
+                &regular,
+                rf(PAD, HEADER, width - PAD, height),
+                muted,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
+        }
+        rt.PushAxisAlignedClip(&rf(0.0, HEADER, width, height), D2D1_ANTIALIAS_MODE_ALIASED);
+        let first = (self.scroll as f32 / ROW) as usize * cols;
+        for (index, entry) in self.entries.iter_mut().enumerate().skip(first) {
+            let x = PAD + (index % cols) as f32 * (card_width + GAP);
+            let y = HEADER + (index / cols) as f32 * ROW - self.scroll as f32;
+            if y >= height {
+                break;
+            }
+            let area = rf(x, y, x + card_width, y + CARD);
+            brush.SetColor(&card);
+            rt.FillRoundedRectangle(&rr(area, 10.0, 10.0), &brush);
+            let frame = rf(x + 5.0, y + 5.0, x + card_width - 5.0, y + 116.0);
+            brush.SetColor(&preview);
+            rt.FillRoundedRectangle(&rr(frame, 6.0, 6.0), &brush);
+            if let ThumbState::Ready((w, h, px), bmp) = &mut entry.thumb {
+                if bmp.is_none() {
+                    let props = D2D1_BITMAP_PROPERTIES {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                    };
+                    *bmp = rt
+                        .CreateBitmap(
+                            D2D_SIZE_U {
+                                width: *w,
+                                height: *h,
+                            },
+                            Some(px.as_ptr().cast()),
+                            *w * 4,
+                            &props,
+                        )
+                        .ok();
+                }
+                if let Some(bitmap) = bmp.as_ref() {
+                    let fit = ((frame.right - frame.left) / *w as f32)
+                        .min((frame.bottom - frame.top) / *h as f32);
+                    let (hw, hh) = (*w as f32 * fit / 2.0, *h as f32 * fit / 2.0);
+                    let (mx, my) = (
+                        (frame.left + frame.right) / 2.0,
+                        (frame.top + frame.bottom) / 2.0,
+                    );
+                    rt.DrawBitmap(
+                        bitmap,
+                        Some(&rf(mx - hw, my - hh, mx + hw, my + hh)),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                }
+            }
+            if entry.video {
+                let (mx, my) = (
+                    (frame.left + frame.right) / 2.0,
+                    (frame.top + frame.bottom) / 2.0,
+                );
+                brush.SetColor(&col(0.0, 0.0, 0.0, 0.63));
+                rt.FillEllipse(&ell(pt(mx, my), 16.0, 16.0), &brush);
+                text(
+                    &rt,
+                    &brush,
+                    "▶",
+                    &play,
+                    rf(mx - 14.0, my - 16.0, mx + 17.0, my + 16.0),
+                    col(1.0, 1.0, 1.0, 1.0),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                );
+            } else if matches!(entry.thumb, ThumbState::Failed) {
+                text(
+                    &rt,
+                    &brush,
+                    "PNG",
+                    &regular,
+                    frame,
+                    muted,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                );
+            }
+            let kind = if entry.video {
+                localized("Vídeo", "Video", "Vidéo")
+            } else {
+                localized("Imagem", "Image", "Image")
+            };
+            let name = if entry.timestamp.is_empty() {
+                entry
+                    .path
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                format!("{kind}  ·  {}", entry.timestamp)
+            };
+            let caption = rf(x + 8.0, y + 116.0, x + card_width - 8.0, y + CARD);
+            text(
+                &rt,
+                &brush,
+                &name,
+                &label,
+                caption,
+                ink,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
+            if self.selected == Some(index) {
+                brush.SetColor(&rgb(45, 133, 255, 1.0));
+                rt.DrawRoundedRectangle(&rr(inflate(area, -1.0), 9.0, 9.0), &brush, 2.0, None);
+            }
+        }
+        rt.PopAxisAlignedClip();
+        if rt.EndDraw(None, None).is_err() {
+            self.target = None;
+            for entry in &mut self.entries {
+                if let ThumbState::Ready(_, bmp) = &mut entry.thumb {
+                    *bmp = None;
+                }
+            }
+        }
+    }
+
+    fn open(&mut self, index: usize) -> Option<(PathBuf, bool)> {
+        let entry = &self.entries[index];
+        if entry.path.is_file() {
+            return Some((entry.path.clone(), entry.video));
+        }
+        self.refresh_requested = true;
+        None
+    }
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER);
+            HISTORY.with(|state| {
+                state.borrow_mut().take();
+            });
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            BeginPaint(hwnd, &mut paint);
+            HISTORY.with(|state| {
+                if let Some(view) = state.borrow_mut().as_mut() {
+                    view.draw();
+                }
+            });
+            let _ = EndPaint(hwnd, &paint);
+        }
+        WM_DPICHANGED => {
+            let rect = &*(lparam.0 as *const RECT);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        WM_ACTIVATE => {
+            if wparam.0 & 0xFFFF != WA_INACTIVE as usize {
+                HISTORY.with(|state| {
+                    if let Some(view) = state
+                        .borrow_mut()
+                        .as_mut()
+                        .filter(|view| view.list.is_none())
+                    {
+                        view.refresh_requested = true;
+                    }
+                });
+            }
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        }
+        WM_TIMER | WM_SIZE | WM_MOUSEWHEEL | WM_VSCROLL | WM_KEYDOWN | WM_LBUTTONUP => {
+            let open = HISTORY.with(|state| {
+                let mut state = state.borrow_mut();
+                let view = state.as_mut()?;
+                match message {
+                    WM_TIMER => view.tick(),
+                    WM_SIZE => view.set_scroll(view.scroll),
+                    WM_MOUSEWHEEL => {
+                        view.wheel += (wparam.0 >> 16) as i16 as i32;
+                        let steps = view.wheel / 120;
+                        view.wheel %= 120;
+                        if steps != 0 {
+                            view.set_scroll(view.scroll - steps * (ROW as i32 / 2));
+                        }
+                    }
+                    WM_VSCROLL => {
+                        let (_, _, height, _, _) = view.layout();
+                        let page = (height - HEADER) as i32;
+                        let new_pos = match SCROLLBAR_COMMAND((wparam.0 & 0xFFFF) as i32) {
+                            SB_LINEUP => view.scroll - ROW as i32 / 3,
+                            SB_LINEDOWN => view.scroll + ROW as i32 / 3,
+                            SB_PAGEUP => view.scroll - page,
+                            SB_PAGEDOWN => view.scroll + page,
+                            SB_TOP => 0,
+                            SB_BOTTOM => i32::MAX,
+                            SB_THUMBTRACK | SB_THUMBPOSITION => {
+                                let mut info = SCROLLINFO {
+                                    cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                                    fMask: SIF_TRACKPOS,
+                                    ..Default::default()
+                                };
+                                let _ = GetScrollInfo(hwnd, SB_VERT, &mut info);
+                                info.nTrackPos
+                            }
+                            _ => view.scroll,
+                        };
+                        view.set_scroll(new_pos);
+                    }
+                    WM_KEYDOWN => {
+                        let (_, _, _, cols, _) = view.layout();
+                        let index = view.selected.unwrap_or(0);
+                        match VIRTUAL_KEY(wparam.0 as u16) {
+                            VK_ESCAPE => return Some((PathBuf::new(), false)),
+                            VK_RETURN => {
+                                return view.selected.and_then(|selected| view.open(selected))
+                            }
+                            VK_HOME => view.select(0),
+                            VK_END => view.select(view.entries.len().saturating_sub(1)),
+                            VK_LEFT => view.select(index.saturating_sub(1)),
+                            VK_RIGHT | VK_TAB => view.select(if view.selected.is_some() {
+                                index + 1
+                            } else {
+                                0
+                            }),
+                            VK_UP | VK_PRIOR => view.select(index.saturating_sub(cols)),
+                            VK_DOWN | VK_NEXT => view.select(if view.selected.is_some() {
+                                index + cols
+                            } else {
+                                0
+                            }),
+                            _ => {}
+                        }
+                    }
+                    WM_LBUTTONUP => {
+                        let x = lparam.0 as i16 as i32;
+                        let y = (lparam.0 >> 16) as i16 as i32;
+                        return view.hit(x, y).and_then(|index| view.open(index));
+                    }
+                    _ => {}
+                }
+                None
+            });
+            if let Some((path, video)) = open {
+                close();
+                if let Some(path) = path.to_str().filter(|path| !path.is_empty()) {
+                    open_preview(path, video);
+                }
+            }
+        }
+        _ => return DefWindowProcW(hwnd, message, wparam, lparam),
+    }
+    LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_recognizes_capture_names_without_matching_unrelated_media() {
+        for name in [
+            "Screenshot 2026-12-03 14.15.16.png",
+            "Screenshot 2026-12-03 at 14.15.16 (1) 3.PNG",
+            "Captura de Tela 2026-12-03 às 14.15.16.png",
+            "Capture d’écran 2026-12-03 à 14.15.16.png",
+        ] {
+            assert!(capture_name(Path::new(name), false), "{name}");
+        }
+        assert!(capture_name(
+            Path::new("Recording 2026-12-03 14.15.16 (1).mp4"),
+            true
+        ));
+        for name in [
+            "Screenshot reference.png",
+            "Recording backup.mp4",
+            "Vacation.png",
+            "Screenshot 2026-12-03 14.15.16 copy.png",
+            "Screenshot 2026-12-03 14.15.16.mp4",
+        ] {
+            assert!(!capture_name(Path::new(name), false), "{name}");
+            assert!(!capture_name(Path::new(name), true), "{name}");
+        }
+    }
+}

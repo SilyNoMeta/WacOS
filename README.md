@@ -115,11 +115,13 @@ themes).
   virtual desktop's name to switch desktops. Open the **»** menu and drag a notification icon onto the bar to pin it.
   In **System Settings > Control Center**, choose how notification icons appear, enable CPU, GPU, RAM, Disk,
   Network and Energy readings individually, or move the bar to the **bottom, beside the Dock**. Network shows
-  download and upload rates. Energy shows an estimated impact score in points, including on desktops. Click
-  any reading to open its tab in Activity Monitor.
+  download and upload rates. Energy estimates system impact in points by multiplying overall CPU usage (as a
+  percentage) by the number of logical processors and adding 0.5 points per MB/s of physical disk reads and
+  writes. Click any reading to open its tab in Activity Monitor.
 - **Screenshot menu** in the menu bar, enabled in **System Settings > Control Center**. Capture the full screen,
   a window or a region as PNG, or record the full screen or a region as MP4. Use the red recording indicator
-  to stop recording. Open, change or reset the PNG and MP4 folders independently from the menu. The initial
+  to stop recording. Choose **Capture History** from the menu or middle-click the camera to see recent captures
+  and recordings. Open, change or reset the PNG and MP4 folders independently from the menu. The initial
   destinations are the Windows Screenshots and Captures folders, including redirected locations.
 - **Dock** with magnification, running indicators, stacks (Downloads), minimized windows and the Trash. Put it on
   the **bottom, left or right**, hide it always or only when a window touches it (**smart hide**), and customize

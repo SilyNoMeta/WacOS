@@ -1861,8 +1861,11 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
                 MonitorTab::Memory => (pct(st.ram), largura_valor),
                 MonitorTab::Disk => (pct(st.disk), largura_valor),
                 MonitorTab::Energy => (
-                    st.energia.map_or_else(|| "—".into(), |energia| format!("≈{energia:.1}")),
-                    ui::text_width(&tf_valor, "≈999.9") + 2.0,
+                    st.energia.map_or_else(|| "—".into(), |energia| {
+                        let valor = format!("≈{energia:.1} pts");
+                        if idioma::decimal_comma() { valor.replace('.', ",") } else { valor }
+                    }),
+                    ui::text_width(&tf_valor, "≈999.9 pts") + 2.0,
                 ),
                 MonitorTab::Network => unreachable!(),
             };
@@ -2412,8 +2415,6 @@ fn gravacao_ativa() -> bool {
 }
 
 fn menu_captura(hit: i32) {
-    let exe = std::path::PathBuf::from(shell::dir()).join(nomes::EXE_SCREENSHOT);
-    let exe = exe.to_string_lossy();
     let gravando = gravacao_ativa();
     let pasta = |nome, id, padrao| {
         it(&tr(nome), 0).sub(vec![
@@ -2434,6 +2435,7 @@ fn menu_captura(hit: i32) {
         it(&tr("Gravar a tela inteira"), 4).disabled(gravando),
         it(&tr("Gravar uma região"), 5).disabled(gravando),
         sep(),
+        it(&tr("Histórico de capturas"), 7),
         pasta("Pasta das capturas PNG", 10, capture_destination::png_destination().0 == 3),
         pasta("Pasta das gravações MP4", 20, shell::setting(capture_destination::VIDEO_FOLDER_SETTING, "").is_empty()),
     ]);
@@ -2445,16 +2447,23 @@ fn menu_captura(hit: i32) {
         4 => "--gravar-tela",
         5 => "--gravar-regiao",
         6 => "--parar-gravacao",
+        7 => "--historico",
         10..=12 | 20..=22 => {
             let tipo = if op < 20 { CaptureKind::Screenshot } else { CaptureKind::Recording };
             if let Err(erro) = pasta_captura(tipo, op % 10) {
-                alertas::informar(&tr("Não foi possível acessar a pasta de destino."), &erro.to_string(), &exe);
+                let exe = std::path::PathBuf::from(shell::dir()).join(nomes::EXE_SCREENSHOT);
+                alertas::informar(&tr("Não foi possível acessar a pasta de destino."), &erro.to_string(), &exe.to_string_lossy());
             }
             return;
         }
         _ => return,
     };
-    shell::abrir_simples(&exe, comando);
+    abrir_captura(comando);
+}
+
+fn abrir_captura(comando: &str) {
+    let exe = std::path::PathBuf::from(shell::dir()).join(nomes::EXE_SCREENSHOT);
+    shell::abrir_simples(&exe.to_string_lossy(), comando);
 }
 
 fn pasta_captura(tipo: CaptureKind, op: i32) -> std::io::Result<()> {
@@ -3002,6 +3011,16 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             *DRAG.get() = (-1, 0);
             render_all();
             return LRESULT(0);
+        }
+        WM_MBUTTONUP => {
+            let p = lp_dip(h, l);
+            let camera = s().state.get(&(h.0 as isize)).is_some_and(|barra| {
+                barra.hits.iter().any(|t| t.kind == Kind::Capture && p.x >= t.r.left && p.x < t.r.right && p.y >= t.r.top && p.y < t.r.bottom)
+            });
+            if camera {
+                abrir_captura("--historico");
+                return LRESULT(0);
+            }
         }
         WM_MOUSEMOVE if DRAG.get().0 >= 0 && DRAG.get().1 == h.0 as isize => {
             let px_ = lp_dip(h, l).x;

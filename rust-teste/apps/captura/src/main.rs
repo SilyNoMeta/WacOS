@@ -7,6 +7,7 @@
 //! --foto-sombra saida.png grava uma janela sintética com os cantos e a sombra.
 #![windows_subsystem = "windows"]
 
+mod history;
 mod recording;
 
 use std::ffi::c_void;
@@ -56,6 +57,7 @@ const CAPTURE_WINDOW: i32 = 6;
 const RECORD_SCREEN: i32 = 7;
 const RECORD_REGION: i32 = 8;
 const STOP_RECORDING: i32 = 9;
+const SHOW_HISTORY: i32 = 10;
 const FLAG_CLIPBOARD: isize = 1;
 const FLAG_FILE: isize = 2;
 
@@ -838,12 +840,11 @@ fn app_dir() -> std::path::PathBuf {
     }
     me
 }
-fn open_shot(path: &str, annotate: bool) {
+fn open_shot(path: &str) {
     let pv = app_dir().join("WacOSPreview.exe");
     if pv.exists() {
         unsafe {
-            let mode = if annotate { "--marcar " } else { "" };
-            let mut cmd = wz(&format!("\"{}\" {mode}\"{path}\"", pv.display()));
+            let mut cmd = wz(&format!("\"{}\" --captura \"{path}\"", pv.display()));
             let (exe, dir) = (wz(&pv.to_string_lossy()), wz(&pv.parent().unwrap().to_string_lossy()));
             let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
             let mut pi = PROCESS_INFORMATION::default();
@@ -855,7 +856,7 @@ fn open_shot(path: &str, annotate: bool) {
             }
         }
     }
-    shell_open(path, None);
+    capture_error(&localized("Não foi possível abrir o editor de capturas.", "Couldn’t open the capture editor.", "Impossible d’ouvrir l’éditeur de captures."), path);
 }
 /// a ilha do Shell mostra "Captura feita" / "Captura copiada"
 fn avisa_shell(clip: bool) {
@@ -890,6 +891,7 @@ fn deliver(ims: &mut [Img], dpis: &[f32], clip: bool, wh: &Mon, retake: i32) {
         };
         let path = file.to_string_lossy();
         if save_png(im, *dpi, &path) {
+            history::remember(&file);
             let p = wz(&path);
             unsafe { SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, Some(p.as_ptr() as *const c_void), None) };
             if first.is_empty() {
@@ -1866,6 +1868,7 @@ fn show_options() {
             Item::new(tr("Copiar Também para a Área de Transferência"), 304).checked(c.copiar),
         ]);
     }
+    items.extend([Item::sep(), Item::new(localized("Histórico de Capturas", "Capture History", "Historique des captures"), 501)]);
     let o = &a().ov[ss().bar_ov];
     let oh = o.h;
     let p = POINT { x: ss().btn[B_OPTIONS].left, y: ss().btn[B_OPTIONS].top - (6.0 * o.m.sc) as i32 };
@@ -1874,6 +1877,11 @@ fn show_options() {
     }
     let mut id = ctxmenu::show_items(oh, p, &items);
     if !ss().on {
+        return;
+    }
+    if id == 501 {
+        end_session();
+        history::show();
         return;
     }
     let cfg = &mut a().cfg;
@@ -2516,6 +2524,9 @@ fn tick_recording() {
     unsafe { let _ = KillTimer(a().msg, T_RECORDING); }
     let mut r = a().recording.take().unwrap();
     r.badge.destroy();
+    if r.state != RecordingState::Cancelling && result.is_ok() {
+        history::remember(&r.path);
+    }
     if a().exit_after_recording {
         unsafe { PostQuitMessage(0); }
         return;
@@ -2596,9 +2607,9 @@ fn thumb_tick() {
 fn thumb_menu(h: HWND) {
     use ctxmenu::Item;
     let video = a().thumb.as_ref().is_some_and(|t| t.video);
-    let mut items = vec![Item::new(tr("Abrir"), 1)];
+    let open_label = if video { tr("Abrir") } else { localized("Editar Captura", "Edit Screenshot", "Modifier la capture") };
+    let mut items = vec![Item::new(open_label, 1)];
     if !video {
-        items.push(Item::new(localized("Marcar", "Annotate", "Annoter"), 2));
         items.push(Item::new(tr("Copiar"), 4));
     }
     items.extend([
@@ -2607,6 +2618,8 @@ fn thumb_menu(h: HWND) {
         Item::sep(),
         Item::new(tr("Apagar"), 5),
         Item::new(tr("Fechar"), 6),
+        Item::sep(),
+        Item::new(localized("Histórico de Capturas", "Capture History", "Historique des captures"), 8),
     ]);
     {
         let t = a().thumb.as_mut().unwrap();
@@ -2629,8 +2642,8 @@ fn thumb_menu(h: HWND) {
     let id = ctxmenu::show_items(h, p, &items);
     let Some((path, retake)) = a().thumb.as_ref().map(|t| (t.path.clone(), t.retake)) else { return };
     match id {
-        1 | 2 => {
-            open_preview(&path, video, id == 2);
+        1 => {
+            open_preview(&path, video);
             destroy_thumb();
         }
         3 => {
@@ -2681,14 +2694,18 @@ fn thumb_menu(h: HWND) {
             let _ = DwmFlush();
             let _ = PostMessageW(a().msg, a().wm_captura, WPARAM(retake as usize), LPARAM(FLAG_FILE));
         },
+        8 => {
+            destroy_thumb();
+            history::show();
+        }
         _ => {}
     }
 }
-fn open_preview(path: &str, video: bool, annotate: bool) {
+fn open_preview(path: &str, video: bool) {
     if video {
         shell_open(path, None);
     } else {
-        open_shot(path, annotate);
+        open_shot(path);
     }
 }
 fn thumb_drag(h: HWND) {
@@ -2785,7 +2802,7 @@ extern "system" fn thumb_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT
                 } else if !t.decided {
                     // clique: abre na Pré-Visualização (como no Mac) e a miniatura some
                     let (p, video) = (t.path.clone(), t.video);
-                    open_preview(&p, video, false);
+                    open_preview(&p, video);
                     destroy_thumb();
                 }
             }
@@ -2901,6 +2918,12 @@ extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     finish_recording(false);
                 }
                 0 => PostQuitMessage(0),
+                SHOW_HISTORY => {
+                    if ss().on {
+                        end_session();
+                    }
+                    history::show();
+                }
                 STOP_RECORDING if a().recording.is_some() => finish_recording(false),
                 STOP_RECORDING if a().count.as_ref().is_some_and(|c| c.j.kind == JobKind::Recording) => cancel_countdown(),
                 3..=RECORD_REGION if a().recording.is_none() && a().count.is_none() => {
@@ -2999,6 +3022,7 @@ fn main() {
             "--gravar-tela" => kind = RECORD_SCREEN,
             "--gravar-regiao" => kind = RECORD_REGION,
             "--parar-gravacao" => kind = STOP_RECORDING,
+            "--historico" => kind = SHOW_HISTORY,
             "/c" | "--copiar" => flags |= FLAG_CLIPBOARD,
             "--pasta-capturas" => flags |= FLAG_FILE,
             "/sair" | "--sair" => kind = -1,
@@ -3089,6 +3113,7 @@ fn main() {
         end_session();
         cancel_countdown();
         destroy_thumb();
+        history::close();
         destroy_overlays();
         OleUninitialize();
     }

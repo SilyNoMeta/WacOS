@@ -1,11 +1,13 @@
 //! Pré-Visualização (src\preview\main.cpp): imagens (WIC) e PDF (Windows.Data.Pdf, páginas desenhadas numa thread),
 //! zoom, girar, miniaturas do PDF, Marcar (caneta, marca-texto, retângulo, oval, seta, texto, assinatura, recortar)
 //! e exportar em PNG/JPEG. Teste: --foto saida.png [arquivo] desenha fora da tela (a janela não aparece);
-//! --marcar abre com a barra de marcação.
+//! --marcar abre com a barra de marcação. --captura edita e salva o PNG da captura.
 #![windows_subsystem = "windows"]
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::Path;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
@@ -22,8 +24,10 @@ use comum::windows::Win32::Graphics::Dwm::*;
 use comum::windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use comum::windows::Win32::Graphics::Gdi::*;
 use comum::windows::Win32::Graphics::Imaging::*;
+use comum::windows::Win32::Storage::FileSystem::{ReplaceFileW, REPLACE_FILE_FLAGS};
 use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use comum::windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use comum::windows::Win32::System::WinRT::CreateStreamOverRandomAccessStream;
 use comum::windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use comum::windows::Win32::UI::HiDpi::*;
@@ -152,6 +156,7 @@ struct App {
     tb: f32,
     pages: Vec<Page>,
     path: String,
+    capture: Option<CaptureFile>,
     error: String,
     pdf: bool,
     gen: i32,
@@ -165,6 +170,7 @@ struct App {
     drag_sx: f32,
     drag_sy: f32,
     hover_btn: i32,
+    hover_tool: Option<i32>,
     btns: Vec<Btn>,
     side: bool,
     thumb_total: f32,
@@ -180,6 +186,7 @@ struct App {
     img_px: Vec<u8>,
     img_w: u32,
     img_h: u32,
+    img_dpi: (f64, f64),
     sign: Vec<Vec<Ponto>>,
     sign_capture: bool,
     sign_from: usize,
@@ -228,7 +235,14 @@ fn make_bitmap(rt: &ID2D1RenderTarget, w_: u32, h: u32, px: &[u8]) -> Option<ID2
     unsafe { rt.CreateBitmap(D2D_SIZE_U { width: w_, height: h }, Some(px.as_ptr() as *const c_void), w_ * 4, &bitmap_props()).ok() }
 }
 
-fn decode_stream(wic: &IWICImagingFactory, st: &IStream) -> Option<(u32, u32, Vec<u8>)> {
+struct DecodedImage {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    dpi: (f64, f64),
+}
+
+fn decode_stream(wic: &IWICImagingFactory, st: &IStream) -> Option<DecodedImage> {
     unsafe {
         let dec = wic.CreateDecoderFromStream(st, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
         let fr = dec.GetFrame(0).ok()?;
@@ -238,7 +252,11 @@ fn decode_stream(wic: &IWICImagingFactory, st: &IStream) -> Option<(u32, u32, Ve
         cv.GetSize(&mut w_, &mut h).ok()?;
         let mut px = vec![0u8; w_ as usize * h as usize * 4];
         cv.CopyPixels(std::ptr::null(), w_ * 4, &mut px).ok()?;
-        Some((w_, h, px))
+        let (mut dx, mut dy) = (96.0, 96.0);
+        if fr.GetResolution(&mut dx, &mut dy).is_err() || !dx.is_finite() || !dy.is_finite() || dx <= 0.0 || dy <= 0.0 {
+            (dx, dy) = (96.0, 96.0);
+        }
+        Some(DecodedImage { width: w_, height: h, pixels: px, dpi: (dx, dy) })
     }
 }
 
@@ -264,7 +282,7 @@ fn render_page(wic: &IWICImagingFactory, doc: &PdfDocument, page: i32, width: i3
     pg.RenderWithOptionsToStreamAsync(&ms, &opt)?.get()?;
     ms.Seek(0)?;
     let st: IStream = unsafe { CreateStreamOverRandomAccessStream(&ms.cast::<IUnknown>()?)? };
-    Ok(decode_stream(wic, &st))
+    Ok(decode_stream(wic, &st).map(|im| (im.width, im.height, im.pixels)))
 }
 fn pdf_thread() {
     unsafe {
@@ -348,10 +366,59 @@ fn set_title() {
         let _ = SetWindowTextW(a().hwnd, pc(&t));
     }
 }
+#[derive(Clone, PartialEq)]
+struct FileVersion {
+    modified: std::time::SystemTime,
+    len: u64,
+}
+
+impl FileVersion {
+    fn read(path: &Path) -> std::io::Result<Self> {
+        let meta = std::fs::metadata(path)?;
+        Ok(Self { modified: meta.modified()?, len: meta.len() })
+    }
+}
+
+struct CaptureFile {
+    path: String,
+    version: Option<FileVersion>,
+}
+
+impl CaptureFile {
+    fn is_current(&self) -> bool {
+        self.version.as_ref().is_some_and(|version| FileVersion::read(Path::new(&self.path)).is_ok_and(|current| &current == version))
+    }
+}
+
+fn capture_edit() -> bool {
+    a().capture.as_ref().is_some_and(|capture| capture.path == a().path)
+}
+fn capture_text(pt: &str, en: &str, fr: &str) -> String {
+    if idioma::current() == idioma::FR { fr.to_string() } else { tr_pick(pt, en) }
+}
+fn tool_name(tool: i32) -> String {
+    let labels = match tool {
+        T_PEN => ("Caneta", "Pen", "Stylo"),
+        T_HILITE => ("Marca-texto", "Highlighter", "Surligneur"),
+        T_RECT => ("Retângulo", "Rectangle", "Rectangle"),
+        T_OVAL => ("Oval", "Oval", "Ellipse"),
+        T_ARROW => ("Seta", "Arrow", "Flèche"),
+        T_TEXT => ("Texto", "Text", "Texte"),
+        T_SIGN => ("Assinatura", "Signature", "Signature"),
+        _ => ("Recortar", "Crop", "Recadrer"),
+    };
+    capture_text(labels.0, labels.1, labels.2)
+}
 fn open(path: &str) {
+    if !confirm_edits() {
+        return;
+    }
     let a = a();
     a.pages.clear();
     a.path = path.to_string();
+    if let Some(capture) = a.capture.as_mut().filter(|capture| capture.path == path) {
+        capture.version = FileVersion::read(Path::new(path)).ok();
+    }
     a.error.clear();
     a.gen += 1;
     a.fit = true;
@@ -362,8 +429,10 @@ fn open(path: &str) {
     a.anns.clear();
     a.dirty = false;
     set_title();
+    a.img_px.clear();
+    a.img_w = 0;
+    a.img_h = 0;
     if a.pdf {
-        a.img_px.clear();
         let (m, cv) = fila();
         let mut f = m.lock().unwrap();
         f.jobs.clear();
@@ -374,11 +443,12 @@ fn open(path: &str) {
         let p = wz(path);
         let dec = unsafe { SHCreateStreamOnFileEx(pc(&p), (STGM_READ | STGM_SHARE_DENY_NONE).0, 0, FALSE, None) }.ok().and_then(|st| decode_stream(&a.wic, &st));
         match (dec, a.rt.clone()) {
-            (Some((w_, h, px)), Some(rt)) => {
-                a.pages.push(Page { w: w_ as f32, h: h as f32, bmp: make_bitmap(&rt, w_, h, &px), ..Default::default() });
-                a.img_px = px;
-                a.img_w = w_;
-                a.img_h = h;
+            (Some(im), Some(rt)) => {
+                a.pages.push(Page { w: im.width as f32, h: im.height as f32, bmp: make_bitmap(&rt, im.width, im.height, &im.pixels), ..Default::default() });
+                a.img_px = im.pixels;
+                a.img_w = im.width;
+                a.img_h = im.height;
+                a.img_dpi = im.dpi;
             }
             _ => a.error = tr("Não foi possível abrir este arquivo."),
         }
@@ -394,7 +464,7 @@ fn load_list(file: &str) {
     a().list = app2d::read_lines(std::path::Path::new(file)).into_iter().map(|l| l.trim_start_matches('\u{FEFF}').to_string()).filter(|l| !l.is_empty()).collect();
 }
 fn neighbor(dir: i32) {
-    if a().pdf || a().path.is_empty() {
+    if a().pdf || capture_edit() || a().path.is_empty() {
         return;
     }
     let cur = a().path.to_lowercase();
@@ -680,11 +750,29 @@ fn bake_rotation() {
                 o[d..d + 4].copy_from_slice(&a.img_px[s..s + 4]);
             }
         }
+        for an in &mut a.anns {
+            for p in &mut an.pts {
+                *p = pt(ht as f32 - p.y, p.x);
+            }
+        }
         a.img_px = o;
         std::mem::swap(&mut a.img_w, &mut a.img_h);
+        a.img_dpi = (a.img_dpi.1, a.img_dpi.0);
     }
     a.rot = 0;
     reset_image_page();
+}
+fn rotate_image(turns: i32) {
+    if a().pdf || a().img_px.is_empty() {
+        return;
+    }
+    a().rot = (a().rot + turns) % 4;
+    if capture_edit() || a().markup {
+        bake_rotation();
+        a().dirty = true;
+    }
+    clamp_scroll();
+    invalidate();
 }
 fn apply_crop(p: Ponto, q: Ponto) {
     let a = a();
@@ -717,6 +805,8 @@ fn apply_crop(p: Ponto, q: Ponto) {
     reset_image_page();
     a.dirty = true;
     a.fit = true;
+    a.sx = 0.0;
+    a.sy = 0.0;
 }
 // assinatura guardada: traços normalizados (0..1 na largura do conjunto)
 fn load_sign() {
@@ -759,6 +849,14 @@ fn end_sign_capture() {
 
 extern "system" fn text_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
+        if m == WM_KEYDOWN && w_.0 == 0x53 && app2d::key_down(VK_CONTROL.0) && capture_edit() {
+            if app2d::key_down(VK_SHIFT.0) {
+                export();
+            } else {
+                save_capture();
+            }
+            return LRESULT(0);
+        }
         if m == WM_KEYDOWN && (w_.0 as u16 == VK_RETURN.0 || w_.0 as u16 == VK_ESCAPE.0) {
             if w_.0 as u16 == VK_ESCAPE.0 {
                 let _ = SetWindowTextW(h, w!(""));
@@ -833,7 +931,7 @@ fn start_text(page: i32, at: Ponto, x: f32, y: f32) {
 }
 
 /// grava um bitmap WIC em PNG (com alfa) ou JPEG
-fn encode(src: &IWICBitmap, out: &str, jpg: bool) -> Result<()> {
+fn encode(src: &IWICBitmap, out: &str, jpg: bool, dpi: (f64, f64)) -> Result<()> {
     unsafe {
         let wic = &a().wic;
         let (mut wd, mut ht) = (0, 0);
@@ -849,6 +947,7 @@ fn encode(src: &IWICBitmap, out: &str, jpg: bool) -> Result<()> {
         fe.Initialize(None)?;
         let fmt = if jpg { GUID_WICPixelFormat24bppBGR } else { GUID_WICPixelFormat32bppBGRA };
         fe.SetSize(wd, ht)?;
+        fe.SetResolution(dpi.0, dpi.1)?;
         let mut f2 = fmt;
         fe.SetPixelFormat(&mut f2)?;
         let cv = wic.CreateFormatConverter()?;
@@ -858,8 +957,154 @@ fn encode(src: &IWICBitmap, out: &str, jpg: bool) -> Result<()> {
         enc.Commit()
     }
 }
+fn render_export(page: usize, jpg: bool) -> Result<IWICBitmap> {
+    let (wd, ht, src) = if a().pdf {
+        let p = &a().pages[page];
+        (p.pw, p.ph, &p.px)
+    } else {
+        (a().img_w, a().img_h, &a().img_px)
+    };
+    unsafe {
+        let wb = a().wic.CreateBitmap(wd, ht, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
+        let props = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: bitmap_props().pixelFormat, dpiX: 96.0, dpiY: 96.0, ..Default::default() };
+        let rt: ID2D1RenderTarget = d2d().CreateWicBitmapRenderTarget(&wb, &props)?.cast()?;
+        let img = make_bitmap(&rt, wd, ht, src).ok_or_else(|| Error::from(E_FAIL))?;
+        let bounds = rf(0.0, 0.0, wd as f32, ht as f32);
+        rt.BeginDraw();
+        rt.Clear(Some(&col(1.0, 1.0, 1.0, if jpg { 1.0 } else { 0.0 })));
+        rt.DrawBitmap(&img, Some(&bounds), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        let z = wd as f32 / a().pages[page].w;
+        for an in a().anns.iter().filter(|x| x.page == page as i32) {
+            draw_ann(&rt, an, bounds, z);
+        }
+        rt.EndDraw(None, None)?;
+        Ok(wb)
+    }
+}
+
+fn write_capture(path: &Path) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let image = render_export(0, false)?;
+    let parent = path.parent().ok_or("Missing screenshot directory")?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let tmp = parent.join(format!(".wacos-preview-{}-{stamp}.tmp", std::process::id()));
+    std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let result = (|| {
+        encode(&image, &tmp.to_string_lossy(), false, a().img_dpi)?;
+        let destination = wz(&path.to_string_lossy());
+        let replacement = wz(&tmp.to_string_lossy());
+        unsafe {
+            ReplaceFileW(pc(&destination), pc(&replacement), PCWSTR::null(), REPLACE_FILE_FLAGS(0), None, None)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+struct CaptureSaveLock(HANDLE);
+
+impl CaptureSaveLock {
+    fn acquire(path: &Path) -> Result<Self> {
+        let canonical = std::fs::canonicalize(path)?;
+        let mut hash = DefaultHasher::new();
+        canonical.to_string_lossy().to_lowercase().hash(&mut hash);
+        let name = wz(&format!("Local\\WacOSPreviewSave-{:016x}", hash.finish()));
+        unsafe {
+            let mutex = CreateMutexW(None, false, pc(&name))?;
+            match WaitForSingleObject(mutex, 1000) {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(mutex)),
+                _ => {
+                    let _ = CloseHandle(mutex);
+                    Err(ERROR_BUSY.into())
+                }
+            }
+        }
+    }
+}
+
+impl Drop for CaptureSaveLock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn save_capture() {
+    commit_text();
+    if !a().dirty || a().pages.is_empty() {
+        return;
+    }
+    let path = a().path.clone();
+    let _lock = match CaptureSaveLock::acquire(Path::new(&path)) {
+        Ok(lock) => lock,
+        Err(_) => {
+            let message = capture_text("Não foi possível acessar a captura para salvar.", "Couldn’t access the screenshot to save it.", "Impossible d’accéder à la capture d’écran pour l’enregistrer.");
+            message_box(&message, &tr("Pré-Visualização"), MB_OK | MB_ICONERROR);
+            return;
+        }
+    };
+    if !a().capture.as_ref().is_some_and(CaptureFile::is_current) {
+        let message = capture_text(
+            "A captura mudou desde que foi aberta. Use Exportar para guardar suas alterações em outro arquivo.",
+            "The screenshot changed after you opened it. Use Export to save your edits to another file.",
+            "La capture d’écran a changé après son ouverture. Utilisez Exporter pour enregistrer vos modifications dans un autre fichier.",
+        );
+        drop(_lock);
+        message_box(&message, &tr("Pré-Visualização"), MB_OK | MB_ICONWARNING);
+        return;
+    }
+    let saved = write_capture(Path::new(&path));
+    if saved.is_ok() {
+        if let Some(capture) = a().capture.as_mut() {
+            capture.version = FileVersion::read(Path::new(&path)).ok();
+        }
+    }
+    drop(_lock);
+    match saved {
+        Ok(()) => {
+            a().dirty = false;
+            let p = wz(&path);
+            unsafe { SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, Some(p.as_ptr().cast()), None) };
+            invalidate();
+        }
+        Err(error) => {
+            let message = capture_text("Não foi possível salvar a captura.", "Couldn’t save the screenshot.", "Impossible d’enregistrer la capture d’écran.");
+            message_box(&format!("{message}\n\n{error}"), &tr("Pré-Visualização"), MB_OK | MB_ICONERROR);
+        }
+    }
+}
+
+fn confirm_edits() -> bool {
+    commit_text();
+    if !a().dirty {
+        return true;
+    }
+    let prompt = if capture_edit() {
+        capture_text("Salvar as alterações na captura?", "Save changes to the screenshot?", "Enregistrer les modifications de la capture d’écran ?")
+    } else {
+        tr("Exportar a marcação antes de fechar?")
+    };
+    match message_box(&prompt, &tr("Pré-Visualização"), MB_YESNOCANCEL | MB_ICONWARNING) {
+        IDCANCEL => false,
+        IDYES => {
+            if capture_edit() {
+                save_capture();
+            } else {
+                export();
+            }
+            !a().dirty
+        }
+        _ => true,
+    }
+}
+
 /// exporta (imagem: a imagem toda; PDF: a página atual) com a marcação, em PNG ou JPEG
 fn export() {
+    commit_text();
     if a().pages.is_empty() {
         return;
     }
@@ -873,7 +1118,6 @@ fn export() {
     if !a().pdf && a().rot != 0 {
         bake_rotation();
     }
-    let (wd, ht) = if a().pdf { (wd, ht) } else { (a().img_w, a().img_h) };
     let path = a().path.clone();
     let mut base = file_name(&path);
     if let Some(i) = base.rfind('.') {
@@ -884,29 +1128,16 @@ fn export() {
     }
     base += &tr(" (editado)");
     let Some(out) = pick_file(true, &[("PNG", "*.png"), ("JPEG", "*.jpg")], Some("png"), Some(&base)) else { return };
+    if capture_edit() && std::fs::canonicalize(&out).ok().zip(std::fs::canonicalize(&path).ok()).is_some_and(|(out, original)| out.to_string_lossy().eq_ignore_ascii_case(&original.to_string_lossy())) {
+        save_capture();
+        return;
+    }
     let jpg = matches!(ext_of(&out).as_str(), "jpg" | "jpeg");
-    let ok = (|| -> Result<()> {
-        unsafe {
-            let wb = a().wic.CreateBitmap(wd, ht, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
-            let props = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0, ..Default::default() };
-            let rt = d2d().CreateWicBitmapRenderTarget(&wb, &props)?;
-            let rt: ID2D1RenderTarget = rt.cast()?;
-            let src = if a().pdf { &a().pages[page].px } else { &a().img_px };
-            let img = make_bitmap(&rt, wd, ht, src).ok_or_else(|| Error::from(E_FAIL))?;
-            rt.BeginDraw();
-            rt.Clear(Some(&col(1.0, 1.0, 1.0, if jpg { 1.0 } else { 0.0 })));
-            rt.DrawBitmap(&img, Some(&rf(0.0, 0.0, wd as f32, ht as f32)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
-            let z = wd as f32 / a().pages[page].w;
-            for an in a().anns.clone().iter().filter(|x| x.page == page as i32) {
-                draw_ann(&rt, an, rf(0.0, 0.0, wd as f32, ht as f32), z);
-            }
-            rt.EndDraw(None, None)?;
-            encode(&wb, &out, jpg)
-        }
-    })();
-    if ok.is_ok() {
+    let dpi = if a().pdf { (96.0, 96.0) } else { a().img_dpi };
+    let ok = render_export(page, jpg).and_then(|image| encode(&image, &out, jpg, dpi));
+    if ok.is_ok() && !capture_edit() {
         a().dirty = false;
-    } else {
+    } else if ok.is_err() {
         message_box(&tr("Não foi possível exportar."), &tr("Pré-Visualização"), MB_OK | MB_ICONERROR);
     }
 }
@@ -950,20 +1181,21 @@ unsafe fn paint_markup_bar(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, da
     br.SetColor(&c2(dark, col(0.0, 0.0, 0.0, 0.6), col(0.0, 0.0, 0.0, 0.12)));
     rt.DrawLine(pt(0.0, TOOLH + MB - 0.5), pt(wd, TOOLH + MB - 0.5), br, 1.0, None);
     let tools = [(T_PEN, 0xE76D), (T_HILITE, 0xE7E6), (T_RECT, 0xE739), (T_OVAL, 0xEA3A), (T_ARROW, 0xE72A), (T_TEXT, 0xE8D2), (T_SIGN, 0xEE56), (T_CROP, 0xE7A8)];
+    let compact = wd < 704.0;
     let (mut x, cy) = (14.0, TOOLH + MB / 2.0);
     for (t, g) in tools {
         if t == T_CROP && a().pdf {
             continue;
         }
-        let r = rf(x, cy - 14.0, x + 32.0, cy + 14.0);
-        if a().tool == t {
+        let r = rf(x, cy - 14.0, x + if compact { 27.0 } else { 32.0 }, cy + 14.0);
+        if a().tool == t || a().hover_tool == Some(t) {
             br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, 0.18), col(0.0, 0.0, 0.0, 0.10)));
             rt.FillRoundedRectangle(&rr(r, 6.0, 6.0), br);
         }
         br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, 0.85), col(0.0, 0.0, 0.0, 0.75)));
         glyph(rt, br, g, r);
         a().mbtns.push(MBtn { kind: 0, arg: t, r });
-        x += 36.0;
+        x += if compact { 29.0 } else { 36.0 };
     }
     x += 14.0;
     for (i, c) in COLORS.iter().enumerate() {
@@ -977,7 +1209,7 @@ unsafe fn paint_markup_bar(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, da
             rt.DrawEllipse(&ell(ce, 12.5, 12.5), br, 2.0, None);
         }
         a().mbtns.push(MBtn { kind: 1, arg: i as i32, r: rf(x, cy - 12.0, x + 22.0, cy + 12.0) });
-        x += 28.0;
+        x += if compact { 23.0 } else { 28.0 };
     }
     x += 14.0;
     let u = rf(x, cy - 14.0, x + 32.0, cy + 14.0);
@@ -985,16 +1217,20 @@ unsafe fn paint_markup_bar(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, da
     br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, al), col(0.0, 0.0, 0.0, al - 0.1)));
     glyph(rt, br, 0xE7A7, u);
     a().mbtns.push(MBtn { kind: 2, arg: 0, r: u });
-    if a().tool == T_SIGN {
+    if a().tool == T_SIGN && !capture_edit() && wd > u.right + 200.0 {
         let tip = if a().sign.is_empty() || a().sign_capture { tr("Desenhe a assinatura na página; ela fica guardada.") } else { tr("Clique na página para pôr a assinatura. Botão direito: desenhar outra.") };
         br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, 0.55), col(0.0, 0.0, 0.0, 0.55)));
         txt(rt, br, &tip, &a().tf_sub, rf(u.right + 16.0, TOOLH, wd - 100.0, TOOLH + MB), true);
     }
-    let ok = rf(wd - 84.0, cy - 13.0, wd - 14.0, cy + 13.0);
-    br.SetColor(&col(0.04, 0.52, 1.0, 1.0));
+    let capture = capture_edit();
+    let button_width = if capture { 108.0 } else { 70.0 };
+    let ok = rf(wd - button_width - 14.0, cy - 13.0, wd - 14.0, cy + 13.0);
+    let enabled = !capture || a().dirty || !a().text.is_invalid();
+    br.SetColor(&if enabled { col(0.02, 0.37, 0.81, 1.0) } else { c2(dark, col(0.30, 0.30, 0.32, 1.0), col(0.82, 0.82, 0.84, 1.0)) });
     rt.FillRoundedRectangle(&rr(ok, 6.0, 6.0), br);
-    br.SetColor(&col(1.0, 1.0, 1.0, 1.0));
-    txt(rt, br, "OK", &a().tf_empty, ok, false);
+    br.SetColor(&if enabled { col(1.0, 1.0, 1.0, 1.0) } else { c2(dark, col(0.78, 0.78, 0.80, 1.0), col(0.27, 0.27, 0.30, 1.0)) });
+    let label = if capture { capture_text("Salvar", "Save", "Enregistrer") } else { "OK".to_string() };
+    txt(rt, br, &label, &a().tf_empty, ok, true);
     a().mbtns.push(MBtn { kind: 3, arg: 0, r: ok });
 }
 unsafe fn glass(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, dark: bool, r: RectF) {
@@ -1058,13 +1294,15 @@ fn paint() {
                 rt.DrawBitmap(&bmp, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                 rt.SetTransform(&old);
             }
-            for an in a().anns.clone().iter().filter(|x| x.page == idx as i32) {
+            rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED);
+            for an in a().anns.iter().filter(|x| x.page == idx as i32) {
                 draw_ann(&rt, an, r, z);
             }
             if a().drawing && a().cur.page == idx as i32 {
                 let c = a().cur.clone();
                 draw_ann(&rt, &c, r, z);
             }
+            rt.PopAxisAlignedClip();
         }
         rt.PopAxisAlignedClip();
         a().thumb_hits.clear();
@@ -1136,6 +1374,12 @@ fn paint() {
         if !a().pages.is_empty() {
             sub = if a().pdf { cf!(tr("Página %d de %d"), current_page() as i32 + 1, a().pages.len() as i32) } else { format!("{} × {}", a().pages[0].w as i32, a().pages[0].h as i32) };
             sub += &format!("   {}%", (zoom() * 100.0).round() as i32);
+            if a().markup {
+                sub += &format!("   ·   {}", tool_name(a().hover_tool.unwrap_or(a().tool)));
+            }
+            if capture_edit() && a().dirty {
+                sub += &capture_text("   ·   Alterações não salvas", "   ·   Unsaved changes", "   ·   Modifications non enregistrées");
+            }
         }
         // botões à direita
         let empty = a().pages.is_empty();
@@ -1264,13 +1508,7 @@ fn action(id: i32) {
         return;
     }
     match id {
-        B_ROT => {
-            if !a().pdf {
-                a().rot = (a().rot + 3) % 4;
-                clamp_scroll();
-                invalidate();
-            }
-        }
+        B_ROT => rotate_image(3),
         B_OUT => set_zoom(zoom() / 1.25, None),
         B_IN => set_zoom(zoom() * 1.25, None),
         B_FIT => {
@@ -1480,6 +1718,11 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 let _ = EndPaint(h, &ps);
             }
             WM_ERASEBKGND => return LRESULT(1),
+            WM_GETMINMAXINFO if a().capture.is_some() => {
+                let info = &mut *(l.0 as *mut MINMAXINFO);
+                info.ptMinTrackSize.x = (620.0 * sc()).round() as i32;
+                return LRESULT(0);
+            }
             WM_SIZE => {
                 if let Some(r) = &a().hrt {
                     let _ = r.Resize(&D2D_SIZE_U { width: loword(l.0 as usize), height: hiword(l.0 as usize) });
@@ -1571,6 +1814,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                                 a().dirty = true;
                             }
                         }
+                        _ if capture_edit() => save_capture(),
                         _ => set_markup(false),
                     }
                     invalidate();
@@ -1650,16 +1894,19 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     return LRESULT(0);
                 }
                 let hv = a().btns.iter().rposition(|b| hit(&b.r, x, y)).map(|i| i as i32).unwrap_or(-1);
-                if hv != a().hover_btn {
+                let tool = a().mbtns.iter().find(|b| b.kind == 0 && hit(&b.r, x, y)).map(|b| b.arg);
+                if hv != a().hover_btn || tool != a().hover_tool {
                     a().hover_btn = hv;
+                    a().hover_tool = tool;
                     invalidate();
                 }
                 let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut t);
             }
             WM_MOUSELEAVE => {
-                if a().hover_btn >= 0 {
+                if a().hover_btn >= 0 || a().hover_tool.is_some() {
                     a().hover_btn = -1;
+                    a().hover_tool = None;
                     invalidate();
                 }
             }
@@ -1737,6 +1984,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 if app2d::key_down(VK_CONTROL.0) {
                     match k {
                         0x4F => open_dialog(),
+                        0x53 if capture_edit() && !app2d::key_down(VK_SHIFT.0) => save_capture(),
                         0x53 => export(),
                         0x5A => {
                             if a().markup && a().anns.pop().is_some() {
@@ -1749,13 +1997,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                             let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
                         }
                         0x50 => action(B_PRINT),
-                        0x52 => {
-                            if !a().pdf {
-                                a().rot = (a().rot + 1) % 4;
-                                clamp_scroll();
-                                invalidate();
-                            }
-                        }
+                        0x52 => rotate_image(1),
                         0x4C => action(B_ROT),
                         _ if k == VK_OEM_PLUS.0 || k == VK_ADD.0 => action(B_IN),
                         _ if k == VK_OEM_MINUS.0 || k == VK_SUBTRACT.0 => action(B_OUT),
@@ -1818,19 +2060,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 DragFinish(hd);
             }
             WM_CLOSE => {
-                if a().dirty && !a().anns.is_empty() {
-                    let r = message_box(&tr("Exportar a marcação antes de fechar?"), &tr("Pré-Visualização"), MB_YESNOCANCEL | MB_ICONWARNING);
-                    if r == IDCANCEL {
-                        return LRESULT(0);
-                    }
-                    if r == IDYES {
-                        export();
-                        if a().dirty {
-                            return LRESULT(0);
-                        }
-                    }
+                if confirm_edits() {
+                    let _ = DestroyWindow(h);
                 }
-                let _ = DestroyWindow(h);
             }
             WM_DESTROY => {
                 let (mx, cv) = fila();
@@ -1854,11 +2086,10 @@ fn fmt(fam: &str, size: f32, wt: DWRITE_FONT_WEIGHT, al: DWRITE_TEXT_ALIGNMENT, 
     f
 }
 
-fn main() {
+fn init_app(foto: Option<String>) {
     if !app2d::init() {
         std::process::exit(1);
     }
-    let foto = arg_valor("--foto");
     let fam = ["SF Pro Text", "Inter"].into_iter().find(|f| app2d::has_font(f)).unwrap_or("Segoe UI");
     let (lead, cen) = (DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_CENTER);
     let pc_ = DWRITE_PARAGRAPH_ALIGNMENT_CENTER;
@@ -1882,7 +2113,7 @@ fn main() {
         hrt: None,
         br: None,
         wic,
-        foto: foto.clone(),
+        foto,
         foto_bmp: None,
         foto_ticks: 0,
         tf_sub: fmt(fam, 11.0, DWRITE_FONT_WEIGHT_NORMAL, lead, pc_),
@@ -1895,6 +2126,7 @@ fn main() {
         tb: TOOLH,
         pages: Vec::new(),
         path: String::new(),
+        capture: None,
         error: String::new(),
         pdf: false,
         gen: 0,
@@ -1908,6 +2140,7 @@ fn main() {
         drag_sx: 0.0,
         drag_sy: 0.0,
         hover_btn: -1,
+        hover_tool: None,
         btns: Vec::new(),
         side: true,
         thumb_total: 0.0,
@@ -1923,6 +2156,7 @@ fn main() {
         img_px: Vec::new(),
         img_w: 0,
         img_h: 0,
+        img_dpi: (96.0, 96.0),
         sign: Vec::new(),
         sign_capture: false,
         sign_from: 0,
@@ -1934,6 +2168,11 @@ fn main() {
         mbtns: Vec::new(),
         list: Vec::new(),
     });
+}
+
+fn main() {
+    let foto = arg_valor("--foto");
+    init_app(foto.clone());
     unsafe {
         let hi: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let wc = WNDCLASSEXW {
@@ -1951,9 +2190,21 @@ fn main() {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let mut c = POINT::default();
         let _ = GetCursorPos(&mut c);
-        let _ = GetMonitorInfoW(MonitorFromPoint(c, MONITOR_DEFAULTTOPRIMARY), &mut mi);
+        let monitor = MonitorFromPoint(c, MONITOR_DEFAULTTOPRIMARY);
+        let _ = GetMonitorInfoW(monitor, &mut mi);
         let wk = mi.rcWork;
-        let (ww, hh) = if foto.is_some() { (1000, 700) } else { (1400.min((wk.right - wk.left) * 7 / 10), (wk.bottom - wk.top) * 8 / 10) };
+        let (ww, hh) = if foto.is_some() {
+            (1000, 700)
+        } else {
+            let work_width = wk.right - wk.left;
+            let mut width = 1400.min(work_width * 7 / 10);
+            if tem_arg("--captura") {
+                let (mut dx, mut dy) = (96, 96);
+                let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+                width = width.max((620 * dx / 96) as i32).min(work_width);
+            }
+            (width, (wk.bottom - wk.top) * 8 / 10)
+        };
         let mac = if foto.is_some() { false } else { barramac::ligar() };
         let titulo = wz(&tr("Pré-Visualização"));
         let estilo = if foto.is_some() { WS_POPUP } else { WS_OVERLAPPEDWINDOW };
@@ -1979,10 +2230,6 @@ fn main() {
             let _ = std::fs::remove_file(&lista);
         }
         create_res();
-        if foto.is_none() {
-            let _ = ShowWindow(h, SW_SHOWNORMAL);
-            let _ = UpdateWindow(h);
-        }
         // o arquivo: o primeiro argumento que não é opção nem valor de opção
         let args: Vec<String> = std::env::args().skip(1).collect();
         let mut arq = None;
@@ -1999,15 +2246,26 @@ fn main() {
             i += 1;
         }
         match arq {
-            Some(p) => open(&p),
+            Some(p) => {
+                if tem_arg("--captura") && ext_of(&p) == "png" {
+                    a().capture = Some(CaptureFile { path: p.clone(), version: None });
+                }
+                open(&p);
+            }
             None if foto.is_none() => {
                 let _ = PostMessageW(h, WM_PV_ASK, WPARAM(0), LPARAM(0));
             }
             None => {}
         }
+        if tem_arg("--captura") || tem_arg("--marcar") {
+            set_markup(true);
+        }
+        if foto.is_none() {
+            let _ = ShowWindow(h, SW_SHOWNORMAL);
+            let _ = UpdateWindow(h);
+        }
         if foto.is_some() {
             if tem_arg("--marcar") {
-                set_markup(true);
                 // um exemplo de cada traço, para a foto
                 if !a().pages.is_empty() {
                     let (pw, ph) = (a().pages[0].w, a().pages[0].h);
@@ -2017,6 +2275,7 @@ fn main() {
                         a().anns.push(Ann { page: 0, tool: t, col: COLORS[c], pts, text: String::new() });
                     }
                     a().anns.push(Ann { page: 0, tool: T_TEXT, col: COLORS[0], pts: vec![r(0.55, 0.75)], text: "Rust".into() });
+                    a().dirty = true;
                 }
             }
             SetTimer(h, 7, 300, None);
@@ -2026,5 +2285,58 @@ fn main() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cropped_markup_survives_saving_and_reopening_the_capture() {
+        init_app(Some("test".to_string()));
+        let folder = std::env::temp_dir().join(format!("wacos-preview-test-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("Screenshot fixture.png");
+        let path_string = path.to_string_lossy().into_owned();
+        let canvas = unsafe { a().wic.CreateBitmap(96, 72, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad).unwrap() };
+        let props = D2D1_RENDER_TARGET_PROPERTIES { pixelFormat: bitmap_props().pixelFormat, dpiX: 96.0, dpiY: 96.0, ..Default::default() };
+        let rt: ID2D1RenderTarget = unsafe { d2d().CreateWicBitmapRenderTarget(&canvas, &props).unwrap().cast().unwrap() };
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+            let blue = brush(&rt, col(0.0, 0.0, 1.0, 1.0)).unwrap();
+            rt.FillRectangle(&rf(20.0, 18.0, 78.0, 62.0), &blue);
+            rt.EndDraw(None, None).unwrap();
+        }
+        encode(&canvas, &path_string, false, (144.0, 144.0)).unwrap();
+        let original_created = std::fs::metadata(&path).unwrap().created().unwrap();
+        a().rt = Some(rt);
+        a().capture = Some(CaptureFile { path: path_string.clone(), version: None });
+        open(&path_string);
+        assert!(capture_edit());
+        let other_editor = CaptureFile { path: path_string.clone(), version: a().capture.as_ref().unwrap().version.clone() };
+        assert!(other_editor.is_current());
+        a().anns.push(Ann { page: 0, tool: T_RECT, col: COLORS[1], pts: vec![pt(30.0, 25.0), pt(62.0, 48.0)], text: String::new() });
+        apply_crop(pt(10.0, 10.0), pt(86.0, 66.0));
+        assert!(a().dirty);
+        save_capture();
+        assert!(!a().dirty);
+        assert!(!other_editor.is_current());
+        assert_eq!(std::fs::metadata(&path).unwrap().created().unwrap(), original_created);
+        open(&path_string);
+        let (width, height) = (a().img_w, a().img_h);
+        assert_eq!((width, height), (76, 56));
+        let pixel = |x, y| {
+            let i = ((y * width + x) * 4) as usize;
+            &a().img_px[i..i + 4]
+        };
+        assert_eq!(pixel(0, 0), [0, 0, 0, 0]);
+        assert_eq!(pixel(30, 20), [255, 0, 0, 255]);
+        assert_eq!(pixel(20, 20), [48, 59, 255, 255]);
+        assert!((a().img_dpi.0 - 144.0).abs() < 0.1);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(folder).unwrap();
     }
 }
