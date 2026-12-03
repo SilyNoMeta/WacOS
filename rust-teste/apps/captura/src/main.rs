@@ -47,7 +47,7 @@ use comum::windows::Win32::System::Com::StructuredStorage::*;
 use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::DataExchange::*;
 use comum::windows::Win32::System::SystemInformation::OSVERSIONINFOW;
-use comum::windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use comum::windows::Win32::System::LibraryLoader::{GetModuleHandleExW, GetModuleHandleW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN};
 use comum::windows::Win32::System::Memory::*;
 use comum::windows::Win32::System::Ole::*;
 use comum::windows::Win32::System::Performance::*;
@@ -567,9 +567,29 @@ fn capture_supported() -> Result<bool> {
     }
 }
 
+fn pin_capture_module(method: *const c_void) -> Result<()> {
+    let mut module = HMODULE::default();
+    // Graphics Capture's asynchronous workers can run briefly after Close and apartment
+    // teardown. Keep the implementation that owns those workers loaded until process exit.
+    unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            PCWSTR(method.cast()),
+            &mut module,
+        )
+    }
+}
+
+fn capture_item_interop() -> Result<IGraphicsCaptureItemInterop> {
+    let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    pin_capture_module(interop.vtable().CreateForWindow as *const c_void)?;
+    Ok(interop)
+}
+
 fn capture_pool(device: &IDirect3DDevice, format: DirectXPixelFormat, buffers: i32, size: comum::windows::Graphics::SizeInt32) -> Result<Direct3D11CaptureFramePool> {
     unsafe {
         let factory: IDirect3D11CaptureFramePoolStatics2 = RoGetActivationFactory(&HSTRING::from("Windows.Graphics.Capture.Direct3D11CaptureFramePool"))?;
+        pin_capture_module(factory.vtable().CreateFreeThreaded as *const c_void)?;
         let mut pool = std::ptr::null_mut();
         (factory.vtable().CreateFreeThreaded)(factory.as_raw(), device.as_raw(), format, buffers, size, &mut pool).ok()?;
         Type::from_abi(pool)
@@ -586,7 +606,7 @@ fn wgc_capture(h: HWND, efb: RECT, mon: Option<HMONITOR>) -> Option<Img> {
                 if !capture_supported()? {
                     return Ok(None);
                 }
-                let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+                let interop = capture_item_interop()?;
                 let item: GraphicsCaptureItem = match mm {
                     Some(m) => interop.CreateForMonitor(HMONITOR(m as *mut c_void))?,
                     None => interop.CreateForWindow(HWND(hh as *mut c_void))?,

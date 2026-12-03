@@ -661,6 +661,7 @@ mod tests {
                         &bi,
                         DIB_RGB_COLORS,
                     );
+                    let _ = GdiFlush();
                     let _ = EndPaint(hwnd, &paint);
                 }
                 _ => return DefWindowProcW(hwnd, message, wp, lp),
@@ -697,7 +698,16 @@ mod tests {
                 None,
             )
             .unwrap();
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+            .unwrap();
             let mut client = RECT::default();
             GetClientRect(hwnd, &mut client).unwrap();
             let mut point = POINT::default();
@@ -716,10 +726,23 @@ mod tests {
                 } else {
                     WM_HSCROLL
                 };
-                for _ in 0..2 {
+                for expected in 1..=2 {
                     SendMessageW(hwnd, command, WPARAM(SB_LINEDOWN.0 as usize), LPARAM(0));
-                    let _ = DwmFlush();
-                    SendMessageW(badge, WM_TIMER, WPARAM(POLL), LPARAM(0));
+                    for _ in 0..20 {
+                        let _ = DwmFlush();
+                        SendMessageW(badge, WM_TIMER, WPARAM(POLL), LPARAM(0));
+                        if ACTIVE
+                            .with(|state| state.borrow().as_ref().unwrap().stitch.patches.len())
+                            == expected
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(16));
+                    }
+                    assert_eq!(
+                        ACTIVE.with(|state| state.borrow().as_ref().unwrap().stitch.patches.len()),
+                        expected
+                    );
                 }
                 let result = ACTIVE.with(|state| state.borrow_mut().take()).unwrap();
                 DestroyWindow(result.hwnd).unwrap();
@@ -729,6 +752,7 @@ mod tests {
                 assert_eq!(result.stitch.finish().px, expected.px);
             }
             DestroyWindow(hwnd).unwrap();
+            UnregisterClassW(class, instance).unwrap();
         }
     }
 }

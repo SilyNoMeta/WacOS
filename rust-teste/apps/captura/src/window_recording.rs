@@ -1,5 +1,5 @@
-use crate::{capture_device, capture_pool, capture_supported, localized};
-use comum::windows::core::{factory, Error, Interface, Result};
+use crate::{capture_device, capture_item_interop, capture_pool, capture_supported, localized};
+use comum::windows::core::{Error, Interface, Result};
 use comum::windows::Graphics::Capture::*;
 use comum::windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use comum::windows::Graphics::DirectX::DirectXPixelFormat;
@@ -7,7 +7,6 @@ use comum::windows::Graphics::SizeInt32;
 use comum::windows::Win32::Foundation::{E_FAIL, HWND};
 use comum::windows::Win32::Graphics::Direct3D11::*;
 use comum::windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
-use comum::windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use comum::windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsIconic, IsWindowVisible,
 };
@@ -63,7 +62,7 @@ impl WindowCapture {
             return Err(E_FAIL.into());
         }
         let (device, context, graphics_device) = capture_device()?;
-        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        let interop = capture_item_interop()?;
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(handle)? };
         let size = item.Size()?;
         let pool = capture_pool(&graphics_device, FORMAT, 2, size)?;
@@ -250,7 +249,7 @@ mod tests {
         use comum::windows::core::w;
         use comum::windows::Win32::Foundation::{COLORREF, HINSTANCE, LPARAM, LRESULT, WPARAM};
         use comum::windows::Win32::Graphics::Dwm::DwmFlush;
-        use comum::windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, UpdateWindow};
+        use comum::windows::Win32::Graphics::Gdi::{CreateSolidBrush, UpdateWindow};
         use comum::windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use comum::windows::Win32::System::Threading::GetCurrentProcessId;
         use comum::windows::Win32::UI::WindowsAndMessaging::*;
@@ -318,8 +317,6 @@ mod tests {
             let _ = DestroyWindow(target);
             let _ = UnregisterClassW(cover_class, instance);
             let _ = UnregisterClassW(target_class, instance);
-            let _ = DeleteObject(cover_brush);
-            let _ = DeleteObject(target_brush);
             let [b, g, r] = checked.unwrap();
             assert!(
                 r > 180 && g < 30 && b < 30,

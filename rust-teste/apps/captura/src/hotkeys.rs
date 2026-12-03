@@ -528,7 +528,7 @@ mod tests {
     use super::*;
     use comum::windows::core::w;
     use comum::windows::Win32::UI::WindowsAndMessaging::*;
-    use std::time::{Duration, Instant, SystemTime};
+    use std::time::SystemTime;
 
     struct Fixture(PathBuf);
 
@@ -576,14 +576,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "uses the interactive desktop for SendInput; boundary is a private message window"]
-    fn registered_shortcuts_deliver_input_and_roll_back_changes() {
+    fn registered_shortcuts_dispatch_private_messages_and_roll_back_changes() {
         let fixture = Fixture::new();
         let modifiers = MOD_CONTROL | MOD_ALT | MOD_SHIFT;
-        let first = Chord::new(modifiers, VK_F21).unwrap();
-        let second = Chord::new(modifiers, VK_F22).unwrap();
-        let conflict = Chord::new(modifiers, VK_F23).unwrap();
-        let available = Chord::new(modifiers, VK_F24).unwrap();
         let first_index = Action::ScreenshotScreen as usize;
         let second_index = Action::ScreenshotWindow as usize;
         let create = || unsafe {
@@ -605,14 +600,38 @@ mod tests {
         };
         let hwnd = create();
         let owner = create();
+        let mut probes = (VK_F24.0 - 8..=VK_F24.0)
+            .filter_map(|vk| {
+                let chord = Chord::new(modifiers, VIRTUAL_KEY(vk))?;
+                // RegisterHotKey rejects combinations already owned elsewhere. Never send input
+                // or unregister a registration that belongs to a different window.
+                unsafe {
+                    RegisterHotKey(
+                        owner,
+                        i32::from(vk),
+                        modifiers | MOD_NOREPEAT,
+                        u32::from(vk),
+                    )
+                    .ok()?;
+                }
+                Some(chord)
+            })
+            .take(4)
+            .collect::<Vec<_>>();
+        assert_eq!(probes.len(), 4, "Not enough unused test chords");
+        let conflict = probes.pop().unwrap();
+        for chord in &probes {
+            unsafe { UnregisterHotKey(owner, i32::from(chord.key.0)).unwrap() };
+        }
+        let [first, second, available] = probes.as_slice() else {
+            unreachable!()
+        };
+        let (first, second, available) = (*first, *second, *available);
         let mut keys = [None; COUNT];
         keys[first_index] = Some(first);
         keys[second_index] = Some(second);
         save_mapping(Some(&fixture.settings()), &keys).unwrap();
 
-        unsafe {
-            RegisterHotKey(owner, 1, modifiers | MOD_NOREPEAT, conflict.key.0 as u32).unwrap();
-        }
         let mut hotkeys = Hotkeys::new(hwnd, Some(fixture.settings()));
         hotkeys.register_configured();
         assert_eq!(hotkeys.registered, keys);
@@ -639,49 +658,19 @@ mod tests {
             Some(second)
         );
 
-        fn key(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk,
-                        dwFlags: flags,
-                        ..Default::default()
-                    },
-                },
-            }
-        }
-        let inputs = [
-            key(VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
-            key(VK_MENU, KEYBD_EVENT_FLAGS(0)),
-            key(VK_SHIFT, KEYBD_EVENT_FLAGS(0)),
-            key(VK_F22, KEYBD_EVENT_FLAGS(0)),
-            key(VK_F22, KEYBD_EVENT_FLAGS(0)),
-            key(VK_F22, KEYEVENTF_KEYUP),
-            key(VK_SHIFT, KEYEVENTF_KEYUP),
-            key(VK_MENU, KEYEVENTF_KEYUP),
-            key(VK_CONTROL, KEYEVENTF_KEYUP),
-        ];
-        unsafe {
-            assert_eq!(
-                SendInput(&inputs, std::mem::size_of::<INPUT>() as i32),
-                inputs.len() as u32
-            );
-        }
-        let mut messages = Vec::new();
-        let deadline = Instant::now() + Duration::from_millis(250);
-        while Instant::now() < deadline {
-            let mut message = MSG::default();
-            if unsafe {
-                PeekMessageW(&mut message, hwnd, WM_HOTKEY, WM_HOTKEY, PM_REMOVE).as_bool()
-            } {
-                messages.push(dispatch(message.wParam, message.lParam));
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(messages, vec![Some(Action::ScreenshotScreen)]);
-        pause();
         let packed = LPARAM(((second.key.0 as u32) << 16 | modifiers.0) as isize);
+        let mut message = MSG::default();
+        unsafe {
+            // Drive the same message path without depending on focus, hooks, or user input.
+            PostMessageW(hwnd, WM_HOTKEY, WPARAM(FIRST_ID + first_index), packed).unwrap();
+            assert!(PeekMessageW(&mut message, hwnd, WM_HOTKEY, WM_HOTKEY, PM_REMOVE).as_bool());
+        }
+        assert_eq!(
+            dispatch(message.wParam, message.lParam),
+            Some(Action::ScreenshotScreen)
+        );
+        assert_eq!(dispatch(WPARAM(FIRST_ID + second_index), packed), None);
+        pause();
         assert_eq!(dispatch(WPARAM(FIRST_ID + first_index), packed), None);
         resume();
         assert_eq!(
@@ -693,7 +682,7 @@ mod tests {
         assert!(bindings()[first_index].chord.is_none());
         shutdown();
         unsafe {
-            UnregisterHotKey(owner, 1).unwrap();
+            UnregisterHotKey(owner, i32::from(conflict.key.0)).unwrap();
             DestroyWindow(owner).unwrap();
             DestroyWindow(hwnd).unwrap();
         }
