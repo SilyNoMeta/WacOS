@@ -16,6 +16,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 const POLL: usize = 1;
+const FIELD_BLURRED: u32 = WM_APP + 77;
+const SEARCH_FONT_SIZE: f32 = 14.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -297,6 +299,62 @@ fn popup(bounds: RectF, options: &[(usize, String, bool)]) -> i32 {
     }
 }
 
+fn search_input_bounds() -> RectF {
+    let search = view::search_bounds(app2d::size().width);
+    rf(
+        search.left + 30.0,
+        search.top + 2.0,
+        search.right - 8.0,
+        search.bottom - 2.0,
+    )
+}
+
+fn set_search(value: String) {
+    if state().search != value {
+        state().search = value;
+        reset_scroll();
+        invalidate();
+    }
+}
+
+fn open_search() {
+    let search = state().search.clone();
+    app2d::field_open(
+        search_input_bounds(),
+        &search,
+        SEARCH_FONT_SIZE,
+        false,
+        |text, key| {
+            set_search(if key == i32::from(VK_ESCAPE.0) {
+                String::new()
+            } else {
+                text
+            });
+        },
+    );
+}
+
+fn reposition_search() {
+    let field = app2d::s().field.h;
+    if field.is_invalid() {
+        return;
+    }
+    let r = search_input_bounds();
+    let scale = app2d::sc();
+    let height = (SEARCH_FONT_SIZE * scale * 1.45).round() as i32;
+    unsafe {
+        let _ = SetWindowPos(
+            field,
+            None,
+            (r.left * scale).round() as i32,
+            ((r.top + r.bottom) / 2.0 * scale).round() as i32 - height / 2,
+            ((r.right - r.left) * scale).round() as i32,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
 fn dispatch(action: Action, bounds: RectF) {
     match action {
         Action::Page(page) => {
@@ -309,31 +367,20 @@ fn dispatch(action: Action, bounds: RectF) {
             reset_scroll();
         }
         Action::Search => {
+            let field = app2d::s().field.h;
+            if !field.is_invalid() {
+                unsafe {
+                    let _ = SetFocus(field);
+                }
+                return;
+            }
             let a = state();
             if matches!(a.page, Page::Home | Page::Sources) {
                 a.page = Page::Library;
             }
             a.details = false;
             reset_scroll();
-            let search = state().search.clone();
-            app2d::field_open(
-                rf(
-                    bounds.left + 33.0,
-                    bounds.top + 2.0,
-                    bounds.right - 9.0,
-                    bounds.bottom - 2.0,
-                ),
-                &search,
-                14.0,
-                false,
-                |text, key| {
-                    if key != i32::from(VK_ESCAPE.0) {
-                        state().search = text;
-                        reset_scroll();
-                    }
-                    invalidate();
-                },
-            );
+            open_search();
         }
         Action::SourceFilter => {
             let stores = [
@@ -575,10 +622,22 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             WM_PAINT => return app2d::wm_paint(hwnd, view::paint),
             WM_ERASEBKGND => return LRESULT(1),
             WM_SIZE if app2d::wnd() == hwnd => {
-                app2d::field_close();
                 app2d::on_size(lp);
+                reposition_search();
             }
-            WM_DPICHANGED => app2d::on_dpi(wp, lp),
+            WM_DPICHANGED => {
+                app2d::on_dpi(wp, lp);
+                if !app2d::s().field.h.is_invalid() {
+                    app2d::field_close();
+                    open_search();
+                }
+            }
+            FIELD_BLURRED => {
+                if GetFocus() != app2d::s().field.h {
+                    app2d::field_close();
+                }
+                return LRESULT(0);
+            }
             WM_SETTINGCHANGE => invalidate(),
             WM_GETMINMAXINFO => {
                 let scale =
@@ -603,17 +662,15 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
             WM_TIMER if wp.0 == POLL => {
                 update();
+                return LRESULT(0);
+            }
+            WM_COMMAND if lp.0 != 0 && hiword(wp.0) == EN_CHANGE => {
                 let h = app2d::s().field.h;
-                if !h.is_invalid() {
+                if HWND(lp.0 as *mut _) == h {
                     let len = GetWindowTextLengthW(h);
                     let mut buf = vec![0; (len + 1) as usize];
                     let count = GetWindowTextW(h, &mut buf) as usize;
-                    let value = from_w(&buf[..count]);
-                    if state().search != value {
-                        state().search = value;
-                        reset_scroll();
-                        invalidate();
-                    }
+                    set_search(from_w(&buf[..count]));
                 }
                 return LRESULT(0);
             }
