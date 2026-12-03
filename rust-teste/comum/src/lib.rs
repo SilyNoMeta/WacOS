@@ -42,6 +42,7 @@ pub mod tahoe;
 pub mod temperatura;
 pub mod util;
 pub mod vidro;
+pub mod widget_clock;
 
 pub use cfmt::Arg;
 pub use idioma::{tr, tr_pick};

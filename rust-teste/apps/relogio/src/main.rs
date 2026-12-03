@@ -26,6 +26,8 @@ const MAPA_LAT_BAIXO: f64 = -85.957;
 
 const WM_FIELDLOST: u32 = WM_APP + 77;
 const WM_CITYFOUND: u32 = WM_APP + 8;
+const WIDGET_WORLD: i32 = 4;
+const LOCAL_CLOCK: i32 = 5;
 
 const CITIES: [(&str, &str); 34] = [
     ("São Paulo", "E. South America Standard Time"),
@@ -102,6 +104,9 @@ enum H {
     TmPlus,
     TmA,
     TmB,
+    WidgetCity,
+    WidgetZone,
+    WidgetRemove,
 }
 #[derive(Clone, Copy)]
 struct Hit {
@@ -116,6 +121,7 @@ struct App {
     tab: i32,
     custom: Vec<Custom>,
     world: Vec<i32>,
+    widget_cities: Option<Vec<widget_clock::City>>,
     tz_cache: Vec<(String, DYNAMIC_TIME_ZONE_INFORMATION)>,
     tz_missing: Vec<String>,
     alarms: Vec<Alarm>,
@@ -197,13 +203,29 @@ fn tz_info(nome: &str) -> Option<DYNAMIC_TIME_ZONE_INFORMATION> {
     None
 }
 fn city_time(i: i32) -> Option<SYSTEMTIME> {
-    let d = tz_info(&city_tz(i))?;
+    time_in(&city_tz(i))
+}
+fn time_in(zone: &str) -> Option<SYSTEMTIME> {
+    let d = tz_info(zone)?;
     unsafe {
         let utc = GetSystemTime();
         let mut out = SYSTEMTIME::default();
         SystemTimeToTzSpecificLocalTimeEx(Some(&d), &utc, &mut out).ok()?;
         Some(out)
     }
+}
+fn set_view(view: i32) {
+    if view == WIDGET_WORLD && a().widget_cities.is_none() {
+        let value = ajustes::setting(widget_clock::KEY, widget_clock::DEFAULT);
+        a().widget_cities = Some(widget_clock::parse(&value));
+    }
+    a().tab = view;
+}
+
+fn save_widget_cities() {
+    let value = widget_clock::serialize(a().widget_cities.as_deref().unwrap_or_default());
+    set_app_setting(widget_clock::KEY, &value);
+    unsafe { let _ = comum::windows::Win32::Graphics::Gdi::InvalidateRect(wnd(), None, false); }
 }
 fn ft(st: &SYSTEMTIME) -> i64 {
     let mut f = FILETIME::default();
@@ -581,6 +603,38 @@ fn paint() {
     fill(rf(0.0, tb - 1.0, sz.width, tb), linha, 0.0);
     let (x, w_) = (28.0, sz.width - 28.0);
     match a().tab {
+        WIDGET_WORLD => {
+            text(&tr("Cidades do Widget"), tf(ROW), rf(x, tb + 14.0, w_, tb + 44.0), txt);
+            let cities = a().widget_cities.clone().unwrap_or_default();
+            let mut y = tb + 56.0;
+            for (i, city) in cities.iter().enumerate() {
+                let i = i as i32;
+                let display_name = tr(&city.name);
+                button(rf(x, y, x + 150.0, y + 32.0), &display_name, neutro, txt, H::WidgetCity, i);
+                let zone_name = tz_info(&city.tz).map(|d| from_w(&d.StandardName)).filter(|n| !n.is_empty()).unwrap_or_else(|| city.tz.clone());
+                button(rf(x + 159.0, y, w_ - 153.0, y + 32.0), &zone_name, neutro, txt, H::WidgetZone, i);
+                let time = time_in(&city.tz).map(|t| format!("{:02}:{:02}", t.wHour, t.wMinute)).unwrap_or_else(|| "—".into());
+                text(&time, tf(CARD), rf(w_ - 148.0, y, w_ - 85.0, y + 32.0), gray);
+                button(rf(w_ - 80.0, y, w_, y + 32.0), &tr("Apagar"), neutro, txt, H::WidgetRemove, i);
+                y += 46.0;
+            }
+            if cities.len() < widget_clock::MAX_CITIES {
+                button(rf(x, y + 4.0, x + 150.0, y + 36.0), &tr("Adicionar Cidade"), neutro, txt, H::WidgetCity, cities.len() as i32);
+            }
+        }
+        LOCAL_CLOCK => {
+            let t = local_now();
+            let mut date = [0u16; 128];
+            unsafe {
+                use comum::windows::Win32::Globalization::{GetDateFormatEx, DATE_LONGDATE};
+                let locale = wz(idioma::locale());
+                GetDateFormatEx(pc(&locale), DATE_LONGDATE, Some(&t), PCWSTR::null(), Some(&mut date), None);
+            }
+            let y = tb + (sz.height - tb - 185.0).max(0.0) / 2.0;
+            text(&tr("Hora Local"), tf(CARD), rf(x, y, w_, y + 30.0), gray);
+            text(&format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond), tf(HUGE), rf(x, y + 30.0, w_, y + 140.0), txt);
+            text(&from_w(&date), tf(CARD), rf(x, y + 140.0, w_, y + 170.0), gray);
+        }
         0 if gg => paint_world_golden(sz, dark),
         0 => {
             let here = local_now();
@@ -856,6 +910,84 @@ fn add_city(scr: POINT) {
         }
     }
 }
+
+fn set_widget_city(index: usize, city: widget_clock::City) {
+    let cities = a().widget_cities.as_mut().unwrap();
+    if let Some(slot) = cities.get_mut(index) {
+        *slot = city;
+    } else if index == cities.len() && index < widget_clock::MAX_CITIES {
+        cities.push(city);
+    }
+    save_widget_cities();
+}
+
+fn choose_widget_city(index: usize, r: RectF, scr: POINT) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let current = a().widget_cities.as_ref().and_then(|cities| cities.get(index)).cloned();
+        let custom = CITIES.len() + 1;
+        append_menu(menu, MF_STRING, custom, &tr("Nome Personalizado…"));
+        append_menu(menu, MF_SEPARATOR, 0, "");
+        for (i, (name, tz)) in CITIES.iter().enumerate() {
+            let selected = current.as_ref().is_some_and(|c| c.name == *name && c.tz == *tz);
+            append_menu(menu, MF_STRING | if selected { MF_CHECKED } else { MF_UNCHECKED }, i + 1, &tr(name));
+        }
+        let choice = TrackPopupMenu(menu, TPM_RETURNCMD, scr.x, scr.y, 0, wnd(), None).0 as usize;
+        let _ = DestroyMenu(menu);
+        if choice == custom {
+            let name = current.as_ref().map(|c| tr(&c.name)).unwrap_or_default();
+            let tz = current.map(|c| c.tz).unwrap_or_else(|| "UTC".into());
+            field_open(r, &name, 14.0, false, move |name, key| {
+                if key != VK_RETURN.0 as i32 { return }
+                let name = name.trim();
+                if widget_clock::valid_name(name) {
+                    set_widget_city(index, widget_clock::City { name: name.into(), tz: tz.clone() });
+                } else {
+                    MessageBoxW(wnd(), pc(&wz(&tr("Nome de Cidade Inválido."))), pc(&wz(&tr("Relógio"))), MB_OK | MB_ICONINFORMATION);
+                }
+            });
+        } else if let Some(&(name, tz)) = choice.checked_sub(1).and_then(|i| CITIES.get(i)) {
+            set_widget_city(index, widget_clock::City { name: name.into(), tz: tz.into() });
+        }
+    }
+}
+
+fn choose_widget_zone(index: usize, scr: POINT) {
+    unsafe {
+        let mut zones = Vec::new();
+        for i in 0.. {
+            let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
+            if EnumDynamicTimeZoneInformation(i, &mut zone) != 0 { break }
+            zones.push((-zone.Bias, from_w(&zone.StandardName), from_w(&zone.TimeZoneKeyName)));
+        }
+        zones.sort();
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let city = &a().widget_cities.as_ref().unwrap()[index];
+        for (start, end, label) in [
+            (-24 * 60, -8 * 60, "UTC−12 … UTC−09"),
+            (-8 * 60, 0, "UTC−08 … UTC−01"),
+            (0, 4 * 60, "UTC±00 … UTC+03"),
+            (4 * 60, 9 * 60, "UTC+04 … UTC+08"),
+            (9 * 60, 24 * 60, "UTC+09 … UTC+14"),
+        ] {
+            let Ok(group) = CreatePopupMenu() else { continue };
+            for (i, (offset, name, key)) in zones.iter().enumerate().filter(|(_, zone)| (start..end).contains(&zone.0)) {
+                let sign = if *offset < 0 { '−' } else { '+' };
+                let abs = offset.abs();
+                let label = format!("(UTC{sign}{:02}:{:02}) {}", abs / 60, abs % 60, if name.is_empty() { key } else { name });
+                let flag = if city.tz.eq_ignore_ascii_case(key) { MF_CHECKED } else { MF_UNCHECKED };
+                append_menu(group, MF_STRING | flag, i + 1, &label);
+            }
+            append_menu(menu, MF_POPUP, group.0 as usize, label);
+        }
+        let choice = TrackPopupMenu(menu, TPM_RETURNCMD, scr.x, scr.y, 0, wnd(), None).0 as usize;
+        let _ = DestroyMenu(menu);
+        if let Some((_, _, key)) = choice.checked_sub(1).and_then(|i| zones.get(i)) {
+            a().widget_cities.as_mut().unwrap()[index].tz = key.clone();
+            save_widget_cities();
+        }
+    }
+}
 fn parse_time(s: &str) -> Option<(i32, i32)> {
     let d: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
     if d.is_empty() {
@@ -954,8 +1086,9 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         let ma = MSG_ABA.load(std::sync::atomic::Ordering::Relaxed);
         if ma != 0 && m == ma {
-            if w_.0 <= 3 {
-                a().tab = w_.0 as i32;
+            if w_.0 <= LOCAL_CLOCK as usize {
+                field_close();
+                set_view(w_.0 as i32);
                 let _ = comum::windows::Win32::Graphics::Gdi::InvalidateRect(h, None, false);
             }
             return LRESULT(0);
@@ -1012,6 +1145,13 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     let a = a();
                     match ht.kind {
                         H::Tab => a.tab = ht.arg,
+                        H::WidgetCity if !right => choose_widget_city(ht.arg as usize, ht.r, scr),
+                        H::WidgetZone if !right => choose_widget_zone(ht.arg as usize, scr),
+                        H::WidgetRemove if !right => {
+                            a.widget_cities.as_mut().unwrap().remove(ht.arg as usize);
+                            save_widget_cities();
+                        }
+                        H::WidgetCity | H::WidgetZone | H::WidgetRemove => {}
                         H::Add => {
                             if a.tab == 0 {
                                 add_city(scr)
@@ -1124,7 +1264,11 @@ fn main() {
     }
     // a aba pode vir na linha de comando, por nome: alarme, cronometro ou temporizador (issue #99)
     let cmd: String = std::env::args().skip(1).collect::<Vec<_>>().join(" ").to_lowercase();
-    let aba = if cmd.contains("alarme") {
+    let aba = if tem_arg("--widget-world") {
+        WIDGET_WORLD
+    } else if tem_arg("--local-clock") {
+        LOCAL_CLOCK
+    } else if cmd.contains("alarme") {
         1
     } else if cmd.contains("cronometro") || cmd.contains("cronômetro") {
         2
@@ -1134,7 +1278,9 @@ fn main() {
         -1
     };
     if aba >= 0 {
-        a().tab = aba;
+        set_view(aba);
+    } else if a().tab == WIDGET_WORLD {
+        set_view(WIDGET_WORLD);
     }
     MSG_ABA.store(reg_msg("WacOSRelogioAba"), std::sync::atomic::Ordering::Relaxed);
     if !tem_arg("--foto") {

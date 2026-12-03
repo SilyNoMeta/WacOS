@@ -1459,7 +1459,7 @@ fn default_widgets() {
             w: WIDGET_S,
             h: WIDGET_S,
             paint: Box::new(|dc, w_, h, d| if liquid::leopard() { paint_clock_leo(dc, w_, h, d) } else { paint_clock(dc, w_, h, d) }),
-            click: Some(Rc::new(|| shell::abrir(Some("open"), "ms-clock:", "", "", SW_SHOWNORMAL))),
+            click: Some(Rc::new(|| crate::widgets::open_clock("--local-clock"))),
         });
         st.widget_kind.push(1);
     }

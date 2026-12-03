@@ -89,6 +89,7 @@ struct S {
     w: Vec<Widget>,
     /// dono invisível do menu de contexto (o menu precisa de um dono em primeiro plano)
     menu_owner: HWND,
+    edit_panel: HWND,
     /// sombra da casa de destino ao arrastar
     ghost: HWND,
     /// janela que recebe os relógios e a chegada do tempo
@@ -664,14 +665,9 @@ unsafe fn face(dc: &Dc, br: &Br, st: Option<&ID2D1StrokeStyle>, cx: f32, cy: f32
     dc.FillEllipse(&ell(pt(cx, cy), r * 0.017, r * 0.017), br);
 }
 // ---------------------------------------------------------------- relógio mundial
-struct CityTz {
-    name: String,
-    tz: String,
-}
+type CityTz = widget_clock::City;
 fn cities() -> Vec<CityTz> {
-    // ajustes.txt: relogioCidades=Cupertino|Pacific Standard Time;Tóquio|Tokyo Standard Time;...
-    let s_ = shell::setting("relogioCidades", "Cupertino|Pacific Standard Time;Tóquio|Tokyo Standard Time;Sydney|AUS Eastern Standard Time;Paris|Romance Standard Time");
-    s_.split(';').filter_map(|it| it.split_once('|').map(|(n, t)| CityTz { name: n.into(), tz: t.into() })).take(4).collect()
+    widget_clock::parse(&shell::setting(widget_clock::KEY, widget_clock::DEFAULT))
 }
 static TZ_CACHE: Mutex<Vec<(String, DYNAMIC_TIME_ZONE_INFORMATION)>> = Mutex::new(Vec::new());
 fn time_in(key: &str, utc: &SYSTEMTIME) -> Option<SYSTEMTIME> {
@@ -1032,6 +1028,15 @@ fn paint(i: usize) {
     let Some(dc) = ui::gpu_begin(&mut wd.s, wpx, hpx, sc) else { return };
     let (kind, ww_, hh_, glass, back) = (wd.kind, wd.w, wd.h, wd.glass, wd.back);
     let (_, tint) = unsafe { draw_widget(&dc, kind, ww_, hh_, glass) };
+    if !s().edit_panel.0.is_null() {
+        unsafe {
+            if let Some(br) = brush(&dc.cast::<ID2D1RenderTarget>().unwrap(), c(1.0, 1.0, 1.0, 0.9)) {
+                let radius = widget_radius() - 3.0;
+                let outline = rr(rf(3.0, 3.0, ww_ - 3.0, hh_ - 3.0), radius, radius);
+                dc.DrawRoundedRectangle(&outline, &br, 2.0, None);
+            }
+        }
+    }
     ui::gpu_end(&mut s().w[i].s);
     if glass {
         backdrop::set(back, wpx as f32, hpx as f32, widget_radius() * sc, tint);
@@ -1375,6 +1380,62 @@ fn tamanho_de(w: &Widget) -> char {
 fn of(h: HWND) -> Option<usize> {
     s().w.iter().position(|w| w.wnd == h || w.back == h)
 }
+pub(crate) fn open_clock(args: &str) {
+    let exe = format!("{}\\{}", shell::dir(), comum::nomes::EXE_CLOCK);
+    shell::abrir(Some("open"), &exe, args, &shell::dir(), SW_SHOWNORMAL);
+}
+
+unsafe extern "system" fn edit_panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match m {
+        WM_COMMAND if loword(wp.0) == 1 => { let _ = DestroyWindow(h); }
+        WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => { let _ = DestroyWindow(h); }
+        WM_DESTROY => {
+            apps::ours().retain(|&wnd| wnd != h);
+            s().edit_panel = HWND::default();
+            paint_all();
+        }
+        _ => return DefWindowProcW(h, m, wp, lp),
+    }
+    LRESULT(0)
+}
+
+fn organize_widgets() {
+    unsafe {
+        if !s().edit_panel.0.is_null() {
+            let _ = SetForegroundWindow(s().edit_panel);
+            return;
+        }
+        let hi = HINSTANCE(comum::windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default().0);
+        let cls = w!("ShellWidgetEditor");
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(edit_panel_proc), hInstance: hi, lpszClassName: cls,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+            ..Default::default()
+        });
+        let work = crate::principal::work_area_for(primary());
+        let scale = ui::scale(s().timer);
+        let px = |n: f32| (n * scale).round() as i32;
+        let width = px(375.0);
+        let Ok(h) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST, cls, pc(&wz(&tr("Organizar Widgets"))), WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            work.left + (work.right - work.left - width) / 2, work.top + px(12.0), width, px(100.0),
+            None, None, hi, None,
+        ) else { return };
+        apps::ours().push(h);
+        s().edit_panel = h;
+        let font = GetStockObject(DEFAULT_GUI_FONT);
+        let note = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), pc(&wz(&tr("Arraste os widgets para reposicioná-los."))),
+            WS_CHILD | WS_VISIBLE, px(16.0), px(12.0), px(338.0), px(18.0), h, None, hi, None);
+        let done = CreateWindowExW(WINDOW_EX_STYLE(0), w!("BUTTON"), pc(&wz(&tr("Finalizar"))),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), px(249.0), px(36.0), px(106.0), px(25.0), h, HMENU(1 as _), hi, None);
+        for control in [note, done].into_iter().flatten() {
+            SendMessageW(control, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        }
+        let _ = ShowWindow(h, SW_SHOW);
+        let _ = SetForegroundWindow(h);
+        paint_all();
+    }
+}
 fn click(i: usize) {
     let target: String = match s().w[i].kind {
         Kind::Weather | Kind::Sun => {
@@ -1386,7 +1447,10 @@ fn click(i: usize) {
             }
             format!("https://www.google.com/search?q=tempo+{}", city()).replace(' ', "+")
         }
-        Kind::Clock | Kind::World => "ms-clock:".into(),
+        Kind::Clock | Kind::World => {
+            open_clock(if s().w[i].kind == Kind::World { "--widget-world" } else { "--local-clock" });
+            return;
+        }
         Kind::Calendar => {
             // o app Calendário do WacOS (o "outlookcal:" dá erro sem o Outlook; PR #262)
             let app = format!("{}\\{}", shell::dir(), comum::nomes::EXE_CALENDAR);
@@ -1408,6 +1472,9 @@ fn menu(wd: Option<usize>, p: POINT) {
     if let Some(i) = wd {
         if st.w[i].kind == Kind::Weather || st.w[i].kind == Kind::Sun {
             items.push(ctxmenu::Item::new(tr("Editar Local…"), 3));
+        }
+        if st.w[i].kind == Kind::World {
+            items.push(ctxmenu::Item::new(tr("Editar Cidades…"), 4));
         }
         for (k, (nome, t)) in [("Pequeno", 'p'), ("Médio", 'm'), ("Grande", 'g')].iter().enumerate() {
             if !tem_tamanho(st.w[i].kind, *t) {
@@ -1438,6 +1505,8 @@ fn menu(wd: Option<usize>, p: POINT) {
     if id == 3 {
         let exe = format!("{}\\{}", shell::dir(), comum::nomes::EXE_WEATHER);
         shell::abrir(Some("open"), &exe, "--meu-local", &shell::dir(), SW_SHOWNORMAL);
+    } else if id == 4 {
+        open_clock("--widget-world");
     } else if (20..=22).contains(&id) && wd.is_some() {
         // outro tamanho: a mesma casa, ou a livre mais perto se não couber
         let i = wd.unwrap();
@@ -1455,15 +1524,7 @@ fn menu(wd: Option<usize>, p: POINT) {
         show(i, false);
         shell::set_setting(&format!("widget.{}.on", st.w[i].id), "0");
     } else if id == 2 {
-        for w in st.w.iter_mut() {
-            w.rc = -1;
-        }
-        for i in 0..st.w.len() {
-            shell::set_setting(&format!("widget.{}", st.w[i].id), "");
-            if st.w[i].on {
-                position(i, true, true);
-            }
-        }
+        organize_widgets();
     } else if id >= 10 && ((id - 10) as usize) < st.w.len() {
         let i = (id - 10) as usize;
         let on = !st.w[i].on;
@@ -1487,6 +1548,10 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR if !st.edit_panel.0.is_null() => {
+            SetCursor(LoadCursorW(None, IDC_SIZEALL).unwrap_or_default());
+            LRESULT(1)
+        }
         WM_WINDOWPOSCHANGING => {
             // só nós mexemos na ordem: ficam sempre logo acima da mesa
             if !st.placing {
@@ -1565,7 +1630,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         let to = cell_px(&g, &st.w[d], st.w[d].rc, st.w[d].row);
                         animate_to(d, to);
                         animate(true);
-                    } else if m == WM_LBUTTONUP {
+                    } else if m == WM_LBUTTONUP && st.edit_panel.0.is_null() {
                         click(d);
                     }
                 }
