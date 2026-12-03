@@ -4,6 +4,12 @@
 //! --marcar abre com a barra de marcação. --captura edita e salva o PNG da captura.
 #![windows_subsystem = "windows"]
 
+mod canvas;
+mod effects;
+mod extras;
+mod project;
+mod recognition;
+
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -29,7 +35,7 @@ use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use comum::windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use comum::windows::Win32::System::WinRT::CreateStreamOverRandomAccessStream;
-use comum::windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use comum::windows::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
 use comum::windows::Win32::UI::HiDpi::*;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
 use comum::windows::Win32::UI::Shell::*;
@@ -41,6 +47,7 @@ const WM_PV_INFO: u32 = WM_APP + 1;
 const WM_PV_PAGE: u32 = WM_APP + 2;
 const WM_PV_ASK: u32 = WM_APP + 3;
 const WM_PV_TEXTO: u32 = WM_APP + 9;
+const WM_PV_RECOGNITION: u32 = WM_APP + 10;
 const TOOLH: f32 = 52.0;
 const MB: f32 = 42.0;
 const GAP: f32 = 18.0;
@@ -63,6 +70,15 @@ const T_ARROW: i32 = 4;
 const T_TEXT: i32 = 5;
 const T_SIGN: i32 = 6;
 const T_CROP: i32 = 7;
+const T_LINE: i32 = 8;
+const T_FILL: i32 = 9;
+const T_MASK: i32 = 10;
+const T_PIXELATE: i32 = 11;
+const T_BLUR: i32 = 12;
+const T_SPOTLIGHT: i32 = 13;
+const T_COUNTER: i32 = 14;
+const T_OCR_AREA: i32 = 15;
+const T_QR_AREA: i32 = 16;
 
 const COLORS: [Cor; 7] = [
     Cor { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
@@ -180,6 +196,8 @@ struct App {
     markup: bool,
     drawing: bool,
     dirty: bool,
+    recognition_pending: bool,
+    editor: extras::Editor,
     tool: i32,
     color: usize,
     cur: Ann,
@@ -194,6 +212,7 @@ struct App {
     text_old: isize,
     text_at: Ponto,
     text_page: i32,
+    text_replace: Option<usize>,
     text_font: HFONT,
     mbtns: Vec<MBtn>,
     list: Vec<String>,
@@ -405,10 +424,32 @@ fn tool_name(tool: i32) -> String {
         T_ARROW => ("Seta", "Arrow", "Flèche"),
         T_TEXT => ("Texto", "Text", "Texte"),
         T_SIGN => ("Assinatura", "Signature", "Signature"),
+        T_LINE => ("Linha", "Line", "Ligne"),
+        T_FILL => ("Retângulo preenchido", "Filled rectangle", "Rectangle plein"),
+        T_MASK => ("Mascarar", "Opaque mask", "Masque opaque"),
+        T_PIXELATE => ("Pixelar", "Pixelate", "Pixelliser"),
+        T_BLUR => ("Desfocar", "Blur", "Flouter"),
+        T_SPOTLIGHT => ("Destaque de área", "Spotlight", "Projecteur"),
+        T_COUNTER => ("Contador", "Step marker", "Repère numéroté"),
+        T_OCR_AREA => ("Copiar texto da área", "Copy text from an area", "Copier le texte d’une zone"),
+        T_QR_AREA => ("Ler QR da área", "Scan QR in an area", "Lire un QR dans une zone"),
+        extras::TRANSLATE => ("Selecionar e mover", "Select and move", "Sélectionner et déplacer"),
+        extras::SAMPLE => ("Conta-gotas", "Eyedropper", "Pipette"),
         _ => ("Recortar", "Crop", "Recadrer"),
     };
     capture_text(labels.0, labels.1, labels.2)
 }
+fn annotation_bounds(an: &Ann) -> Option<RectF> {
+    let first = *an.pts.first()?;
+    let bounds = an.pts.iter().fold(rf(first.x, first.y, first.x, first.y), |r, point|
+        rf(r.left.min(point.x), r.top.min(point.y), r.right.max(point.x), r.bottom.max(point.y)));
+    Some(match an.tool {
+        T_TEXT => rf(bounds.left - 4.0, bounds.top - 4.0, bounds.left + (an.text.chars().count() as f32 * 10.0).max(16.0), bounds.top + 26.0),
+        T_COUNTER | T_HILITE => inflate(bounds, 14.0),
+        _ => inflate(bounds, 6.0),
+    })
+}
+
 fn open(path: &str) {
     if !confirm_edits() {
         return;
@@ -427,6 +468,9 @@ fn open(path: &str) {
     a.sy = 0.0;
     a.pdf = is_pdf(path);
     a.anns.clear();
+    a.editor.project = None;
+    a.editor.selected = None;
+    a.editor.moving = None;
     a.dirty = false;
     set_title();
     a.img_px.clear();
@@ -439,6 +483,21 @@ fn open(path: &str) {
         f.path = path.to_string();
         f.gen = a.gen;
         cv.notify_one();
+    } else if ext_of(path) == "wacimg" {
+        match project::read(Path::new(path)) {
+            Ok(project) => {
+                a.pages.push(Page { w: project.width as f32, h: project.height as f32, ..Default::default() });
+                a.img_px = project.source;
+                a.img_w = project.width;
+                a.img_h = project.height;
+                a.img_dpi = project.dpi;
+                a.anns = project.annotations;
+                a.editor.project = Some(path.to_owned());
+                reset_image_page();
+                set_markup(true);
+            }
+            Err(_) => a.error = capture_text("Projeto de imagem inválido.", "Invalid image project.", "Projet d’image invalide."),
+        }
     } else {
         let p = wz(path);
         let dec = unsafe { SHCreateStreamOnFileEx(pc(&p), (STGM_READ | STGM_SHARE_DENY_NONE).0, 0, FALSE, None) }.ok().and_then(|st| decode_stream(&a.wic, &st));
@@ -492,6 +551,54 @@ fn neighbor(dir: i32) {
     let n = files.len() as i32;
     let p = files[((i as i32 + dir + n) % n) as usize].clone();
     open(&p);
+}
+
+fn markup_tools(anchor: RectF) {
+    let owner = a().hwnd;
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        for tool in [extras::TRANSLATE, T_LINE, T_FILL, T_COUNTER, T_SPOTLIGHT, T_MASK, T_PIXELATE, T_BLUR] {
+            let mut flags = if a().tool == tool { MF_CHECKED } else { MF_UNCHECKED };
+            if a().pdf && matches!(tool, T_PIXELATE | T_BLUR) {
+                flags |= MF_GRAYED;
+            }
+            app2d::append_menu(menu, flags, (100 + tool) as usize, &tool_name(tool));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        app2d::append_menu(menu, MF_STRING, extras::PALETTE as usize, &capture_text("Paleta personalizada…", "Custom colors…", "Couleurs personnalisées…"));
+        if !a().pdf && !a().img_px.is_empty() {
+            app2d::append_menu(menu, MF_STRING, extras::PICK_COLOR as usize, &tool_name(extras::SAMPLE));
+            extras::append_image_commands(menu);
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        for (command, label) in [
+            (1, capture_text("Copiar texto (OCR)", "Copy text (OCR)", "Copier le texte (OCR)")),
+            (2, capture_text("Ler códigos QR", "Scan QR codes", "Lire les codes QR")),
+            ((100 + T_OCR_AREA) as usize, tool_name(T_OCR_AREA)),
+            ((100 + T_QR_AREA) as usize, tool_name(T_QR_AREA)),
+        ] {
+            app2d::append_menu(menu, if a().recognition_pending { MF_GRAYED } else { MF_STRING }, command, &label);
+        }
+        let mut point = POINT { x: (anchor.left * sc()).round() as i32, y: (anchor.bottom * sc()).round() as i32 };
+        let _ = ClientToScreen(owner, &mut point);
+        let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, point.x, point.y, 0, owner, None).0;
+        let _ = DestroyMenu(menu);
+        if matches!(choice, 1 | 2) {
+            let kind = if choice == 1 { recognition::Kind::Text } else { recognition::Kind::Qr };
+            recognize(kind, current_page(), None);
+        } else if choice == extras::PALETTE {
+            extras::choose_palette();
+        } else if choice == extras::PICK_COLOR {
+            a().editor.selected = None;
+            a().tool = extras::SAMPLE;
+        } else if choice >= 100 {
+            end_sign_capture();
+            a().editor.selected = None;
+            a().tool = choice - 100;
+        } else if choice != 0 {
+            extras::image_command(choice);
+        }
+    }
 }
 
 // ---- geometria
@@ -655,7 +762,7 @@ fn drop_res() {
 }
 
 // ---- marcação
-fn draw_ann(rt: &ID2D1RenderTarget, an: &Ann, r: RectF, z: f32) {
+fn draw_ann(rt: &ID2D1RenderTarget, an: &Ann, r: RectF, z: f32, draft: bool) {
     if an.pts.is_empty() {
         return;
     }
@@ -694,6 +801,33 @@ fn draw_ann(rt: &ID2D1RenderTarget, an: &Ann, r: RectF, z: f32) {
             let q = rf(p0.x.min(p1.x), p0.y.min(p1.y), p0.x.max(p1.x), p0.y.max(p1.y));
             match an.tool {
                 T_RECT => rt.DrawRectangle(&q, &b, wd, None),
+                T_LINE => rt.DrawLine(p0, p1, &b, wd, round.as_ref()),
+                T_FILL => rt.FillRectangle(&q, &b),
+                T_MASK => {
+                    b.SetColor(&col(0.0, 0.0, 0.0, 1.0));
+                    let old = rt.GetAntialiasMode();
+                    rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                    rt.FillRectangle(&rf(
+                        r.left + ((q.left - r.left) / z).floor() * z,
+                        r.top + ((q.top - r.top) / z).floor() * z,
+                        r.left + ((q.right - r.left) / z).ceil() * z,
+                        r.top + ((q.bottom - r.top) / z).ceil() * z,
+                    ), &b);
+                    rt.SetAntialiasMode(old);
+                }
+                T_BLUR | T_PIXELATE if draft => rt.DrawRectangle(&q, &b, 1.5, None),
+                T_BLUR | T_PIXELATE => {
+                    let dims = rf((q.left - r.left) / z, (q.top - r.top) / z, (q.right - r.left) / z, (q.bottom - r.top) / z);
+                    let state = a();
+                    if let Some(patch) = effects::patch(&state.img_px, state.img_w, state.img_h, dims, an.tool == T_BLUR) {
+                        if let Some(bitmap) = make_bitmap(rt, patch.width, patch.height, &patch.bgra) {
+                            let q = patch.bounds;
+                            let bounds = rf(r.left + q.left * z, r.top + q.top * z, r.left + q.right * z, r.top + q.bottom * z);
+                            let mode = if an.tool == T_BLUR { D2D1_BITMAP_INTERPOLATION_MODE_LINEAR } else { D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR };
+                            rt.DrawBitmap(&bitmap, Some(&bounds), 1.0, mode, None);
+                        }
+                    }
+                }
                 T_OVAL => rt.DrawEllipse(&ell(pt((q.left + q.right) / 2.0, (q.top + q.bottom) / 2.0), (q.right - q.left) / 2.0, (q.bottom - q.top) / 2.0), &b, wd, None),
                 T_ARROW => {
                     rt.DrawLine(p0, p1, &b, wd, round.as_ref());
@@ -703,18 +837,33 @@ fn draw_ann(rt: &ID2D1RenderTarget, an: &Ann, r: RectF, z: f32) {
                         rt.DrawLine(p1, pt(p1.x - l * (ang + s).cos(), p1.y - l * (ang + s).sin()), &b, wd, round.as_ref());
                     }
                 }
-                T_CROP => {
+                T_CROP | T_SPOTLIGHT | T_OCR_AREA | T_QR_AREA => {
                     if let Some(dim) = brush(rt, col(0.0, 0.0, 0.0, 0.45)) {
                         rt.FillRectangle(&rf(r.left, r.top, r.right, q.top), &dim);
                         rt.FillRectangle(&rf(r.left, q.bottom, r.right, r.bottom), &dim);
                         rt.FillRectangle(&rf(r.left, q.top, q.left, q.bottom), &dim);
                         rt.FillRectangle(&rf(q.right, q.top, r.right, q.bottom), &dim);
                     }
-                    b.SetColor(&col(1.0, 1.0, 1.0, 1.0));
-                    rt.DrawRectangle(&q, &b, 1.5, None);
+                    if an.tool == T_CROP || draft {
+                        b.SetColor(&col(1.0, 1.0, 1.0, 1.0));
+                        rt.DrawRectangle(&q, &b, 1.5, None);
+                    }
                 }
                 _ => {}
             }
+        }
+        if an.tool == T_COUNTER && !an.text.is_empty() {
+            let center = p(an.pts[0]);
+            let radius = 14.0 * z;
+            rt.FillEllipse(&ell(center, radius, radius), &b);
+            b.SetColor(&if 0.299 * c.r + 0.587 * c.g + 0.114 * c.b > 0.58 {
+                col(0.0, 0.0, 0.0, 1.0)
+            } else {
+                col(1.0, 1.0, 1.0, 1.0)
+            });
+            let format = fmt("Segoe UI", (14.0 * z).max(1.0), DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            txt(rt, &b, &an.text, &format, rf(center.x - radius, center.y - radius, center.x + radius, center.y + radius), true);
         }
         if an.tool == T_TEXT && !an.text.is_empty() {
             let n = DWRITE_FONT_WEIGHT_NORMAL;
@@ -849,11 +998,14 @@ fn end_sign_capture() {
 
 extern "system" fn text_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
-        if m == WM_KEYDOWN && w_.0 == 0x53 && app2d::key_down(VK_CONTROL.0) && capture_edit() {
+        if m == WM_KEYDOWN && w_.0 == 0x53 && app2d::key_down(VK_CONTROL.0)
+            && (capture_edit() || a().editor.project.is_some()) {
             if app2d::key_down(VK_SHIFT.0) {
                 export();
-            } else {
+            } else if capture_edit() {
                 save_capture();
+            } else {
+                extras::save_project(false);
             }
             return LRESULT(0);
         }
@@ -889,8 +1041,14 @@ fn commit_text() {
     unsafe {
         let _ = DestroyWindow(h);
     }
-    if !t.is_empty() && a().text_page >= 0 {
-        let an = Ann { page: a().text_page, tool: T_TEXT, col: COLORS[a().color], pts: vec![a().text_at], text: t };
+    let replaced = a().text_replace.take();
+    if let Some(annotation) = replaced.and_then(|index| a().anns.get_mut(index)) {
+        if !t.is_empty() && t != annotation.text {
+            annotation.text = t;
+            a().dirty = true;
+        }
+    } else if !t.is_empty() && a().text_page >= 0 {
+        let an = Ann { page: a().text_page, tool: T_TEXT, col: extras::selected_color(), pts: vec![a().text_at], text: t };
         a().anns.push(an);
         a().dirty = true;
     }
@@ -975,11 +1133,78 @@ fn render_export(page: usize, jpg: bool) -> Result<IWICBitmap> {
         rt.DrawBitmap(&img, Some(&bounds), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
         let z = wd as f32 / a().pages[page].w;
         for an in a().anns.iter().filter(|x| x.page == page as i32) {
-            draw_ann(&rt, an, bounds, z);
+            draw_ann(&rt, an, bounds, z, false);
         }
         rt.EndDraw(None, None)?;
         Ok(wb)
     }
+}
+
+struct RecognitionResult {
+    gen: i32,
+    kind: recognition::Kind,
+    result: Result<String>,
+}
+
+fn recognize(kind: recognition::Kind, index: usize, bounds: Option<(Ponto, Ponto)>) {
+    if a().recognition_pending || index >= a().pages.len() {
+        return;
+    }
+    let image = (|| unsafe {
+        let bitmap = render_export(index, true).ok()?;
+        let (mut width, mut height) = (0, 0);
+        bitmap.GetSize(&mut width, &mut height).ok()?;
+        let region = bounds.map(|(p, q)| {
+            let page = &a().pages[index];
+            let sx = width as f32 / page.w;
+            let sy = height as f32 / page.h;
+            let x = (p.x.min(q.x) * sx).floor() as i32;
+            let y = (p.y.min(q.y) * sy).floor() as i32;
+            WICRect { X: x, Y: y, Width: (p.x.max(q.x) * sx).ceil() as i32 - x, Height: (p.y.max(q.y) * sy).ceil() as i32 - y }
+        }).unwrap_or(WICRect { X: 0, Y: 0, Width: width as i32, Height: height as i32 });
+        if region.Width < 2 || region.Height < 2 {
+            return None;
+        }
+        let width = region.Width as u32;
+        let height = region.Height as u32;
+        let stride = width.checked_mul(4)?;
+        let len = stride.checked_mul(height)?;
+        let mut pixels = vec![0; len as usize];
+        bitmap.CopyPixels(&region, stride, &mut pixels).ok()?;
+        Some(recognition::Image { width, height, pixels })
+    })();
+    let Some(image) = image else { return };
+    a().recognition_pending = true;
+    let gen = a().gen;
+    std::thread::spawn(move || {
+        let result = recognition::evaluate(kind, image);
+        post_box(WM_PV_RECOGNITION, RecognitionResult { gen, kind, result });
+    });
+}
+
+fn recognition_result(recognized: RecognitionResult) {
+    a().recognition_pending = false;
+    if recognized.gen != a().gen {
+        return;
+    }
+    let message = match recognized.result {
+        Ok(text) if !text.trim().is_empty() && clipboard_set_text(a().hwnd, &text) => {
+            capture_text("Copiado para a área de transferência.", "Copied to the clipboard.", "Copié dans le presse-papiers.")
+        }
+        Ok(text) if !text.trim().is_empty() => {
+            capture_text("A área de transferência está indisponível.", "The clipboard is unavailable.", "Le presse-papiers est indisponible.")
+        }
+        Ok(_) if matches!(recognized.kind, recognition::Kind::Qr) => {
+            capture_text("Nenhum código QR encontrado.", "No QR code found.", "Aucun code QR trouvé.")
+        }
+        Ok(_) => capture_text("Nenhum texto encontrado.", "No text found.", "Aucun texte trouvé."),
+        Err(_) => capture_text(
+            "O OCR local do Windows está indisponível. Verifique os idiomas de reconhecimento instalados.",
+            "Windows OCR is unavailable. Check which recognition languages are installed.",
+            "L’OCR Windows est indisponible. Vérifiez les langues de reconnaissance installées.",
+        ),
+    };
+    message_box(&message, &tr("Pré-Visualização"), MB_OK);
 }
 
 fn write_capture(path: &Path) -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -1085,6 +1310,8 @@ fn confirm_edits() -> bool {
     }
     let prompt = if capture_edit() {
         capture_text("Salvar as alterações na captura?", "Save changes to the screenshot?", "Enregistrer les modifications de la capture d’écran ?")
+    } else if a().editor.project.is_some() {
+        capture_text("Salvar as alterações no projeto?", "Save changes to the project?", "Enregistrer les modifications du projet ?")
     } else {
         tr("Exportar a marcação antes de fechar?")
     };
@@ -1093,6 +1320,8 @@ fn confirm_edits() -> bool {
         IDYES => {
             if capture_edit() {
                 save_capture();
+            } else if a().editor.project.is_some() {
+                extras::save_project(false);
             } else {
                 export();
             }
@@ -1148,6 +1377,9 @@ fn set_markup(on: bool) {
     commit_text();
     end_sign_capture();
     a().markup = on;
+    if !on {
+        a().editor.selected = None;
+    }
     a().tb = if on { TOOLH + MB } else { TOOLH };
     if on {
         bake_rotation();
@@ -1198,7 +1430,9 @@ unsafe fn paint_markup_bar(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, da
         x += if compact { 29.0 } else { 36.0 };
     }
     x += 14.0;
-    for (i, c) in COLORS.iter().enumerate() {
+    let colors_available = ((wd - (if capture_edit() { 108.0 } else { 70.0 }) - x - 100.0)
+        / (if compact { 23.0 } else { 28.0 })).floor().clamp(0.0, 7.0) as usize;
+    for (i, c) in COLORS.iter().take(colors_available).enumerate() {
         let ce = pt(x + 11.0, cy);
         br.SetColor(c);
         rt.FillEllipse(&ell(ce, 9.0, 9.0), br);
@@ -1217,19 +1451,27 @@ unsafe fn paint_markup_bar(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, da
     br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, al), col(0.0, 0.0, 0.0, al - 0.1)));
     glyph(rt, br, 0xE7A7, u);
     a().mbtns.push(MBtn { kind: 2, arg: 0, r: u });
+    let more = rf(u.right + 4.0, cy - 14.0, u.right + 34.0, cy + 14.0);
+    br.SetColor(&if a().color == COLORS.len() {
+        extras::custom_color()
+    } else {
+        c2(dark, col(1.0, 1.0, 1.0, 0.85), col(0.0, 0.0, 0.0, 0.75))
+    });
+    glyph(rt, br, 0xE712, more);
+    a().mbtns.push(MBtn { kind: 4, arg: 0, r: more });
     if a().tool == T_SIGN && !capture_edit() && wd > u.right + 200.0 {
         let tip = if a().sign.is_empty() || a().sign_capture { tr("Desenhe a assinatura na página; ela fica guardada.") } else { tr("Clique na página para pôr a assinatura. Botão direito: desenhar outra.") };
         br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, 0.55), col(0.0, 0.0, 0.0, 0.55)));
-        txt(rt, br, &tip, &a().tf_sub, rf(u.right + 16.0, TOOLH, wd - 100.0, TOOLH + MB), true);
+        txt(rt, br, &tip, &a().tf_sub, rf(more.right + 12.0, TOOLH, wd - 100.0, TOOLH + MB), true);
     }
-    let capture = capture_edit();
-    let button_width = if capture { 108.0 } else { 70.0 };
+    let saving = capture_edit() || a().editor.project.is_some();
+    let button_width = if saving { 108.0 } else { 70.0 };
     let ok = rf(wd - button_width - 14.0, cy - 13.0, wd - 14.0, cy + 13.0);
-    let enabled = !capture || a().dirty || !a().text.is_invalid();
+    let enabled = !saving || a().dirty || !a().text.is_invalid();
     br.SetColor(&if enabled { col(0.02, 0.37, 0.81, 1.0) } else { c2(dark, col(0.30, 0.30, 0.32, 1.0), col(0.82, 0.82, 0.84, 1.0)) });
     rt.FillRoundedRectangle(&rr(ok, 6.0, 6.0), br);
     br.SetColor(&if enabled { col(1.0, 1.0, 1.0, 1.0) } else { c2(dark, col(0.78, 0.78, 0.80, 1.0), col(0.27, 0.27, 0.30, 1.0)) });
-    let label = if capture { capture_text("Salvar", "Save", "Enregistrer") } else { "OK".to_string() };
+    let label = if saving { capture_text("Salvar", "Save", "Enregistrer") } else { "OK".to_string() };
     txt(rt, br, &label, &a().tf_empty, ok, true);
     a().mbtns.push(MBtn { kind: 3, arg: 0, r: ok });
 }
@@ -1295,12 +1537,19 @@ fn paint() {
                 rt.SetTransform(&old);
             }
             rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED);
-            for an in a().anns.iter().filter(|x| x.page == idx as i32) {
-                draw_ann(&rt, an, r, z);
+            for (index, an) in a().anns.iter().enumerate().filter(|(_, x)| x.page == idx as i32) {
+                draw_ann(&rt, an, r, z, false);
+                if a().editor.selected == Some(index) && a().markup {
+                    if let Some(bounds) = annotation_bounds(an) {
+                        br.SetColor(&col(0.04, 0.52, 1.0, 1.0));
+                        rt.DrawRectangle(&rf(r.left + bounds.left * z, r.top + bounds.top * z,
+                            r.left + bounds.right * z, r.top + bounds.bottom * z), &br, 1.0, None);
+                    }
+                }
             }
             if a().drawing && a().cur.page == idx as i32 {
                 let c = a().cur.clone();
-                draw_ann(&rt, &c, r, z);
+                draw_ann(&rt, &c, r, z, true);
             }
             rt.PopAxisAlignedClip();
         }
@@ -1493,7 +1742,7 @@ fn go_page(i: i32) {
 fn open_dialog() {
     let f = tr("Imagens e PDF");
     let t = tr("Todos");
-    if let Some(p) = pick_file(false, &[(&f, "*.pdf;*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.tif;*.tiff;*.webp;*.heic;*.ico"), (&t, "*.*")], None, None) {
+    if let Some(p) = pick_file(false, &[(&f, "*.pdf;*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.tif;*.tiff;*.webp;*.heic;*.ico;*.wacimg"), (&t, "*.*")], None, None) {
         open(&p);
     }
 }
@@ -1770,6 +2019,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     }
                 }
             }
+            WM_PV_RECOGNITION => {
+                recognition_result(*Box::from_raw(l.0 as *mut RecognitionResult));
+            }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 let d = wheel_delta(w_) / 120.0;
                 let keys = loword(w_.0) as u32;
@@ -1799,7 +2051,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     }
                     return LRESULT(0);
                 }
-                if let Some((kind, arg)) = a().mbtns.iter().find(|b| hit(&b.r, x, y)).map(|b| (b.kind, b.arg)) {
+                if let Some((kind, arg, bounds)) = a().mbtns.iter().rev().find(|b| hit(&b.r, x, y)).map(|b| (b.kind, b.arg, b.r)) {
                     commit_text();
                     match kind {
                         0 => {
@@ -1807,14 +2059,18 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                                 end_sign_capture();
                             }
                             a().tool = arg;
+                            a().editor.selected = None;
                         }
-                        1 => a().color = arg as usize,
+                        1 => extras::color_selected(arg as usize),
                         2 => {
                             if a().anns.pop().is_some() {
+                                a().editor.selected = None;
                                 a().dirty = true;
                             }
                         }
+                        4 => markup_tools(bounds),
                         _ if capture_edit() => save_capture(),
+                        _ if a().editor.project.is_some() => extras::save_project(false),
                         _ => set_markup(false),
                     }
                     invalidate();
@@ -1824,6 +2080,24 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     commit_text();
                     let Some((pg, at)) = page_at(x, y) else { return LRESULT(0) };
                     let tool = a().tool;
+                    if tool == extras::TRANSLATE {
+                        let selection = a().anns.iter().rposition(|an| {
+                            an.page == pg && annotation_bounds(an).is_some_and(|bounds| hit(&bounds, at.x, at.y))
+                        });
+                        a().editor.selected = selection;
+                        if selection.is_some() {
+                            a().editor.moving = Some(at);
+                            SetCapture(h);
+                        }
+                        invalidate();
+                        return LRESULT(0);
+                    }
+                    if tool == extras::SAMPLE {
+                        extras::sample(at);
+                        a().tool = T_PEN;
+                        invalidate();
+                        return LRESULT(0);
+                    }
                     if tool == T_TEXT {
                         start_text(pg, at, x, y - 10.0);
                         return LRESULT(0);
@@ -1848,8 +2122,16 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     } else if tool == T_HILITE && a().color == 0 {
                         COLORS[3]
                     } else {
-                        COLORS[a().color]
+                        extras::selected_color()
                     };
+                    if tool == T_COUNTER {
+                        let number = a().anns.iter().filter(|an| an.tool == T_COUNTER && an.page == pg)
+                            .filter_map(|an| an.text.parse::<u32>().ok()).max().unwrap_or(0).saturating_add(1);
+                        a().anns.push(Ann { page: pg, tool, col: c, pts: vec![at], text: number.to_string() });
+                        a().dirty = true;
+                        invalidate();
+                        return LRESULT(0);
+                    }
                     let mut pts = vec![at];
                     if !matches!(tool, T_PEN | T_HILITE | T_SIGN) {
                         pts.push(at);
@@ -1870,6 +2152,20 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_MOUSEMOVE => {
                 let s = sc();
                 let (x, y) = (get_x_lparam(l) as f32 / s, get_y_lparam(l) as f32 / s);
+                if let Some((index, previous)) = a().editor.selected.zip(a().editor.moving) {
+                    if let Some(rect) = a().anns.get(index).and_then(|an| page_rect(an.page)) {
+                        let z = zoom();
+                        let now = pt((x - rect.left) / z, (y - rect.top) / z);
+                        for point in &mut a().anns[index].pts {
+                            point.x += now.x - previous.x;
+                            point.y += now.y - previous.y;
+                        }
+                        a().editor.moving = Some(now);
+                        a().dirty = true;
+                        invalidate();
+                    }
+                    return LRESULT(0);
+                }
                 if a().drawing {
                     let z = zoom();
                     let pg = a().cur.page;
@@ -1877,7 +2173,10 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                         let (pw, ph) = (a().pages[pg as usize].w, a().pages[pg as usize].h);
                         let q = pt(((x - r.left) / z).clamp(0.0, pw), ((y - r.top) / z).clamp(0.0, ph));
                         let c = &mut a().cur;
-                        if matches!(c.tool, T_PEN | T_HILITE | T_SIGN) {
+                        if c.tool == T_HILITE && app2d::key_down(VK_SHIFT.0) {
+                            c.pts.truncate(1);
+                            c.pts.push(pt(q.x, c.pts[0].y));
+                        } else if matches!(c.tool, T_PEN | T_HILITE | T_SIGN) {
                             c.pts.push(q);
                         } else {
                             *c.pts.last_mut().unwrap() = q;
@@ -1911,6 +2210,10 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
             }
             WM_LBUTTONUP => {
+                if a().editor.moving.take().is_some() {
+                    let _ = ReleaseCapture();
+                    return LRESULT(0);
+                }
                 if a().drawing {
                     a().drawing = false;
                     let _ = ReleaseCapture();
@@ -1918,6 +2221,11 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     if c.tool == T_CROP {
                         if c.pts.len() >= 2 {
                             apply_crop(c.pts[0], *c.pts.last().unwrap());
+                        }
+                    } else if matches!(c.tool, T_OCR_AREA | T_QR_AREA) {
+                        if let Some((p, q)) = c.pts.first().zip(c.pts.last()) {
+                            let kind = if c.tool == T_OCR_AREA { recognition::Kind::Text } else { recognition::Kind::Qr };
+                            recognize(kind, c.page as usize, Some((*p, *q)));
                         }
                     } else {
                         a().anns.push(c);
@@ -1930,6 +2238,11 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     a().drag = false;
                     let _ = ReleaseCapture();
                 }
+            }
+            WM_CAPTURECHANGED => {
+                a().editor.moving = None;
+                a().drawing = false;
+                a().drag = false;
             }
             WM_RBUTTONUP => {
                 // assinatura: botão direito desenha outra
@@ -1945,6 +2258,24 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
             }
             WM_LBUTTONDBLCLK => {
+                if a().markup {
+                    if let Some((index, page, at, text)) = a().editor.selected.and_then(|index| {
+                        let an = a().anns.get(index).filter(|an| an.tool == T_TEXT)?;
+                        Some((index, an.page, *an.pts.first()?, an.text.clone()))
+                    }) {
+                        if let Some(bounds) = page_rect(page) {
+                            let z = zoom();
+                            start_text(page, at, bounds.left + at.x * z, bounds.top + at.y * z - 10.0);
+                            if !a().text.is_invalid() {
+                                a().text_replace = Some(index);
+                                let value = wz(&text);
+                                let _ = SetWindowTextW(a().text, pc(&value));
+                                SendMessageW(a().text, EM_SETSEL, WPARAM(0), LPARAM(-1));
+                            }
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 // duplo clique na página: alterna entre ajustar e tamanho real
                 if get_y_lparam(l) as f32 / sc() <= a().tb || a().markup {
                     return LRESULT(0);
@@ -1980,14 +2311,24 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_KEYDOWN => {
                 let k = w_.0 as u16;
+                if k == VK_DELETE.0 {
+                    if let Some(index) = a().editor.selected.take().filter(|&index| index < a().anns.len()) {
+                        a().anns.remove(index);
+                        a().dirty = true;
+                        invalidate();
+                        return LRESULT(0);
+                    }
+                }
                 let (_, vh) = view_size();
                 if app2d::key_down(VK_CONTROL.0) {
                     match k {
                         0x4F => open_dialog(),
                         0x53 if capture_edit() && !app2d::key_down(VK_SHIFT.0) => save_capture(),
+                        0x53 if a().editor.project.is_some() && !app2d::key_down(VK_SHIFT.0) => extras::save_project(false),
                         0x53 => export(),
                         0x5A => {
                             if a().markup && a().anns.pop().is_some() {
+                                a().editor.selected = None;
                                 a().dirty = true;
                                 invalidate();
                             }
@@ -2055,7 +2396,12 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 let mut b = [0u16; 520];
                 let n = DragQueryFileW(hd, 0, Some(&mut b));
                 if n > 0 {
-                    open(&from_w(&b[..n as usize]));
+                    let file = from_w(&b[..n as usize]);
+                    if a().markup && !a().pdf && !a().img_px.is_empty() && is_image(&file) {
+                        extras::combine_file(Some(&file), app2d::key_down(VK_SHIFT.0));
+                    } else {
+                        open(&file);
+                    }
                 }
                 DragFinish(hd);
             }
@@ -2065,6 +2411,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
             }
             WM_DESTROY => {
+                JANELA.store(0, Ordering::SeqCst);
                 let (mx, cv) = fila();
                 mx.lock().unwrap().quit = true;
                 cv.notify_all();
@@ -2150,6 +2497,8 @@ fn init_app(foto: Option<String>) {
         markup: false,
         drawing: false,
         dirty: false,
+        recognition_pending: false,
+        editor: extras::Editor::load(),
         tool: T_PEN,
         color: 1,
         cur: Ann::default(),
@@ -2164,6 +2513,7 @@ fn init_app(foto: Option<String>) {
         text_old: 0,
         text_at: pt(0.0, 0.0),
         text_page: -1,
+        text_replace: None,
         text_font: HFONT::default(),
         mbtns: Vec::new(),
         list: Vec::new(),
@@ -2318,6 +2668,7 @@ mod tests {
         let other_editor = CaptureFile { path: path_string.clone(), version: a().capture.as_ref().unwrap().version.clone() };
         assert!(other_editor.is_current());
         a().anns.push(Ann { page: 0, tool: T_RECT, col: COLORS[1], pts: vec![pt(30.0, 25.0), pt(62.0, 48.0)], text: String::new() });
+        a().anns.push(Ann { page: 0, tool: T_MASK, col: COLORS[0], pts: vec![pt(46.0, 35.0), pt(59.0, 43.0)], text: String::new() });
         apply_crop(pt(10.0, 10.0), pt(86.0, 66.0));
         assert!(a().dirty);
         save_capture();
@@ -2333,6 +2684,7 @@ mod tests {
         };
         assert_eq!(pixel(0, 0), [0, 0, 0, 0]);
         assert_eq!(pixel(30, 20), [255, 0, 0, 255]);
+        assert_eq!(pixel(41, 28), [0, 0, 0, 255]);
         assert_eq!(pixel(20, 20), [48, 59, 255, 255]);
         assert!((a().img_dpi.0 - 144.0).abs() < 0.1);
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);

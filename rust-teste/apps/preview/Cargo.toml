@@ -12,3 +12,5 @@ path = "src/main.rs"
 
 [dependencies]
 comum = { package = "wacos-comum", path = "../../comum" }
+quircs = "0.10.3"
+windows = { version = "0.58.0", features = ["Globalization", "Graphics_Imaging", "Media_Ocr"] }
