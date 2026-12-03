@@ -3026,21 +3026,10 @@ fn set_tema_escuro(escuro: bool) {
     if shell::foto() {
         return;
     }
-    let light: u32 = if escuro { 0 } else { 1 };
-    unsafe {
-        let mut kk = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), 0, KEY_SET_VALUE, &mut kk).is_ok() {
-            let b = light.to_le_bytes();
-            let _ = RegSetValueExW(kk, w!("AppsUseLightTheme"), 0, REG_DWORD, Some(&b));
-            let _ = RegSetValueExW(kk, w!("SystemUsesLightTheme"), 0, REG_DWORD, Some(&b));
-            let _ = RegCloseKey(kk);
-        }
-    }
+    shell::set_setting(comum::aparencia::MODO, "0");
     shell::set_setting("tema", "auto");
-    std::thread::spawn(|| unsafe {
-        let s = w!("ImmersiveColorSet");
-        let _ = SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(s.as_ptr() as isize), SMTO_ABORTIFHUNG, 200, None);
-    });
+    comum::aparencia::limpar_posicao();
+    comum::aparencia::aplicar(escuro);
 }
 fn click(p: Ponto) {
     let cs = c();

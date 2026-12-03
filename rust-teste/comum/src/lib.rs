@@ -11,6 +11,7 @@ pub use windows;
 pub mod ado;
 pub mod edicao;
 pub mod ajustes;
+pub mod aparencia;
 pub mod capture_destination;
 pub mod capture_shortcuts;
 pub mod capture_paint;

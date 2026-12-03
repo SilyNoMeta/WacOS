@@ -3134,6 +3134,10 @@ fn background_menu() {
         let _ = ShowWindow(st.owner, SW_HIDE);
     }
     if (4..=6).contains(&id) {
+        if !shell::foto() {
+            shell::set_setting(comum::aparencia::MODO, if id == 4 { "windows" } else { "0" });
+            comum::aparencia::limpar_posicao();
+        }
         shell::set_setting("tema", ["auto", "claro", "escuro"][(id - 4) as usize]);
         apply_theme();
         menubar::apply_theme();

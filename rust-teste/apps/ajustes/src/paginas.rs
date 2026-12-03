@@ -1148,10 +1148,179 @@ const GG_PASTAS: [u32; 9] = [0xFF453A, 0xFF9F0A, 0xFFD60A, 0x30D158, 0x64D2FF, 0
 fn wtof(s: &str) -> f32 {
     s.trim().parse().unwrap_or(0.0)
 }
+const MODO_ESCURO_AUTO: &str = "Modo Escuro Automático";
+const MODOS_AUTO: [(&str, &str); 4] = [
+    ("0", "Desativado"),
+    ("windows", "Seguir o Windows"),
+    ("1", "Horário personalizado"),
+    ("sol", "Do pôr ao nascer do sol"),
+];
+
+fn modo_escuro_idx() -> usize {
+    let modo = setting(aparencia::MODO, "0");
+    MODOS_AUTO.iter().position(|(id, _)| *id == modo).unwrap_or(0)
+}
+
+fn atalho_modo_escuro_automatico() -> Row {
+    link_v(MODO_ESCURO_AUTO, || push_page(MODO_ESCURO_AUTO, modo_escuro_automatico), 0, C_DARK,
+           || tr(MODOS_AUTO[modo_escuro_idx()].1).into())
+}
+
+fn aplicar_horario() {
+    if !crate::modo_foto() {
+        if let Some(escuro) = aparencia::escuro_agora(setting) {
+            aparencia::aplicar(escuro);
+        }
+    }
+}
+
+fn escolher_aparencia_automatica(modo: &str) {
+    set_setting(aparencia::MODO, modo);
+    set_setting("tema", "auto");
+    if modo != "sol" && !crate::modo_foto() {
+        aparencia::limpar_posicao();
+    }
+    aplicar_horario();
+}
+
+fn alerta_aparencia(mensagem: &str) {
+    unsafe {
+        let _ = MessageBoxW(window(), pc(&wz(&tr(mensagem))), pc(&wz(&tr(MODO_ESCURO_AUTO))), MB_OK | MB_ICONWARNING);
+    }
+}
+
+fn horario_aparencia(rotulo: &'static str, chave: (&'static str, &'static str), outra: (&'static str, &'static str)) -> Row {
+    let hora = setting(chave.0, chave.1);
+    button(rotulo, &hora, move || {
+        ask_text(rotulo, "Digite um horário no formato HH:MM.", "Salvar", false, Rc::new(move |texto| {
+            let texto = texto.trim();
+            let hora = aparencia::ler_hora(texto);
+            if hora.is_none() || hora == aparencia::ler_hora(&setting(outra.0, outra.1)) {
+                alerta_aparencia("Use um horário válido e diferente do outro.");
+                return;
+            }
+            set_setting(chave.0, texto);
+            aplicar_horario();
+            rebuild();
+        }), &setting(chave.0, chave.1));
+    }, "")
+}
+
+use aparencia::ErroLocalizacao;
+static BUSCANDO_LOCAL: Global<bool> = Global::new(false);
+static ERRO_LOCAL: Global<Option<ErroLocalizacao>> = Global::new(None);
+
+fn solicitar_localizacao() {
+    use comum::windows::Devices::Geolocation::{GeolocationAccessStatus, Geolocator};
+    use comum::windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    if *BUSCANDO_LOCAL.get() || crate::modo_foto() {
+        return;
+    }
+    // O pedido de consentimento deve partir da janela em primeiro plano.
+    let acesso = Geolocator::RequestAccessAsync();
+    *BUSCANDO_LOCAL.get() = true;
+    *ERRO_LOCAL.get() = None;
+    std::thread::spawn(move || {
+        let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        let acesso = acesso.and_then(|pedido| pedido.get()).map_err(ErroLocalizacao::from);
+        let permitido = acesso == Ok(GeolocationAccessStatus::Allowed);
+        let resultado = match acesso {
+            Ok(GeolocationAccessStatus::Allowed) => aparencia::buscar_localizacao(),
+            Ok(GeolocationAccessStatus::Denied) => Err(ErroLocalizacao::Negada),
+            Ok(_) => Err(ErroLocalizacao::Indisponivel),
+            Err(e) => Err(e),
+        };
+        if com { unsafe { CoUninitialize() }; }
+        crate::na_interface(Box::new(move || {
+            *BUSCANDO_LOCAL.get() = false;
+            if aparencia::usa_localizacao_do_windows(setting) {
+                *ERRO_LOCAL.get() = resultado.as_ref().err().copied();
+                match resultado {
+                    Ok(c) => aparencia::gravar_posicao(c),
+                    Err(ErroLocalizacao::Negada) => aparencia::limpar_posicao(),
+                    Err(ErroLocalizacao::Indisponivel) => {}
+                }
+                set_setting(aparencia::PERMISSAO, if permitido { "1" } else { "0" });
+                aplicar_horario();
+            }
+            rebuild();
+        }));
+    });
+}
+
+fn editar_coordenadas() {
+    ask_text("Coordenadas", "Digite latitude e longitude decimais separadas por um espaço.", "Salvar", false,
+        Rc::new(|texto| {
+            let Some(c) = aparencia::Coordenadas::ler(&texto) else {
+                alerta_aparencia("Use latitude entre −90 e 90 e longitude entre −180 e 180.");
+                return;
+            };
+            set_setting(aparencia::COORDENADAS, &format!("{} {}", c.latitude, c.longitude));
+            aplicar_horario();
+            rebuild();
+        }), &setting(aparencia::COORDENADAS, ""));
+}
+
+fn modo_escuro_automatico() -> Page {
+    let mut p = Page::default();
+    let idx = modo_escuro_idx();
+    p.groups.push(g0(vec![popup(
+        "Programação", &MODOS_AUTO.map(|(_, nome)| nome), || modo_escuro_idx() as i32, |i| {
+            let Some(&(modo, _)) = MODOS_AUTO.get(i as usize) else { return; };
+            escolher_aparencia_automatica(modo);
+            if aparencia::usa_localizacao_do_windows(setting) { solicitar_localizacao(); }
+            rebuild();
+        },
+    )]));
+    if idx == 3 {
+        let auto = setting(aparencia::ORIGEM, "auto") == "auto";
+        let mut linhas = vec![popup("Localização", &["Automática", "Manual"], || (setting(aparencia::ORIGEM, "auto") != "auto") as i32, |i| {
+            set_setting(aparencia::ORIGEM, if i == 0 { "auto" } else { "manual" });
+            if i == 0 {
+                solicitar_localizacao();
+            } else if !crate::modo_foto() {
+                aparencia::limpar_posicao();
+            }
+            aplicar_horario();
+            rebuild();
+        })];
+        if auto {
+            let status = if *BUSCANDO_LOCAL.get() {
+                "Buscando a localização…"
+            } else if aparencia::posicao_recente(aparencia::IDADE_MAXIMA).is_some() {
+                "Localização disponível"
+            } else if *ERRO_LOCAL.get() == Some(ErroLocalizacao::Negada) {
+                "Acesso à localização negado"
+            } else {
+                "Localização indisponível"
+            };
+            let mut atualizar = button("Localização do Windows", "Atualizar", || {
+                solicitar_localizacao();
+                rebuild();
+            }, status);
+            atualizar.enabled = !*BUSCANDO_LOCAL.get();
+            linhas.push(atualizar);
+            linhas.push(link("Permissões de localização do Windows", || open_uri("ms-settings:privacy-location"), 0, C_BLUE));
+        } else {
+            let c = setting(aparencia::COORDENADAS, "");
+            linhas.push(button("Coordenadas", "Editar…", editar_coordenadas, &c));
+        }
+        linhas.push(note("Quando a localização estiver indisponível, os horários abaixo serão usados."));
+        p.groups.push(g0(linhas));
+    }
+    if idx >= 2 {
+        p.groups.push(g0(vec![
+            horario_aparencia("Ativar modo escuro", aparencia::HORA_ESCURA, aparencia::HORA_CLARA),
+            horario_aparencia("Ativar modo claro", aparencia::HORA_CLARA, aparencia::HORA_ESCURA),
+        ]));
+    }
+    p
+}
+
 pub fn aparencia_golden() -> Page {
     let mut p = Page::default();
     // ---- Aparência: Claro, Escuro, Automático
-    let mode_idx = || if setting("aparencia_auto", "0") == "1" { 2 } else if sys::theme() == 0 { 0 } else { 1 };
+    let mode_idx = || if setting(aparencia::MODO, "0") != "0" { 2 } else if sys::theme() == 0 { 0 } else { 1 };
     let modes = custom(85.5, move |c, rr| unsafe {
         text(c, "Aparência", rf(rr.left + 10.0, rr.top + 8.0, rr.left + 160.0, rr.top + 28.0), &c.body, c.text);
         let names = ["Claro", "Escuro", "Automático"];
@@ -1204,16 +1373,13 @@ pub fn aparencia_golden() -> Page {
         for k in 0..3 {
             if p.x >= x - 4.0 && p.x <= x + w_ + 4.0 {
                 if k == 2 {
-                    // automático: claro de dia, escuro à noite (o Shell troca na hora certa)
-                    set_setting("aparencia_auto", "1");
-                    let st = unsafe { GetLocalTime() };
-                    sys::set_theme(if st.wHour >= 7 && st.wHour < 19 { 0 } else { 1 });
+                    push_page(MODO_ESCURO_AUTO, modo_escuro_automatico);
                 } else {
-                    set_setting("aparencia_auto", "0");
+                    escolher_aparencia_automatica("0");
                     sys::set_theme(if k == 0 { 0 } else { 1 });
+                    rebuild();
                 }
-                set_setting("tema", "auto");
-                rebuild();
+                break;
             }
             x += pitch;
         }
@@ -1304,6 +1470,7 @@ pub fn aparencia_golden() -> Page {
     } else {
         p.groups.push(g0(vec![modes]));
     }
+    p.groups.push(g0(vec![atalho_modo_escuro_automatico()]));
 
     // ---- Tema: cor de destaque (Multicor + 10 cores) e cor do realce do texto
     let color = custom(61.0, |c, rr| unsafe {
@@ -1484,6 +1651,7 @@ pub fn aparencia_leopard() -> Page {
         }),
         note("A aparência vale para os botões, menus e janelas."),
     ]));
+    p.groups.push(g0(vec![atalho_modo_escuro_automatico()]));
     p.groups.push(g0(vec![
         barras_rolagem_row(),
         toggle("Barra de menus translúcida", || setting("barra_translucida", "1") == "1", |v| {

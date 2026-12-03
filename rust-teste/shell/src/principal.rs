@@ -1506,23 +1506,49 @@ pub fn atualiza_apps() {
         dock::update();
     }
 }
-/// Aparência "Automático": claro das 7h às 19h, escuro no resto do dia
 fn auto_appearance() {
-    if shell::setting("aparencia_auto", "0") != "1" {
+    use comum::aparencia;
+    use std::time::{Duration, Instant};
+    static PROXIMA_LOC: comum::Global<Option<Instant>> = comum::Global::new(None);
+    static BUSCANDO_LOC: comum::Global<bool> = comum::Global::new(false);
+    if shell::foto() {
         return;
     }
-    let st = unsafe { comum::windows::Win32::System::SystemInformation::GetLocalTime() };
-    let want = (st.wHour >= 7 && st.wHour < 19) as u32;
-    let key = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
-    if reg_dword(key, "AppsUseLightTheme").unwrap_or(1) == want {
-        return;
+    let agora = Instant::now();
+    let atualizar = aparencia::usa_localizacao_do_windows(shell::setting) && shell::setting(aparencia::PERMISSAO, "0") == "1";
+    if !atualizar {
+        *PROXIMA_LOC.get() = None;
+    } else if !*BUSCANDO_LOC.get() && PROXIMA_LOC.get().is_none_or(|t| agora >= t) {
+        let intervalo = Duration::from_secs(30 * 60);
+        *PROXIMA_LOC.get() = Some(agora + intervalo);
+        if aparencia::posicao_recente(intervalo).is_none() {
+            *BUSCANDO_LOC.get() = true;
+            std::thread::spawn(|| {
+                use comum::windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+                let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+                let resultado = aparencia::buscar_localizacao();
+                if com { unsafe { CoUninitialize() }; }
+                shell::na_interface(Box::new(move || {
+                    *BUSCANDO_LOC.get() = false;
+                    if aparencia::usa_localizacao_do_windows(shell::setting) && shell::setting(aparencia::PERMISSAO, "0") == "1" {
+                        match resultado {
+                            Ok(c) => aparencia::gravar_posicao(c),
+                            Err(aparencia::ErroLocalizacao::Negada) => aparencia::limpar_posicao(),
+                            Err(aparencia::ErroLocalizacao::Indisponivel) => {}
+                        }
+                        auto_appearance();
+                    }
+                }));
+            });
+        }
     }
-    set_reg_dword(key, "AppsUseLightTheme", want);
-    set_reg_dword(key, "SystemUsesLightTheme", want);
-    log!("aparência automática: {}", if want == 1 { "clara" } else { "escura" });
-    std::thread::spawn(|| unsafe {
-        let _ = SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(w!("ImmersiveColorSet").0 as isize), SMTO_ABORTIFHUNG, 200, None);
-    });
+    if let Some(escuro) = aparencia::escuro_agora(shell::setting) {
+        if aparencia::aplicar(escuro) {
+            dock::apply_theme();
+            menubar::apply_theme();
+            log!("aparência automática: {}", if escuro { "escura" } else { "clara" });
+        }
+    }
 }
 fn reg_msg(n: &str) -> u32 {
     unsafe { RegisterWindowMessageW(pc(&wz(n))) }
@@ -1566,6 +1592,7 @@ fn ajustes_mudaram() {
     ensure_key_thread(SWAP_LEFT_MODS.load(Ordering::Relaxed) || MAC_SPACE_KEYS.load(Ordering::Relaxed));
     let u = ULT.get().get_or_insert_with(|| Ultimos { liquid: theme_now(), theme: theme_now(), all: "?".into(), baixo: "?".into(), ocultar: "?".into(), altura: "?".into(), logo: "?".into(), lang: idioma::current() as i32 });
     shell::load_settings();
+    auto_appearance();
     backdrop::reload();
     anim::REDUCE_MOTION.store(shell::setting("reduzir_movimento", "0") == "1", Ordering::Relaxed);
     ilha::reload();
@@ -1946,6 +1973,14 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         return LRESULT(0);
     }
     match m {
+        WM_TIMECHANGE => {
+            auto_appearance();
+            return LRESULT(0);
+        }
+        WM_POWERBROADCAST if w_.0 == PBT_APMRESUMEAUTOMATIC as usize => {
+            auto_appearance();
+            return LRESULT(1);
+        }
         WM_TIMER => {
             match w_.0 {
                 7 => {
@@ -1972,7 +2007,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                         update_keyboard_remap();
                     }
                     static TICKS: AtomicU32 = AtomicU32::new(0);
-                    if TICKS.fetch_add(1, Ordering::Relaxed) % 60 == 0 {
+                    if TICKS.fetch_add(1, Ordering::Relaxed) % 15 == 0 {
                         auto_appearance();
                     }
                     changed();

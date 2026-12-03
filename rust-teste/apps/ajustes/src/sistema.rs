@@ -1053,20 +1053,9 @@ pub fn theme() -> i32 {
     }
 }
 pub fn set_theme(t: i32) {
-    let light: u32 = (t == 0) as u32;
-    unsafe {
-        let mut k = HKEY::default();
-        let p = wz(PERSONALIZE);
-        if RegOpenKeyExW(HKEY_CURRENT_USER, pc(&p), 0, KEY_SET_VALUE, &mut k).is_err() {
-            return;
-        }
-        let _ = RegSetValueExW(k, w!("AppsUseLightTheme"), 0, REG_DWORD, Some(&light.to_le_bytes()));
-        let _ = RegSetValueExW(k, w!("SystemUsesLightTheme"), 0, REG_DWORD, Some(&light.to_le_bytes()));
-        let _ = RegCloseKey(k);
+    if !crate::modo_foto() {
+        comum::aparencia::aplicar(t != 0);
     }
-    std::thread::spawn(|| unsafe {
-        SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(w!("ImmersiveColorSet").as_ptr() as isize), SMTO_ABORTIFHUNG, 200, None);
-    });
 }
 
 // ================= Teclado, mouse, janelas
