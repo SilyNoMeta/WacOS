@@ -4,7 +4,9 @@ mod library;
 mod photo;
 mod view;
 
+use comum::acoes_app;
 use comum::app2d::{self, invalidate};
+use comum::ctxmenu::{self, Item};
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Graphics::Gdi::HDC;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -266,6 +268,147 @@ fn launch(game: &Game) {
     }
 }
 
+fn game_menu(id: &str, bounds: RectF) {
+    let Some(game) = state().games.iter().find(|g| g.id == id).cloned() else {
+        return;
+    };
+    let launch_uri = match &game.launch {
+        library::Launch::Uri(uri) => Some(uri.as_str()),
+        _ => None,
+    };
+    let resolved =
+        acoes_app::resolver_jogo(launch_uri, game.executable.as_deref(), &game.install_dir);
+    let favorite = state().prefs.favorites.contains(id);
+    let label = if favorite {
+        t(
+            "Remover dos favoritos",
+            "Remove from Favorites",
+            "Retirer des favoris",
+        )
+    } else {
+        t(
+            "Adicionar aos favoritos",
+            "Add to Favorites",
+            "Ajouter aux favoris",
+        )
+    };
+    let mut items = vec![
+        Item::new(t("Abrir", "Open", "Ouvrir"), 1)
+            .icon(0xE768)
+            .disabled(matches!(game.launch, library::Launch::Unavailable)),
+        Item::new(label, 2).checked(favorite),
+        Item::new(
+            t("Mostrar detalhes", "Show details", "Afficher la fiche"),
+            4,
+        ),
+    ];
+    if resolved.cible.is_some() || resolved.raccourci.is_some() || game.steam_appid.is_some() {
+        items.push(Item::sep());
+    }
+    if resolved.cible.is_some() {
+        items.push(
+            Item::new(
+                t(
+                    "Mostrar pasta do jogo no Finder",
+                    "Show Game Folder in Finder",
+                    "Afficher le dossier du jeu dans le Finder",
+                ),
+                3,
+            )
+            .icon(0xE838),
+        );
+    }
+    if resolved.raccourci.is_some() {
+        items.push(
+            Item::new(
+                t(
+                    "Mostrar atalho no Finder",
+                    "Show Shortcut in Finder",
+                    "Afficher le raccourci dans le Finder",
+                ),
+                5,
+            )
+            .icon(0xE8A7),
+        );
+    }
+    if game.steam_appid.is_some() {
+        items.push(
+            Item::new(
+                t("Página na loja", "Store Page", "Page dans la boutique"),
+                7,
+            )
+            .icon(0xE774),
+        );
+    }
+    if resolved.desinstalacao.is_some() {
+        items.push(Item::sep());
+        items.push(Item::new(t("Desinstalar…", "Uninstall…", "Désinstaller…"), 6).icon(0xE74D));
+    }
+    let sc = app2d::sc();
+    let point = app2d::to_screen(
+        app2d::wnd(),
+        (bounds.left * sc).round() as i32,
+        (bounds.bottom * sc).round() as i32,
+    );
+    let command = ctxmenu::show_items(app2d::wnd(), point, &items);
+    match command {
+        1 => launch(&game),
+        2 => self::favorite(id),
+        3 | 5 => {
+            if let Some(path) = if command == 3 {
+                resolved.cible
+            } else {
+                resolved.raccourci
+            } {
+                if !acoes_app::abrir_local(&path) {
+                    let message = t(
+                        "Não foi possível abrir o local.",
+                        "Couldn’t open this location.",
+                        "Impossible d’ouvrir cet emplacement.",
+                    );
+                    app2d::message_box(
+                        &format!("{message}\n\n{}", path.display()),
+                        &title(),
+                        MB_OK | MB_ICONERROR,
+                    );
+                }
+            }
+        }
+        4 => dispatch(Action::Select(id.to_owned()), bounds),
+        6 => {
+            if let Some(plan) = resolved.desinstalacao {
+                let question = t("Desinstalar", "Uninstall", "Désinstaller");
+                let message = format!("{question} « {} » ?", game.name);
+                if app2d::message_box(
+                    &message,
+                    &question,
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                ) == IDYES
+                {
+                    if let Err(error) = plan.executar(app2d::wnd()) {
+                        let message = t(
+                            "Não foi possível desinstalar o jogo.",
+                            "Couldn’t uninstall the game.",
+                            "Impossible de désinstaller le jeu.",
+                        );
+                        app2d::message_box(
+                            &format!("{message}\n\n{error}"),
+                            &title(),
+                            MB_OK | MB_ICONERROR,
+                        );
+                    }
+                }
+            }
+        }
+        7 => {
+            if let Some(steam_id) = game.steam_appid {
+                library::open_store_page(steam_id);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn popup(bounds: RectF, options: &[(usize, String, bool)]) -> i32 {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
@@ -369,9 +512,25 @@ fn dispatch(action: Action, bounds: RectF) {
         }
         Action::Settings => {
             let rows = [
-                (1, t("Gerenciar fontes…", "Manage Sources…", "Gérer les sources…"), false),
-                (2, t("Adicionar pasta…", "Add Folder…", "Ajouter un dossier…"), false),
-                (3, t("Buscar jogos instalados", "Scan for Installed Games", "Rechercher les jeux installés"), false),
+                (
+                    1,
+                    t("Gerenciar fontes…", "Manage Sources…", "Gérer les sources…"),
+                    false,
+                ),
+                (
+                    2,
+                    t("Adicionar pasta…", "Add Folder…", "Ajouter un dossier…"),
+                    false,
+                ),
+                (
+                    3,
+                    t(
+                        "Buscar jogos instalados",
+                        "Scan for Installed Games",
+                        "Rechercher les jeux installés",
+                    ),
+                    false,
+                ),
             ];
             let command = match popup(bounds, &rows) {
                 1 => Action::Page(Page::Sources),
@@ -458,47 +617,7 @@ fn dispatch(action: Action, bounds: RectF) {
             a.details = true;
             a.detail_scroll = 0.0;
         }
-        Action::GameMenu(id) => {
-            let favorite = state().prefs.favorites.contains(&id);
-            if let Some(game) = state().games.iter().find(|g| g.id == id).cloned() {
-                let label = if favorite {
-                    t(
-                        "Remover dos favoritos",
-                        "Remove from Favorites",
-                        "Retirer des favoris",
-                    )
-                } else {
-                    t(
-                        "Adicionar aos favoritos",
-                        "Add to Favorites",
-                        "Ajouter aux favoris",
-                    )
-                };
-                match popup(
-                    bounds,
-                    &[
-                        (1, t("Jogar", "Play", "Jouer"), false),
-                        (2, label, favorite),
-                        (
-                            3,
-                            t("Abrir pasta", "Open folder", "Ouvrir le dossier"),
-                            false,
-                        ),
-                        (
-                            4,
-                            t("Mostrar detalhes", "Show details", "Afficher la fiche"),
-                            false,
-                        ),
-                    ],
-                ) {
-                    1 => launch(&game),
-                    2 => self::favorite(&id),
-                    3 => show_folder(&game),
-                    4 => dispatch(Action::Select(id), bounds),
-                    _ => {}
-                }
-            }
-        }
+        Action::GameMenu(id) => game_menu(&id, bounds),
         Action::Favorite => {
             if let Some(game) = selected() {
                 favorite(&game.id);
@@ -593,6 +712,20 @@ fn keyboard(hwnd: HWND, key: u16) -> bool {
                 None => 0,
             };
             a.focused = Some(points[next].1.clone());
+            invalidate();
+        }
+        return true;
+    }
+    if key == VK_APPS.0 || (key == VK_F10.0 && app2d::key_down(VK_SHIFT.0)) {
+        let focused = state().focused.clone();
+        let card = state()
+            .points
+            .iter()
+            .find(|(_, action)| Some(action) == focused.as_ref())
+            .cloned();
+        if let Some((bounds, Action::Select(id) | Action::GameMenu(id) | Action::Resume(id))) = card
+        {
+            game_menu(&id, bounds);
             invalidate();
         }
         return true;
@@ -720,6 +853,18 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     }
                     dispatch(action, bounds);
                 }
+            }
+            WM_RBUTTONUP => {
+                let sc = app2d::sc();
+                let x = get_x_lparam(lp) as f32 / sc;
+                let y = get_y_lparam(lp) as f32 / sc;
+                if let Some((_, Action::Select(id) | Action::GameMenu(id) | Action::Resume(id))) =
+                    hit(x, y)
+                {
+                    game_menu(&id, rf(x, y, x, y));
+                    invalidate();
+                }
+                return LRESULT(0);
             }
             WM_MOUSEWHEEL => {
                 let p = app2d::screen_to_client(hwnd, lp);

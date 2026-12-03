@@ -8,6 +8,7 @@ mod ampliar;
 mod verde;
 mod ajudante;
 mod alertas;
+mod app_menu;
 mod apps;
 mod atalhos;
 mod bloqueio;

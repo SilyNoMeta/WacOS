@@ -854,21 +854,22 @@ fn close() {
     ui::frame_clock(st.wnd, WM_LP_FRAME, true);
 }
 fn launch(i: usize) {
-    let st = s();
-    if i >= st.all.len() {
-        return;
+    if let Some(app) = s().all.get(i).cloned() {
+        launch_app(&app);
     }
-    if st.all[i].proprio {
+}
+fn launch_app(app: &LApp) {
+    if app.proprio {
         // app nosso sem atalho: o exe direto
         unsafe {
-            ShellExecuteW(None, w!("open"), &HSTRING::from(st.all[i].parsing.as_str()), None, None, SW_SHOWNORMAL);
+            ShellExecuteW(None, w!("open"), &HSTRING::from(app.parsing.as_str()), None, None, SW_SHOWNORMAL);
         }
-        log!("launchpad: abrindo {}", st.all[i].name);
+        log!("launchpad: abrindo {}", app.name);
         close();
         return;
     }
-    let target = format!("shell:AppsFolder\\{}", st.all[i].parsing);
-    log!("launchpad: abrindo {}", st.all[i].name);
+    let target = format!("shell:AppsFolder\\{}", app.parsing);
+    log!("launchpad: abrindo {}", app.name);
     if shell::open_calculator(&target) || apps::launch_no_occlusion(&target, "", "") || apps::activate_packaged(&target, "") {
         close();
         return;
@@ -924,8 +925,7 @@ fn screen_pt(h: HWND, l: LPARAM) -> POINT {
     }
     sp
 }
-/// botão direito: num app, o menu do shell do Windows (no visual do Mac) com Ocultar/Alterar Ícone/Restaurar/Renomear;
-/// no fundo, Ocultar Apps do Sistema e Trazer de Volta
+/// Menu do aplicativo ou das opções da grade.
 fn right_click(h: HWND, l: LPARAM) {
     let st = s();
     if st.jiggle {
@@ -963,53 +963,48 @@ fn right_click(h: HWND, l: LPARAM) {
         paint();
         return;
     }
-    let i = st.view[hit as usize];
-    let (name, exe) = (st.all[i].name.clone(), exe_de(&st.all[i].parsing));
-    // ícone próprio (como o Obter Informações do Mac): escolher outro ou voltar ao original
-    let mut extra = vec![MItem::new(tr("Ocultar do Launchpad"), 2).icon(0xED1A), MItem::new(tr("Alterar Ícone…"), 3).icon(0xEB9F)];
-    if apps::has_custom_icon(&name, &exe) {
-        extra.push(MItem::new(tr("Restaurar Ícone Original"), 4).icon(0xE7A7));
+    let app = st.all[st.view[hit as usize]].clone();
+    let (name, exe, parsing) = (&app.name, exe_de(&app.parsing), &app.parsing);
+    let menu = crate::app_menu::AppMenu::new(parsing);
+    let mut items = vec![MItem::new(tr("Abrir"), 1).icon(0xE8E5)];
+    menu.append(&mut items, false);
+    items.push(MItem::sep());
+    items.push(MItem::new(tr("Ocultar do Launchpad"), 2).icon(0xED1A));
+    items.push(MItem::new(tr("Alterar Ícone…"), 3).icon(0xEB9F));
+    if apps::has_custom_icon(name, &exe) {
+        items.push(MItem::new(tr("Restaurar Ícone Original"), 4).icon(0xE7A7));
     }
-    extra.push(MItem::new(tr("Renomear…"), 5).icon(0xE8AC)); // pedido no Discord
-    // issue #556: fixar no Dock direto do Launchpad, sem abrir o app antes
-    let parsing = st.all[i].parsing.clone();
+    items.push(MItem::new(tr("Renomear…"), 5).icon(0xE8AC));
     let no_dock = apps::list().iter().any(|a| a.pinned && (a.id == format!("aumid:{}", parsing.to_lowercase()) || (!exe.is_empty() && a.exe.eq_ignore_ascii_case(&exe))));
     if !no_dock {
-        extra.push(MItem::new(tr("Manter no Dock"), 6).icon(0xE718));
+        items.push(MItem::new(tr("Manter no Dock"), 6).icon(0xE718));
     }
-    let path = format!("shell:AppsFolder\\{}", st.all[i].parsing);
-    ctxmenu::extra_next(extra);
-    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-    let res = ctxmenu::show(h, sp, "shell:AppsFolder", &[path], shift);
-    ctxmenu::extra_next(Vec::new());
-    log!("launchpad: menu de {name}{}", if res.chosen { " (comando escolhido)" } else { "" });
-    if res.chosen && res.extra == 0 {
-        close();
-        return;
-    }
-    match res.extra {
+    menu.append_management(&mut items);
+    let command = ctxmenu::show_items(h, sp, &items);
+    match command {
+        1 => launch_app(&app),
         2 => {
-            ocultar(&name);
+            ocultar(name);
             filter();
             paint();
         }
         3 => {
             close();
-            apps::choose_icon(&name, &exe);
+            apps::choose_icon(name, &exe);
         }
-        4 => apps::restore_icon(&name, &exe),
+        4 => apps::restore_icon(name, &exe),
         5 => {
             close();
-            apps::renomear(&name, &exe);
+            apps::renomear(name, &exe);
         }
         6 => {
-            let ok = apps::pin_apps_folder(&parsing, &name);
+            let ok = apps::pin_apps_folder(parsing, name);
             log!("launchpad: {name} {} no Dock", if ok { "fixado" } else { "não pôde ser fixado" });
             if ok {
                 dock::update();
             }
         }
-        _ => {}
+        _ => menu.dispatch(command, name, close),
     }
 }
 fn query_changed() {
@@ -1019,12 +1014,6 @@ fn query_changed() {
     paint();
 }
 unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, mut l: LPARAM) -> LRESULT {
-    if matches!(m, WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR) {
-        // o menu do shell do app precisa das mensagens do dono
-        if let Some(r) = ctxmenu::forward_owner_msg(m, wp, l) {
-            return r;
-        }
-    }
     let st = s();
     match m {
         WM_PAINT => {

@@ -3889,8 +3889,21 @@ fn open_row(rowi: i32, reveal: bool) {
         return;
     }
     let r = st.res[st.rows[rowi as usize].res as usize].clone();
+    if r.kind == Kind::Process {
+        row_actions(st.wnd, rowi);
+    } else {
+        open_result(r, reveal);
+    }
+}
+
+fn open_result(r: Res, reveal: bool) {
+    let st = s();
+    if r.kind == Kind::App && reveal {
+        close(false);
+        crate::app_menu::reveal(&r.target);
+        return;
+    }
     match r.kind {
-        Kind::Process => { row_actions(st.wnd, rowi); return; }
         Kind::Command => {
             st.query = r.target;
             st.sel_all = false;
@@ -4113,8 +4126,12 @@ fn rebuild_keep() {
 fn hide_app(rowi: i32) {
     let st = s();
     let name = st.res[st.rows[rowi as usize].res as usize].name.clone();
+    hide_named_app(&name);
+}
+
+fn hide_named_app(name: &str) {
     let mut hid = split_bar(&shell::setting("launchpad_ocultos", ""));
-    hid.push(name.clone());
+    hid.push(name.to_owned());
     shell::set_setting("launchpad_ocultos", &hid.join("|"));
     log!("spotlight: \"{name}\" tirado do painel Apps");
     rebuild_keep();
@@ -4187,8 +4204,7 @@ fn set_mode(m: i32) {
     mode_changed();
     refresh();
 }
-/// botão direito num resultado: o menu do shell do Windows (Abrir com, Enviar para...) no visual do Mac, com "Mostrar
-/// no Finder" e (painel Apps) "Ocultar do Launchpad" por cima
+/// O menu de arquivos mantém os verbos do Explorer. O de apps usa as ações do WacOS.
 fn row_menu(h: HWND, l: LPARAM, i: i32) {
     let st = s();
     st.sel = i;
@@ -4199,49 +4215,50 @@ fn row_menu(h: HWND, l: LPARAM, i: i32) {
         row_actions(h, i);
         return;
     }
-    let (folder, path);
-    if r.kind == Kind::App {
-        if r.target.contains(":\\") {
-            path = r.target.clone();
-            folder = path.rsplit_once('\\').map(|x| x.0.to_string()).unwrap_or_default();
-        } else {
-            // app da lista do Iniciar (Store ou atalho)
-            folder = "shell:AppsFolder".to_string();
-            path = format!("{folder}\\{}", r.target);
-        }
-    } else if (Kind::Doc..=Kind::Other).contains(&r.kind) && r.target.contains(":\\") {
-        path = r.target.clone();
-        let mut f = path.rsplit_once('\\').map(|x| x.0.to_string()).unwrap_or_else(|| path.clone());
-        if f.len() == 2 {
-            f.push('\\'); // C:
-        }
-        folder = f;
-    } else {
-        return; // conta, Google, ajustes: sem menu
-    }
     let mut sp = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
     unsafe {
         let _ = comum::windows::Win32::Graphics::Gdi::ClientToScreen(h, &mut sp);
     }
-    // "Mostrar no Finder" (abrir o local do arquivo), como no menu do Spotlight do Mac
-    let on_disk = path.contains(":\\");
-    let mut extra = Vec::new();
-    if on_disk {
-        extra.push(MItem::new(tr("Mostrar no Finder"), 1).shortcut("Ctrl+Enter").icon(0xE838));
+    if r.kind == Kind::App {
+        let menu = crate::app_menu::AppMenu::new(&r.target);
+        let mut items = vec![MItem::new(tr("Abrir"), 1).shortcut("Enter").icon(0xE8E5)];
+        menu.append(&mut items, true);
+        let pinned = apps::list().iter().any(|a| a.pinned && (a.id == format!("aumid:{}", r.target.to_lowercase()) || a.exe.eq_ignore_ascii_case(&r.target)));
+        if !pinned || st.mode == 1 {
+            items.push(MItem::sep());
+        }
+        if !pinned {
+            items.push(MItem::new(tr("Manter no Dock"), 3).icon(0xE718));
+        }
+        if st.mode == 1 {
+            items.push(MItem::new(tr("Ocultar do Launchpad"), 2).icon(0xED1A));
+        }
+        menu.append_management(&mut items);
+        match ctxmenu::show_items(h, sp, &items) {
+            1 => open_result(r, false),
+            2 => hide_named_app(&r.name),
+            3 => {
+                if apps::pin_apps_folder(&r.target, &r.name) {
+                    crate::dock::update();
+                }
+            }
+            command => menu.dispatch(command, &r.name, || close(false)),
+        }
+        return;
     }
-    if r.kind == Kind::App && st.mode == 1 {
-        extra.push(MItem::new(tr("Ocultar do Launchpad"), 2).icon(0xED1A)); // painel Apps
+    if !(Kind::Doc..=Kind::Other).contains(&r.kind) || !r.target.contains(":\\") {
+        return;
     }
-    if !extra.is_empty() {
-        ctxmenu::extra_next(extra);
+    let mut folder = r.target.rsplit_once('\\').map(|x| x.0.to_string()).unwrap_or_else(|| r.target.clone());
+    if folder.len() == 2 {
+        folder.push('\\');
     }
-    let shift = unsafe { comum::windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) } < 0;
-    let res = ctxmenu::show(h, sp, &folder, &[path.clone()], shift);
+    ctxmenu::extra_next(vec![MItem::new(tr("Mostrar no Finder"), 1).shortcut("Ctrl+Enter").icon(0xE838)]);
+    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+    let res = ctxmenu::show(h, sp, &folder, &[r.target.clone()], shift);
     ctxmenu::extra_next(Vec::new());
-    log!("spotlight: menu de {path}{}", if res.chosen { " (comando escolhido)" } else { "" });
     match res.extra {
-        1 => open_row(i, true),
-        2 => hide_app(i),
+        1 => open_result(r, true),
         _ if res.chosen => close(false),
         _ => {}
     }

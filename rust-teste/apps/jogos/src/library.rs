@@ -143,6 +143,10 @@ fn launch_exe(exe: &Path, install_dir: &Path) -> Result<(), String> {
         .map(|_| ()).map_err(|e| e.to_string())
 }
 
+pub fn open_store_page(id: u32) {
+    let _ = shell_open(OsStr::new(&format!("https://{STEAM_STORE}/app/{id}/")));
+}
+
 pub fn open_folder(game: &Game) -> Result<(), String> {
     shell_open(game.install_dir.as_os_str())
 }
