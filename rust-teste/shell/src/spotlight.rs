@@ -331,6 +331,7 @@ struct S {
     wnd: HWND,
     back: HWND,
     glass: bool,
+    fallback_tint: Option<u32>,
     open: bool,
     visible: bool,
     w: f32,
@@ -414,6 +415,7 @@ fn s() -> &'static mut S {
         wnd: HWND::default(),
         back: HWND::default(),
         glass: false,
+        fallback_tint: None,
         open: false,
         visible: false,
         w: 720.0,
@@ -2761,6 +2763,20 @@ pub fn paint() {
         ui::gpu_end(&mut st.s);
     }
     if st.foto.is_some() || !st.glass {
+        if st.foto.is_none() {
+            let packed = if golden_launchpad() || golden_search_glass() {
+                let tint = tahoe_tint();
+                u32::from_le_bytes([tint.r, tint.g, tint.b, tint.a].map(|v| (v * 255.0).round() as u8))
+            } else if ui::dark() {
+                0x4020_1E1E
+            } else {
+                0x40F6_F6F6
+            };
+            if st.fallback_tint != Some(packed) {
+                ui::acrylic(st.back, packed);
+                st.fallback_tint = Some(packed);
+            }
+        }
         return;
     }
     // o vidro acompanha: mesma altura, opacidade e escala
@@ -5010,7 +5026,9 @@ pub fn create(hi: HINSTANCE) -> bool {
             st.back = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("ShellSpotlightFundo"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, hi, None).unwrap_or_default();
             let corner = 2u32;
             let _ = DwmSetWindowAttribute(st.back, DWMWINDOWATTRIBUTE(33), &corner as *const _ as *const c_void, 4);
-            ui::acrylic(st.back, if ui::dark() { 0x4020_1E1E } else { 0x40F6_F6F6 });
+            let tint = if ui::dark() { 0x4020_1E1E } else { 0x40F6_F6F6 };
+            ui::acrylic(st.back, tint);
+            st.fallback_tint = Some(tint);
         } else {
             let corner = 1u32;
             let _ = DwmSetWindowAttribute(st.back, DWMWINDOWATTRIBUTE(33), &corner as *const _ as *const c_void, 4);
