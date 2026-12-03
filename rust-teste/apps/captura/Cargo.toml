@@ -12,3 +12,4 @@ path = "src/main.rs"
 
 [dependencies]
 comum = { package = "wacos-comum", path = "../../comum" }
+windows-core = "0.58"

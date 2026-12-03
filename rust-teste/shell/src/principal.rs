@@ -71,6 +71,7 @@ static SPOT_ATALHO: AtomicI32 = AtomicI32::new(0);
 static FULL_HOOK: AtomicBool = AtomicBool::new(true);
 static VOLUME_KEYS: AtomicBool = AtomicBool::new(true);
 static CAPTURA_EXE: AtomicBool = AtomicBool::new(false);
+static GRAVACAO_PULSO: AtomicU32 = AtomicU32::new(0);
 // PR #339: mapeamento do teclado ao estilo Mac (Alt e Ctrl esquerdos trocados, atalhos de Espaço)
 static SWAP_LEFT_MODS: AtomicBool = AtomicBool::new(false);
 static MAC_SPACE_KEYS: AtomicBool = AtomicBool::new(false);
@@ -1672,6 +1673,16 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         ilha::captura(w_.0 != 0);
         return LRESULT(0);
     }
+    if m == reg_msg("ShellGravacaoVideo") {
+        let flags = w_.0;
+        if flags & !7 == 0 && l.0 >= 0 {
+            let active = flags & 1 != 0;
+            GRAVACAO_PULSO.store(if active { GetTickCount().max(1) } else { 0 }, Ordering::Relaxed);
+            mesa::recording_presentation(active && flags & 4 != 0);
+            menubar::capture_status(flags, l.0);
+        }
+        return LRESULT(0);
+    }
     if m == reg_msg("ShellJanelaAbrir") {
         // WacOSWindow.dll: janela nova, escondida e pintada
         abrir::open(HWND(w_.0 as *mut _), HWND(l.0 as *mut _));
@@ -1847,6 +1858,12 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                     changed();
                 }
                 1 => {
+                    let pulse = GRAVACAO_PULSO.load(Ordering::Relaxed);
+                    if pulse != 0 && GetTickCount().wrapping_sub(pulse) > 3_000 {
+                        GRAVACAO_PULSO.store(0, Ordering::Relaxed);
+                        mesa::recording_presentation(false);
+                        menubar::capture_status(0, 0);
+                    }
                     {
                         // issue #335: a Economia de energia liga e desliga sem aviso nos ajustes: o vidro é refeito
                         static SEM_T: AtomicI32 = AtomicI32::new(-1);
@@ -2129,6 +2146,7 @@ pub fn rodar(args: &[String]) -> i32 {
         shell::set_msg_wnd(g_msg);
         apps::ours().push(g_msg);
         let _ = ChangeWindowMessageFilterEx(g_msg, RegisterWindowMessageW(w!("WacOSMenuVidro")), MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(g_msg, RegisterWindowMessageW(w!("ShellGravacaoVideo")), MSGFLT_ALLOW, None);
         atualizacao::start(g_msg);
         boot::progress(0.2);
         let ok = menubar::create(hi) && dock::create(hi) && launchpad::create(hi) && missioncontrol::create(hi) && central::create(hi) && spotlight::create(hi) && alertas::create(hi) && sobre::create(hi) && seletor::create(hi) && som::create(hi);

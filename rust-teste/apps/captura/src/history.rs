@@ -26,6 +26,33 @@ struct Capture {
     thumb: ThumbState,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Filter { All, Images, Videos, Gifs, Removed }
+
+impl Filter {
+    const ALL: [Self; 5] = [Self::All, Self::Images, Self::Videos, Self::Gifs, Self::Removed];
+
+    fn label(self) -> String {
+        match self {
+            Self::All => localized("Todas as capturas", "All Captures", "Toutes les captures"),
+            Self::Images => localized("Imagens PNG", "PNG Images", "Images PNG"),
+            Self::Videos => localized("Vídeos MP4", "MP4 Videos", "Vidéos MP4"),
+            Self::Gifs => localized("GIFs animados", "Animated GIFs", "GIF animés"),
+            Self::Removed => localized("Capturas removidas", "Removed Captures", "Captures retirées"),
+        }
+    }
+
+    fn includes(self, entry: &Capture, removed: bool) -> bool {
+        match self {
+            Self::Removed => removed,
+            Self::All => !removed,
+            Self::Images => !removed && !entry.video && !gif(&entry.path),
+            Self::Videos => !removed && entry.video,
+            Self::Gifs => !removed && gif(&entry.path),
+        }
+    }
+}
+
 enum ThumbState {
     New,
     Pending,
@@ -49,6 +76,7 @@ struct History {
     cached: std::ops::Range<usize>,
     refresh_requested: bool,
     dark: bool,
+    filter: Filter,
 }
 
 thread_local! {
@@ -57,6 +85,31 @@ thread_local! {
 
 fn index_path() -> Option<PathBuf> {
     ajustes::caminho_padrao().map(|settings| settings.with_file_name("captura-historico.txt"))
+}
+
+fn removed_path() -> Option<PathBuf> {
+    index_path().map(|path| path.with_file_name("captura-historico-removidos.txt"))
+}
+
+fn removed_entries() -> BTreeMap<String, bool> {
+    removed_path().and_then(|path| fs::read_to_string(path).ok()).map(|records| {
+        records.lines().filter_map(|line| {
+            let (flag, filename) = line.split_once('\t')?;
+            Some((filename.to_lowercase(), flag == "1"))
+        }).collect()
+    }).unwrap_or_default()
+}
+
+fn set_removed(path: &Path, removed: bool) -> std::io::Result<()> {
+    let target = removed_path().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    let filename = path.to_str().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    fs::create_dir_all(target.parent().unwrap())?;
+    OpenOptions::new().create(true).append(true).open(target)?
+        .write_all(format!("{}\t{}\n", u8::from(removed), filename).as_bytes())
+}
+
+fn gif(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
 }
 
 pub(super) fn remember(path: &Path) {
@@ -172,7 +225,7 @@ fn local_timestamp(ticks: u64) -> String {
     )
 }
 
-fn collect_captures() -> Vec<Capture> {
+fn collect_captures(filter: Filter) -> Vec<Capture> {
     let mut folders = Vec::new();
     for (kind, video) in [
         (CaptureKind::Screenshot, false),
@@ -198,7 +251,16 @@ fn collect_captures() -> Vec<Capture> {
             folders.push((folder, false, false));
         }
     }
-    collect_from(index_path().as_deref(), folders)
+    let removed = removed_entries();
+    let mut entries = collect_from(index_path().as_deref(), folders);
+    entries.retain(|entry| filter.includes(entry, removed.get(&entry.path.to_string_lossy().to_lowercase()).copied().unwrap_or(false)));
+    entries
+}
+
+pub(super) fn restore_latest() {
+    if let Some(entry) = collect_captures(Filter::All).into_iter().next() {
+        restore_preview(&entry.path, entry.video);
+    }
 }
 
 fn collect_from(index: Option<&Path>, folders: Vec<(PathBuf, bool, bool)>) -> Vec<Capture> {
@@ -230,9 +292,9 @@ fn collect_from(index: Option<&Path>, folders: Vec<(PathBuf, bool, bool)>) -> Ve
     if let Some(Ok(contents)) = index.map(fs::read_to_string) {
         for line in contents.lines() {
             let path = PathBuf::from(line);
-            if capture_name(&path, false) {
+            if capture_extension(&path, false) || gif(&path) {
                 add(path, false);
-            } else if capture_name(&path, true) {
+            } else if capture_extension(&path, true) {
                 add(path, true);
             }
         }
@@ -357,7 +419,7 @@ pub(super) fn show() {
         };
         let dark: i32 = i32::from(app2d::dark());
         let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(20), &dark as *const _ as _, 4);
-        let (list, jobs, images) = start_worker(collect_captures);
+        let (list, jobs, images) = start_worker(|| collect_captures(Filter::All));
         HISTORY.with(|state| {
             *state.borrow_mut() = Some(History {
                 hwnd,
@@ -372,6 +434,7 @@ pub(super) fn show() {
                 cached: 0..0,
                 refresh_requested: false,
                 dark: dark != 0,
+                filter: Filter::All,
             })
         });
         let _ = SetTimer(hwnd, TIMER, 45, None);
@@ -427,6 +490,12 @@ impl History {
         (col < columns && index < self.entries.len()).then_some(index)
     }
 
+    fn filter_hit(&self, x: i32, y: i32) -> bool {
+        let (scale, width, _, _, _) = self.layout();
+        let (x, y) = (x as f32 / scale, y as f32 / scale);
+        x >= width - PAD - 174.0 && x < width - PAD && (15.0..42.0).contains(&y)
+    }
+
     fn select(&mut self, index: usize) {
         if self.entries.is_empty() {
             return;
@@ -442,7 +511,8 @@ impl History {
     fn tick(&mut self) {
         use mpsc::TryRecvError;
         if std::mem::take(&mut self.refresh_requested) {
-            let (list, jobs, images) = start_worker(collect_captures);
+            let filter = self.filter;
+            let (list, jobs, images) = start_worker(move || collect_captures(filter));
             self.list = Some(list);
             self.jobs = jobs;
             self.images = images;
@@ -572,10 +642,14 @@ impl History {
             &brush,
             &title,
             &head,
-            rf(PAD, 7.0, width - PAD, HEADER - 4.0),
+            rf(PAD, 7.0, width - PAD - 192.0, HEADER - 4.0),
             ink,
             LEAD,
         );
+        let filter = rf(width - PAD - 174.0, 15.0, width - PAD, 42.0);
+        brush.SetColor(&card);
+        rt.FillRoundedRectangle(&rr(filter, 8.0, 8.0), &brush);
+        text(&rt, &brush, &format!("{}  ▾", self.filter.label()), &regular, filter, ink, DWRITE_TEXT_ALIGNMENT_CENTER);
         if self.entries.is_empty() {
             let message = if self.list.is_some() {
                 localized("Carregando…", "Loading…", "Chargement…")
@@ -669,7 +743,7 @@ impl History {
                 text(
                     &rt,
                     &brush,
-                    "PNG",
+                    if gif(&entry.path) { "GIF" } else { "PNG" },
                     &regular,
                     frame,
                     muted,
@@ -678,6 +752,8 @@ impl History {
             }
             let kind = if entry.video {
                 localized("Vídeo", "Video", "Vidéo")
+            } else if gif(&entry.path) {
+                "GIF".into()
             } else {
                 localized("Imagem", "Image", "Image")
             };
@@ -727,12 +803,97 @@ impl History {
     }
 }
 
+unsafe fn filters_menu(hwnd: HWND, point: POINT) {
+    let Some(filter) = HISTORY.with_borrow(|slot| slot.as_ref().map(|view| view.filter)) else { return };
+    let items = Filter::ALL.into_iter().enumerate().map(|(index, item)| {
+        ctxmenu::Item::new(item.label(), index as i32 + 1).checked(item == filter)
+    }).collect::<Vec<_>>();
+    if let Some(&next) = Filter::ALL.get(ctxmenu::show_items(hwnd, point, &items).wrapping_sub(1) as usize) {
+        HISTORY.with_borrow_mut(|slot| {
+            if let Some(view) = slot.as_mut().filter(|view| view.filter != next) {
+                view.filter = next;
+                view.selected = None;
+                view.refresh_requested = true;
+                view.set_scroll(0);
+            }
+        });
+    }
+}
+
+unsafe fn entry_menu(hwnd: HWND, point: POINT, row: Option<usize>) {
+    let Some((path, video, removed)) = HISTORY.with_borrow_mut(|slot| {
+        let view = slot.as_mut()?;
+        let index = row.or(view.selected)?;
+        view.select(index);
+        let entry = view.entries.get(index)?;
+        Some((entry.path.clone(), entry.video, view.filter == Filter::Removed))
+    }) else { return };
+    let animated = gif(&path);
+    let remove = if removed {
+        localized("Repor no histórico", "Restore to History", "Rétablir dans l’historique")
+    } else {
+        localized("Retirar do histórico", "Remove from History", "Retirer de l’historique")
+    };
+    let items = [
+        ctxmenu::Item::new(if animated { localized("Reproduzir GIF", "Play GIF", "Lire le GIF") } else { tr("Abrir") }, 1),
+        ctxmenu::Item::new(localized("Mostrar miniatura novamente", "Show Floating Thumbnail Again", "Afficher de nouveau la miniature"), 2),
+        ctxmenu::Item::new(localized("Fixar imagem na tela", "Pin Image on Screen", "Épingler l’image à l’écran"), 3).disabled(video || animated),
+        ctxmenu::Item::sep(),
+        ctxmenu::Item::new(remove, 4),
+    ];
+    match ctxmenu::show_items(hwnd, point, &items) {
+        1 => { close(); open_preview(&path.to_string_lossy(), video); }
+        2 => { close(); restore_preview(&path, video); }
+        3 => { close(); pinned_image::show(&path); }
+        4 => match set_removed(&path, !removed) {
+            Ok(()) => HISTORY.with_borrow_mut(|slot| {
+                if let Some(view) = slot.as_mut() {
+                    view.refresh_requested = true;
+                }
+            }),
+            Err(error) => recording_error(&error.to_string()),
+        },
+        _ => {}
+    }
+}
+
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if matches!(message, WM_LBUTTONUP | WM_CONTEXTMENU | WM_KEYDOWN) {
+        let mut point = POINT { x: get_x_lparam(lparam), y: get_y_lparam(lparam) };
+        let filter_click = message == WM_LBUTTONUP && HISTORY.with_borrow(|slot| {
+            slot.as_ref().is_some_and(|view| view.filter_hit(point.x, point.y))
+        });
+        if filter_click || message == WM_KEYDOWN && wparam.0 == b'F' as usize {
+            if !filter_click {
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+                point = POINT { x: client.right - 192 * dpi / 96, y: 42 * dpi / 96 };
+            }
+            let _ = ClientToScreen(hwnd, &mut point);
+            filters_menu(hwnd, point);
+            return LRESULT(0);
+        }
+        if message == WM_CONTEXTMENU {
+            if lparam.0 == -1 {
+                let mut bounds = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut bounds);
+                entry_menu(hwnd, POINT { x: bounds.left + 42, y: bounds.top + 84 }, None);
+            } else {
+                let mut client = point;
+                let _ = ScreenToClient(hwnd, &mut client);
+                if let Some(row) = HISTORY.with_borrow(|slot| slot.as_ref().and_then(|view| view.hit(client.x, client.y))) {
+                    entry_menu(hwnd, point, Some(row));
+                }
+            }
+            return LRESULT(0);
+        }
+    }
     match message {
         WM_CLOSE => {
             let _ = DestroyWindow(hwnd);

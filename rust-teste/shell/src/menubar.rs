@@ -1604,16 +1604,31 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         txt(rt, &t, &tf_n, rf(r - w_ + padd, 0.0, r, hh), &br);
         r -= w_;
     }
-    let gravando = s().st.gravando;
+    let (capture_flags, seconds) = recording_status();
+    let gravando = capture_flags & 1 != 0 || s().st.gravando;
     if gravando || shell::setting("barra_captura", "0") == "1" {
-        let bx = slot(16.0, Kind::Capture, 0, &mut r);
+        let time = (capture_flags & 1 != 0).then(|| {
+            if seconds >= 3600 { format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60) }
+            else { format!("{}:{:02}", seconds / 60, seconds % 60) }
+        });
+        let time_width = time.as_ref().map_or(0.0, |time| ui::text_width(&tf_n, time) + 7.0);
+        let bx = slot(16.0 + time_width, Kind::Capture, 0, &mut r);
         if gravando {
             let antes = br.GetColor();
-            let centro = pt((bx.left + bx.right) / 2.0, hh / 2.0);
+            let centro = pt(bx.left + 8.0, hh / 2.0);
             br.SetColor(&col(0.94, 0.19, 0.23, 1.0));
             rt.DrawEllipse(&ell(centro, 6.0, 6.0), &br, 1.3, None);
-            rt.FillEllipse(&ell(centro, 3.5, 3.5), &br);
+            if capture_flags & 2 != 0 {
+                for off in [-2.5, 0.5] {
+                    rt.FillRectangle(&rf(centro.x + off, centro.y - 3.0, centro.x + off + 2.0, centro.y + 3.0), &br);
+                }
+            } else {
+                rt.FillEllipse(&ell(centro, 3.5, 3.5), &br);
+            }
             br.SetColor(&antes);
+            if let Some(time) = time {
+                txt(rt, &time, &tf_n, rf(bx.left + 21.0, bx.top, bx.right, bx.bottom), &br);
+            }
         } else if !sym("camera.fill", bx, 14.0) {
             glyph(0xE722, bx);
         }
@@ -2411,7 +2426,32 @@ fn open_tray_drawer(hit: i32) {
     }
 }
 fn gravacao_ativa() -> bool {
-    find_window("WacOSIndicadorGravacao").is_some_and(|wnd| unsafe { IsWindowVisible(wnd).as_bool() })
+    recording_status().0 & 1 != 0
+        || find_window("WacOSIndicadorGravacao").is_some_and(|wnd| unsafe { IsWindowVisible(wnd).as_bool() })
+}
+
+static GRAVACAO: Global<(usize, usize, u32)> = Global::new((0, 0, 0));
+
+fn recording_status() -> (usize, usize) {
+    let (flags, seconds, last) = *GRAVACAO.get();
+    if unsafe { GetTickCount() }.wrapping_sub(last) <= 5_000 {
+        (flags, seconds)
+    } else {
+        (0, 0)
+    }
+}
+
+pub fn capture_status(flags: usize, duration: isize) {
+    let suppressed = capture_presentation();
+    *GRAVACAO.get() = (flags & 7, duration.max(0) as usize, unsafe { GetTickCount() });
+    if !suppressed && capture_presentation() {
+        crate::notificacoes::silence_banners();
+    }
+    render_all();
+}
+
+pub fn capture_presentation() -> bool {
+    recording_status().0 & 5 == 5
 }
 
 fn menu_captura(hit: i32) {
@@ -2425,6 +2465,13 @@ fn menu_captura(hit: i32) {
     };
     let mut itens = Vec::new();
     if gravando {
+        if recording_status().0 & 1 != 0 {
+            if recording_status().0 & 2 != 0 {
+                itens.push(it(&tr("Retomar gravação"), 9));
+            } else {
+                itens.push(it(&tr("Pausar gravação"), 13));
+            }
+        }
         itens.extend([it(&tr("Parar gravação"), 6), sep()]);
     }
     itens.extend([
@@ -2435,7 +2482,19 @@ fn menu_captura(hit: i32) {
         it(&tr("Gravar a tela inteira"), 4).disabled(gravando),
         it(&tr("Gravar uma região"), 5).disabled(gravando),
         sep(),
+        it(&tr("Outras capturas"), 0).sub(vec![
+            it(&tr("Captura com rolagem vertical"), 30),
+            it(&tr("Captura com rolagem horizontal"), 31),
+            it(&tr("Extrair texto de uma região"), 32),
+            it(&tr("Ler código QR de uma região"), 33),
+        ]),
         it(&tr("Histórico de capturas"), 7),
+        it(&tr("Restaurar última miniatura"), 34),
+        it(&tr("Imagens fixadas"), 0).sub(vec![
+            it(&tr("Desbloquear imagens fixadas"), 35),
+            it(&tr("Fechar imagens fixadas"), 36),
+        ]),
+        it(&tr("Atalhos de captura…"), 8),
         pasta("Pasta das capturas PNG", 10, capture_destination::png_destination().0 == 3),
         pasta("Pasta das gravações MP4", 20, shell::setting(capture_destination::VIDEO_FOLDER_SETTING, "").is_empty()),
     ]);
@@ -2448,6 +2507,16 @@ fn menu_captura(hit: i32) {
         5 => "--gravar-regiao",
         6 => "--parar-gravacao",
         7 => "--historico",
+        8 => "--raccourcis",
+        9 => "--retomar-gravacao",
+        13 => "--pause-gravacao",
+        30 => "--scroll-vertical",
+        31 => "--scroll-horizontal",
+        32 => "--extract-text",
+        33 => "--scan-qr",
+        34 => "--restore-thumbnail",
+        35 => "--unlock-pins",
+        36 => "--close-pins",
         10..=12 | 20..=22 => {
             let tipo = if op < 20 { CaptureKind::Screenshot } else { CaptureKind::Recording };
             if let Err(erro) = pasta_captura(tipo, op % 10) {

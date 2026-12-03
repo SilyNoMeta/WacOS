@@ -53,6 +53,7 @@ const WM_MS_SHN: u32 = WM_APP + 92;
 const WM_MS_ENDEDIT: u32 = WM_APP + 93;
 const WM_MS_REBUILD: u32 = WM_APP + 94;
 const WM_MS_WALLNOW: u32 = WM_APP + 95;
+const WM_MS_PRESENTATION: u32 = WM_APP + 96;
 const EXPLORER_EXIT: u32 = WM_USER + 436; // "Sair do Explorador" (Shell_TrayWnd)
 const MARGIN_R: f32 = 10.0;
 const MARGIN_T: f32 = 8.0;
@@ -244,6 +245,7 @@ fn s() -> &'static mut S {
     })
 }
 static STANDALONE: AtomicBool = AtomicBool::new(false);
+static RECORDING_PRESENTATION: AtomicBool = AtomicBool::new(false);
 static UWP_WANT: AtomicBool = AtomicBool::new(false);
 static UWP_PENDING: Mutex<String> = Mutex::new(String::new());
 static UWP_IDLE_SINCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1174,7 +1176,7 @@ fn label_box(it: &Item) -> RectF {
     rf(c.left + 3.0 * k, ib.bottom + LABEL_GAP * k, c.right - 3.0 * k, ib.bottom + (LABEL_GAP + s().m.label_h) * k)
 }
 fn hit_client(p: POINT) -> i32 {
-    if !icones_on() {
+    if !icones_on() || RECORDING_PRESENTATION.load(Ordering::Relaxed) {
         return -1;
     }
     let k = sc();
@@ -1225,7 +1227,7 @@ unsafe fn draw_icons(rt: &ID2D1RenderTarget) {
         }
     }
     let (Some(tf), Some(br)) = (st.tf.clone(), st.br.clone()) else { return };
-    if !icones_on() {
+    if !icones_on() || RECORDING_PRESENTATION.load(Ordering::Relaxed) {
         return; // "Ocultar Ícones da Mesa"
     }
     let k = sc();
@@ -1615,6 +1617,7 @@ fn refresh_live_labels() {
 // do Explorador fica escondida; a janela escondida leva a propriedade abaixo e só as marcadas voltam (ao sair do modo
 // animado, ao fechar a mesa e no vigia, se o Shell cair).
 const PROP_ICONES: PCWSTR = w!("WacOSEscondeuIcones");
+const PROP_PRESENTATION: PCWSTR = w!("WacOSApresentacaoIcones");
 fn for_each_explorer_icon_view(mut f: impl FnMut(HWND)) {
     unsafe {
         let me = GetCurrentProcessId();
@@ -1652,28 +1655,37 @@ fn icon_list(dv: HWND) -> Option<HWND> {
     unsafe { FindWindowExW(dv, None, w!("SysListView32"), None).ok().filter(|h| !h.0.is_null()) }
 }
 fn hide_explorer_icons() -> i32 {
+    hide_explorer_icons_for(PROP_ICONES)
+}
+
+fn hide_explorer_icons_for(property: PCWSTR) -> i32 {
     let mut n = 0;
     for_each_explorer_icon_view(|dv| unsafe {
         let Some(l) = icon_list(dv) else { return };
         if !IsWindowVisible(l).as_bool() {
             return;
         }
-        let _ = SetPropW(l, PROP_ICONES, HANDLE(1 as _));
-        let _ = ShowWindow(l, SW_HIDE);
-        n += 1;
+        if SetPropW(l, property, HANDLE(1 as _)).is_ok() {
+            let _ = ShowWindow(l, SW_HIDE);
+            n += 1;
+        }
     });
     n
 }
 /// também roda no vigia (outro processo): sem log
 fn restore_explorer_icons() -> i32 {
+    restore_explorer_icons_for(PROP_ICONES)
+}
+
+fn restore_explorer_icons_for(property: PCWSTR) -> i32 {
     let mut n = 0;
     for_each_explorer_icon_view(|dv| unsafe {
         for w_ in [Some(dv), icon_list(dv)].into_iter().flatten() {
             // dv: escondida pela build-60 (a DefView inteira)
-            if GetPropW(w_, PROP_ICONES).0.is_null() {
+            if GetPropW(w_, property).0.is_null() {
                 continue;
             }
-            let _ = RemovePropW(w_, PROP_ICONES);
+            let _ = RemovePropW(w_, property);
             let _ = ShowWindow(w_, SW_SHOWNA);
             n += 1;
         }
@@ -3347,6 +3359,11 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LR
             take_icons();
             return LRESULT(0);
         }
+        WM_MS_PRESENTATION => {
+            redraw();
+            if let Some(main) = primary() { let _ = UpdateWindow(main.h); }
+            return LRESULT(0);
+        }
         WM_MS_WALLNOW => {
             if desk_exists() {
                 log!("mesa: papel de parede escolhido no Ajustes; mostrando já");
@@ -3528,6 +3545,23 @@ pub fn wallpaper_now(path: &str) {
     *WALL_NOW.lock().unwrap() = path.into();
     post_ctl(WM_MS_WALLNOW);
 }
+pub fn recording_presentation(enabled: bool) {
+    let previous = RECORDING_PRESENTATION.swap(enabled, Ordering::Relaxed);
+    if enabled {
+        // Explorer can rebuild a desktop icon view while a recording is running.
+        hide_explorer_icons_for(PROP_PRESENTATION);
+    } else if previous {
+        restore_explorer_icons_for(PROP_PRESENTATION);
+    }
+    if enabled != previous {
+        let ctl = CTL.load(Ordering::Relaxed);
+        if ctl != 0 {
+            unsafe {
+                let _ = SendMessageTimeoutW(HWND(ctl as *mut _), WM_MS_PRESENTATION, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 120, None);
+            }
+        }
+    }
+}
 pub fn need_explorer(aumid: &str) {
     *UWP_PENDING.lock().unwrap() = aumid.into();
     if !UWP_WANT.swap(true, Ordering::Relaxed) {
@@ -3606,6 +3640,7 @@ pub fn no_explorer_on_exit() {
     s().no_explorer_on_exit = true;
 }
 pub fn stop(restart_explorer: bool) {
+    recording_presentation(false);
     let st = s();
     restore_explorer_icons(); // os ícones do Explorador escondidos pela mesa voltam (só os marcados por ela)
     let was = standalone() || (desk_exists() && explorer_progman().0.is_null());
@@ -3955,7 +3990,7 @@ pub fn watchdog(args: &[String]) -> bool {
                 }
                 mostra_barras(); // issue #37: sem barra de tarefas nenhuma
                 // os ícones da mesa do Explorador que o Shell escondeu (papel de parede animado) voltam
-                if restore_explorer_icons() > 0 {
+                if restore_explorer_icons() + restore_explorer_icons_for(PROP_PRESENTATION) > 0 {
                     vlog("ícones da mesa do Explorador devolvidos");
                 }
                 let (mut c, mut e, mut k, mut u) = Default::default();

@@ -139,6 +139,7 @@ name = "wacos-captura"
 version = "0.1.0"
 dependencies = [
  "wacos-comum",
+ "windows-core",
 ]
 
 [[package]]

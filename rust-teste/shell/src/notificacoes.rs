@@ -2568,7 +2568,9 @@ fn checar_avisos() {
         st.avisados.insert(k);
         log!("aviso: {} — {}", nt.app, nt.title);
         banner_show_note(nt);
-        shell::sound("notificacao");
+        if !crate::menubar::capture_presentation() {
+            shell::sound("notificacao");
+        }
     }
 }
 fn local_tm(secs: i64) -> SYSTEMTIME {
@@ -2576,6 +2578,9 @@ fn local_tm(secs: i64) -> SYSTEMTIME {
     ft_to_st((secs + 11_644_473_600) * 10_000_000)
 }
 fn banner_show_note(nt: Note) {
+    if crate::menubar::capture_presentation() {
+        return;
+    }
     let st = n();
     // jogo ou vídeo em tela cheia: sem banner (a notificação fica na Central)
     if crate::principal::nao_incomodar(Default::default()) {
@@ -2622,6 +2627,11 @@ fn banner_show_note(nt: Note) {
     }
     menubar::sound_changed(false);
     ui::frame_clock(st.bwnd, WM_NC_BFRAME, true);
+}
+
+pub fn silence_banners() {
+    n().bans.clear();
+    banner_hide();
 }
 fn banner_frame() {
     let st = n();
