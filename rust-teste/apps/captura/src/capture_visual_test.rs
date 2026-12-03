@@ -53,6 +53,7 @@ fn capture_surfaces_in_both_themes_with_scaled_geometry() {
             recording: None,
             exit_after_recording: false,
             thumb: None,
+            thumbnail_copies: None,
             foto: true,
         });
 

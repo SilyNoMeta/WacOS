@@ -11,6 +11,7 @@ mod history;
 mod capture_preferences;
 mod hotkey_ui;
 mod capture_chrome;
+mod clipboard;
 #[cfg(test)]
 mod capture_visual_test;
 mod hotkeys;
@@ -66,6 +67,7 @@ use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
 
 const WM_APP_KEY: u32 = WM_APP + 1;
+const WM_APP_THUMB_COPIED: u32 = WM_APP + 2;
 const T_COUNT: usize = 7;
 const T_RECORDING: usize = 8;
 const CAPTURE_WINDOW: i32 = 6;
@@ -352,10 +354,6 @@ fn draw_pointer(im: &mut Img, origin: POINT, c: HCURSOR, p: POINT) {
 fn wic() -> &'static IWICImagingFactory {
     &a().wic
 }
-fn encode_png(im: &Img, dpi: f32, st: &IStream) -> bool {
-    encode_capture(wic(), im, dpi, st, None).is_ok()
-}
-
 fn matte_white(channel: u8, alpha: u8) -> u8 {
     let alpha = u32::from(alpha);
     ((u32::from(channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8
@@ -427,75 +425,8 @@ fn save_image(im: &Img, dpi: f32, path: &str, quality: Option<u8>) -> bool {
     }
     ok
 }
-/// área de transferência: "PNG" (com transparência) e CF_DIB (sobre branco, para quem não lê PNG)
 fn to_clipboard(im: &Img, dpi: f32) -> bool {
-    unsafe {
-        let mut png = HGLOBAL::default();
-        if let Ok(ms) = CreateStreamOnHGlobal(HGLOBAL::default(), true) {
-            if encode_png(im, dpi, &ms) {
-                let mut stt = STATSTG::default();
-                let _ = ms.Stat(&mut stt, STATFLAG_NONAME);
-                if let Ok(src) = GetHGlobalFromStream(&ms) {
-                    let n = stt.cbSize as usize;
-                    if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, n) {
-                        std::ptr::copy_nonoverlapping(GlobalLock(src) as *const u8, GlobalLock(g) as *mut u8, n);
-                        let _ = GlobalUnlock(g);
-                        let _ = GlobalUnlock(src);
-                        png = g;
-                    }
-                }
-            }
-        }
-        let row = im.w as usize * 4;
-        let hdr = std::mem::size_of::<BITMAPINFOHEADER>();
-        let mut dib = HGLOBAL::default();
-        if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, hdr + row * im.h as usize) {
-            let p = GlobalLock(g) as *mut u8;
-            let ppm = (dpi / 0.0254).round() as i32;
-            let bh = BITMAPINFOHEADER { biSize: hdr as u32, biWidth: im.w, biHeight: im.h, biPlanes: 1, biBitCount: 32, biXPelsPerMeter: ppm, biYPelsPerMeter: ppm, ..Default::default() };
-            std::ptr::copy_nonoverlapping(&bh as *const _ as *const u8, p, hdr);
-            let d = std::slice::from_raw_parts_mut(p.add(hdr), row * im.h as usize);
-            for y in 0..im.h as usize {
-                // de baixo para cima
-                let s = &im.px[(im.h as usize - 1 - y) * row..][..row];
-                let o = &mut d[y * row..][..row];
-                for x in 0..im.w as usize {
-                    let al = if im.alpha { s[x * 4 + 3] as u32 } else { 255 };
-                    for k in 0..3 {
-                        o[x * 4 + k] = ((s[x * 4 + k] as u32 * al + 255 * (255 - al) + 127) / 255) as u8;
-                    }
-                    o[x * 4 + 3] = 255;
-                }
-            }
-            let _ = GlobalUnlock(g);
-            dib = g;
-        }
-        let mut ok = false;
-        for _ in 0..10 {
-            ok = OpenClipboard(a().msg).is_ok();
-            if ok {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        if ok {
-            let _ = EmptyClipboard();
-            if !dib.is_invalid() && SetClipboardData(8 /* CF_DIB */, HANDLE(dib.0)).is_ok() {
-                dib = HGLOBAL::default();
-            }
-            if !png.is_invalid() && SetClipboardData(RegisterClipboardFormatW(w!("PNG")), HANDLE(png.0)).is_ok() {
-                png = HGLOBAL::default();
-            }
-            let _ = CloseClipboard();
-        }
-        if !dib.is_invalid() {
-            let _ = GlobalFree(dib);
-        }
-        if !png.is_invalid() {
-            let _ = GlobalFree(png);
-        }
-        ok
-    }
+    clipboard::copy_image(wic(), im, dpi, a().msg)
 }
 
 // ---------------------------------------------------------------- janelas
@@ -1365,6 +1296,7 @@ struct App {
     recording: Option<ActiveRecording>,
     exit_after_recording: bool,
     thumb: Option<Box<Thumb>>,
+    thumbnail_copies: Option<clipboard::ThumbnailCopies>,
     foto: bool,
 }
 static A: Global<Option<App>> = Global::new(None);
@@ -3131,8 +3063,25 @@ fn thumb_menu(h: HWND) {
     thumb_action(h, id);
 }
 
+fn queue_thumbnail_copy(path: String) -> std::result::Result<(), String> {
+    if a().thumbnail_copies.is_none() {
+        let copies = clipboard::ThumbnailCopies::start(a().msg).map_err(|error| error.to_string())?;
+        a().thumbnail_copies = Some(copies);
+    }
+    if let Err(error) = a().thumbnail_copies.as_ref().unwrap().queue(path) {
+        a().thumbnail_copies = None;
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
+fn thumbnail_copy_error(path: &str, detail: &str) {
+    capture_error(&localized("Não foi possível copiar a captura.", "Couldn’t copy the screenshot.", "Impossible de copier la capture d’écran."), &format!("{path}\r\n{detail}"));
+}
+
 fn thumb_action(h: HWND, id: i32) {
-    let Some((path, retake, video)) = a().thumb.as_ref().map(|t| (t.path.clone(), t.retake, t.video)) else { return };
+    let Some(thumb) = a().thumb.as_ref().filter(|t| t.phase != 2) else { return };
+    let (path, retake, video) = (thumb.path.clone(), thumb.retake, thumb.video);
     match id {
         1 => {
             open_preview(&path, video);
@@ -3154,27 +3103,10 @@ fn thumb_action(h: HWND, id: i32) {
             }
             thumb_out();
         }
-        4 => {
-            let im = (|| unsafe {
-                let p = wz(&path);
-                let dec = wic().CreateDecoderFromFilename(pc(&p), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
-                let fr = dec.GetFrame(0).ok()?;
-                let cv = wic().CreateFormatConverter().ok()?;
-                cv.Initialize(&fr, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
-                let (mut wd, mut ht) = (0, 0);
-                cv.GetSize(&mut wd, &mut ht).ok()?;
-                let mut px = vec![0u8; (wd * ht * 4) as usize];
-                cv.CopyPixels(std::ptr::null(), wd * 4, &mut px).ok()?;
-                let (mut dx, mut dy) = (96.0, 96.0);
-                let _ = fr.GetResolution(&mut dx, &mut dy);
-                Some((Img { w: wd as i32, h: ht as i32, px, alpha: true }, dx as f32))
-            })();
-            if let Some((im, dpi)) = im {
-                if to_clipboard(&im, dpi) {
-                    avisa_shell(true);
-                }
-            }
-        }
+        4 => match queue_thumbnail_copy(path.clone()) {
+            Ok(()) => thumb_out(),
+            Err(error) => thumbnail_copy_error(&path, &error),
+        },
         5 => {
             // Move the original and its own Studio tracks in a single undoable Shell operation.
             let original = std::path::Path::new(&path);
@@ -3283,6 +3215,13 @@ extern "system" fn thumb_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT
             return DefWindowProcW(h, m, w_, l);
         }
         let t = a().thumb.as_mut().unwrap();
+        if t.phase == 2 {
+            match m {
+                WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
+                WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP => return LRESULT(0),
+                _ => {}
+            }
+        }
         match m {
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_TIMER => thumb_tick(),
@@ -3596,6 +3535,14 @@ extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
             }
             WM_APP_KEY => on_key(w_.0 as u16, l.0 != 0),
+            WM_APP_THUMB_COPIED => {
+                if let Some((path, result)) = a().thumbnail_copies.as_ref().and_then(|copies| copies.result()) {
+                    match result {
+                        Ok(()) => avisa_shell(true),
+                        Err(error) => thumbnail_copy_error(&path, &error.to_string()),
+                    }
+                }
+            }
             WM_TIMER if w_.0 == T_COUNT => tick_count(),
             WM_TIMER if w_.0 == T_RECORDING => tick_recording(),
             WM_DISPLAYCHANGE => {
@@ -3748,6 +3695,7 @@ fn main() {
         recording: None,
         exit_after_recording: false,
         thumb: None,
+        thumbnail_copies: None,
         foto: teste,
     });
     if let Some(p) = foto {
