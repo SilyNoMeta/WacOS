@@ -180,6 +180,7 @@
 { L"Limpar Tudo de ", L"Clear All from " },
 { L"Ajustes de Notificações…", L"Notification Settings…" },
 { L"Memória", L"Memory" },
+{ L"Escolha os indicadores que aparecem na barra de menus. Um traço indica que a leitura está indisponível. Clique em um indicador para abrir o Monitor de Atividade.", L"Choose which indicators appear in the menu bar. A dash means the reading is unavailable. Click an indicator to open Activity Monitor." },
 { L"Número de série", L"Serial number" },
 { L"Mais Informações…", L"More Info…" },
 { L"Certificação Regulatória", L"Regulatory Certification" },

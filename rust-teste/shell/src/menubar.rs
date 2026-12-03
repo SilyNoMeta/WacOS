@@ -102,6 +102,7 @@ enum Kind {
     Spot,
     Cc,
     Clock,
+    Desktop,
     Letra,
     More,
     Batt,
@@ -156,6 +157,8 @@ struct St {
     fs_revela: bool,
     revelada: bool,
     last_sig: String,
+    desktop_name: String,
+    desktop_number: usize,
     /// modo foto: largura e altura da barra (DIP)
     foto: Option<(f32, f32)>,
 }
@@ -194,6 +197,8 @@ fn s() -> &'static mut St {
         fs_revela: false,
         revelada: false,
         last_sig: String::new(),
+        desktop_name: String::new(),
+        desktop_number: 0,
         foto: None,
     })
 }
@@ -271,9 +276,9 @@ fn tray_id(t: &TrayIcon) -> String {
     format!("@{p}")
 }
 pub fn is_shown(t: &TrayIcon) -> bool {
-    if shell::setting("barra_icones_todos", "0") == "1" {
-        return true; // Central de Controle: "Sempre na barra de menus"
-    }
+    shell::setting("barra_icones_todos", "0") == "1" || is_pinned(t)
+}
+fn is_pinned(t: &TrayIcon) -> bool {
     let k = tray_key(t).to_lowercase();
     let id = tray_id(t).to_lowercase();
     shown().iter().any(|s| {
@@ -642,64 +647,130 @@ fn wifi_name() -> Option<String> {
 }
 /// o que a barra mostra do uso do sistema (bits: 1 CPU, 2 GPU, 4 memória, 8 disco)
 static USO_QUER: AtomicI32 = AtomicI32::new(0);
+#[derive(Default)]
 struct Uso {
-    ocioso0: u64,
-    total0: u64,
-    pdh: Option<(isize, isize)>,
-    pdh_tentou: bool,
+    cpu_anterior: Option<(u64, u64)>,
+    gpu: Option<ConsultaGpu>,
+    gpu_tentativa: Option<u32>,
     disco_at: u32,
 }
+
+struct ConsultaGpu {
+    consulta: isize,
+    contador: isize,
+}
+
+impl Drop for ConsultaGpu {
+    fn drop(&mut self) {
+        unsafe { PdhCloseQuery(self.consulta); }
+    }
+}
+
+impl ConsultaGpu {
+    unsafe fn abrir() -> Option<Self> {
+        let mut consulta = 0;
+        if PdhOpenQueryW(PCWSTR::null(), 0, &mut consulta) != 0 {
+            return None;
+        }
+        let mut gpu = Self { consulta, contador: 0 };
+        (PdhAddEnglishCounterW(consulta, w!("\\GPU Engine(*)\\Utilization Percentage"), 0, &mut gpu.contador) == 0).then_some(gpu)
+    }
+
+    unsafe fn ler(&self) -> Option<i32> {
+        if PdhCollectQueryData(self.consulta) != 0 {
+            return None;
+        }
+        let (mut bytes, mut n) = (0, 0);
+        if PdhGetFormattedCounterArrayW(self.contador, PDH_FMT_DOUBLE, &mut bytes, &mut n, None) != PDH_MORE_DATA || bytes == 0 {
+            return None;
+        }
+        // A PDH escreve as estruturas e os nomes UTF-16 no mesmo buffer alinhado.
+        let tamanho = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+        let mut itens = vec![PDH_FMT_COUNTERVALUE_ITEM_W::default(); (bytes as usize).div_ceil(tamanho)];
+        if PdhGetFormattedCounterArrayW(self.contador, PDH_FMT_DOUBLE, &mut bytes, &mut n, Some(itens.as_mut_ptr())) != 0 {
+            return None;
+        }
+        let amostras = itens.get(..n as usize)?.iter().filter_map(|item| {
+            let valor = &item.FmtValue;
+            if valor.CStatus != PDH_CSTATUS_VALID_DATA && valor.CStatus != PDH_CSTATUS_NEW_DATA {
+                return None;
+            }
+            if item.szName.is_null() {
+                return None;
+            }
+            Some((item.szName.to_string().ok()?, valor.Anonymous.doubleValue))
+        });
+        gpu_motor_mais_ocupado(amostras)
+    }
+}
+
+fn gpu_motor_mais_ocupado(amostras: impl IntoIterator<Item = (String, f64)>) -> Option<i32> {
+    let mut motores = HashMap::<String, f64>::new();
+    for (nome, uso) in amostras {
+        if !uso.is_finite() {
+            continue;
+        }
+        // Some os processos do mesmo motor físico. Entre motores e adaptadores, use o mais ocupado.
+        if let Some((_, motor)) = nome.split_once("_luid_") {
+            let motor = motor.split('#').next().unwrap_or(motor);
+            *motores.entry(motor.to_owned()).or_default() += uso.clamp(0.0, 100.0);
+        }
+    }
+    motores.into_values().reduce(f64::max).map(|p| p.round().clamp(0.0, 100.0) as i32)
+}
+
+#[cfg(test)]
+mod tests_uso {
+    use super::gpu_motor_mais_ocupado;
+
+    #[test]
+    fn gpu_usa_o_motor_mais_ocupado_entre_adaptadores() {
+        let amostras = [
+            ("pid_10_luid_0x00000000_0x00000001_phys_0_eng_0_engtype_3D", 21.3),
+            ("pid_20_luid_0x00000000_0x00000001_phys_0_eng_0_engtype_3D", 25.3),
+            ("pid_10_luid_0x00000000_0x00000001_phys_0_eng_1_engtype_Copy", 30.0),
+            ("pid_10_luid_0x00000000_0x00000002_phys_0_eng_0_engtype_3D", 40.0),
+        ];
+        assert_eq!(gpu_motor_mais_ocupado(amostras.map(|(nome, uso)| (nome.to_owned(), uso))), Some(47));
+    }
+}
+
 fn ler_uso(st: &mut Status, u: &mut Uso) {
     let q = USO_QUER.load(Ordering::Relaxed);
     unsafe {
+        st.cpu = -1;
         if q & 1 != 0 {
             // CPU: tempo ocupado entre duas leituras
             let (mut fi, mut fk, mut fu) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
             if GetSystemTimes(Some(&mut fi), Some(&mut fk), Some(&mut fu)).is_ok() {
                 let v = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
                 let (ocioso, total) = (v(fi), v(fk) + v(fu));
-                if u.total0 != 0 && total > u.total0 {
-                    st.cpu = (100.0 * (1.0 - (ocioso - u.ocioso0) as f64 / (total - u.total0) as f64)).round() as i32;
-                }
-                st.cpu = st.cpu.clamp(-1, 100);
-                u.ocioso0 = ocioso;
-                u.total0 = total;
-            }
-        } else {
-            st.cpu = -1;
-            u.total0 = 0;
-        }
-        if q & 2 != 0 {
-            // GPU: o contador "GPU Engine" do Windows (o do Gerenciador de Tarefas), motor 3D de todos os apps
-            if !u.pdh_tentou {
-                u.pdh_tentou = true;
-                let mut pq = 0isize;
-                let mut pcn = 0isize;
-                if PdhOpenQueryW(PCWSTR::null(), 0, &mut pq) == 0 && PdhAddEnglishCounterW(pq, w!("\\GPU Engine(*engtype_3D)\\Utilization Percentage"), 0, &mut pcn) == 0 {
-                    PdhCollectQueryData(pq);
-                    u.pdh = Some((pq, pcn));
-                }
-            } else if let Some((pq, pcn)) = u.pdh {
-                if PdhCollectQueryData(pq) == 0 {
-                    let (mut sz, mut n) = (0u32, 0u32);
-                    if PdhGetFormattedCounterArrayW(pcn, PDH_FMT_DOUBLE, &mut sz, &mut n, None) == PDH_MORE_DATA && sz > 0 {
-                        let mut buf = vec![0u8; sz as usize];
-                        let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-                        if PdhGetFormattedCounterArrayW(pcn, PDH_FMT_DOUBLE, &mut sz, &mut n, Some(items)) == 0 {
-                            let mut soma = 0.0;
-                            for i in 0..n as usize {
-                                let v = &(*items.add(i)).FmtValue;
-                                if v.CStatus == PDH_CSTATUS_VALID_DATA || v.CStatus == PDH_CSTATUS_NEW_DATA {
-                                    soma += v.Anonymous.doubleValue;
-                                }
-                            }
-                            st.gpu = (soma.round() as i32).clamp(0, 100);
+                if let Some((ocioso0, total0)) = u.cpu_anterior.replace((ocioso, total)) {
+                    if let (Some(delta_ocioso), Some(delta_total)) = (ocioso.checked_sub(ocioso0), total.checked_sub(total0)) {
+                        if delta_total > 0 && delta_ocioso <= delta_total {
+                            st.cpu = (100.0 * (delta_total - delta_ocioso) as f64 / delta_total as f64).round() as i32;
                         }
                     }
                 }
+            } else {
+                u.cpu_anterior = None;
             }
         } else {
-            st.gpu = -1;
+            u.cpu_anterior = None;
+        }
+        st.gpu = -1;
+        if q & 2 != 0 {
+            if u.gpu.is_none() {
+                let agora = GetTickCount();
+                if u.gpu_tentativa.is_none_or(|t| agora.wrapping_sub(t) >= 30000) {
+                    u.gpu_tentativa = Some(agora);
+                    u.gpu = ConsultaGpu::abrir();
+                }
+            }
+            st.gpu = u.gpu.as_ref().and_then(|gpu| gpu.ler()).unwrap_or(-1);
+        } else {
+            u.gpu = None;
+            u.gpu_tentativa = None;
         }
         // memória: a carga que o Windows informa
         st.ram = if q & 4 != 0 {
@@ -853,9 +924,12 @@ const WM_BARSTATUS: u32 = WM_APP + 42;
 static ST_LIDO: Mutex<Option<Status>> = Mutex::new(None);
 static PEDIDO: AtomicIsize = AtomicIsize::new(0);
 fn pede_status() {
+    // Os ajustes só são lidos na thread da interface.
+    let b = |k: &str, v: i32| if shell::setting(k, "0") == "1" { v } else { 0 };
+    USO_QUER.store(b("barra_cpu", 1) | b("barra_gpu", 2) | b("barra_memoria", 4) | b("barra_disco", 8), Ordering::Relaxed);
     if shell::foto() {
         // a foto lê na hora (sem a thread)
-        let mut l = Leitor { wifi_at: 0, audio_at: 0, bt_at: 0, vol: None, uso: Uso { ocioso0: 0, total0: 0, pdh: None, pdh_tentou: false, disco_at: 0 } };
+        let mut l = Leitor { wifi_at: 0, audio_at: 0, bt_at: 0, vol: None, uso: Uso::default() };
         let mut st = Status { cpu: -1, gpu: -1, ram: -1, disk: -1, ..Default::default() };
         ler_status(&mut st, &mut l);
         *ST_LIDO.lock().unwrap() = Some(st);
@@ -868,7 +942,7 @@ fn pede_status() {
         let bar = s().bar.0 as isize;
         std::thread::spawn(move || {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let mut l = Leitor { wifi_at: 0, audio_at: 0, bt_at: 0, vol: None, uso: Uso { ocioso0: 0, total0: 0, pdh: None, pdh_tentou: false, disco_at: 0 } };
+            let mut l = Leitor { wifi_at: 0, audio_at: 0, bt_at: 0, vol: None, uso: Uso::default() };
             let mut st = Status { cpu: -1, gpu: -1, ram: -1, disk: -1, ..Default::default() };
             let ev = HANDLE(PEDIDO.load(Ordering::Relaxed) as *mut c_void);
             while WaitForSingleObject(ev, INFINITE) == WAIT_OBJECT_0 {
@@ -885,9 +959,6 @@ fn pede_status() {
             }
         });
     });
-    // issue #44: o que ler do uso do sistema (os ajustes só são lidos aqui, na thread da interface)
-    let b = |k: &str, v: i32| if shell::setting(k, "0") == "1" { v } else { 0 };
-    USO_QUER.store(b("barra_cpu", 1) | b("barra_gpu", 2) | b("barra_memoria", 4) | b("barra_disco", 8), Ordering::Relaxed);
     unsafe {
         let _ = SetEvent(HANDLE(PEDIDO.load(Ordering::Relaxed) as *mut c_void));
     }
@@ -1707,23 +1778,46 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     if baterias.is_empty() && show_bt {
         draw_bluetooth(&mut r);
     }
-    // issue #44: uso do sistema, como os apps de monitor do Mac (o nome pequeno em cima e a porcentagem embaixo)
-    {
-        let usos = [("barra_cpu", "CPU", st.cpu), ("barra_gpu", "GPU", st.gpu), ("barra_memoria", "MEM", st.ram), ("barra_disco", "SSD", st.disk)];
-        let n = usos.iter().filter(|u| shell::setting(u.0, "0") == "1").count();
-        if n > 0 {
-            let tf_nome = ui::format(7.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
-            let tf_valor = ui::format(10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
-            let (cw, gap) = (30.0f32, 4.0f32);
-            let bx = slot(n as f32 * cw + (n - 1) as f32 * gap, Kind::Stats, 0, &mut r);
-            let (mut ux, cy) = (bx.left, hh / 2.0);
-            for u in usos.iter().filter(|u| shell::setting(u.0, "0") == "1") {
-                let val = if u.2 < 0 { "–".to_string() } else { format!("{}%", u.2) };
-                txt(rt, &tr(u.1), &tf_nome, rf(ux - 4.0, cy - 10.5, ux + cw + 4.0, cy), &br);
-                txt(rt, &val, &tf_valor, rf(ux - 4.0, cy - 2.5, ux + cw + 4.0, cy + 11.0), &br);
-                ux += cw + gap;
-            }
+    // Cada indicador tem sua própria área de clique e largura estável de 0% a 100%.
+    let usos = [("barra_cpu", "CPU", st.cpu), ("barra_gpu", "GPU", st.gpu), ("barra_memoria", "RAM", st.ram), ("barra_disco", "Disco", st.disk)];
+    let mut ativos = usos.iter().rev().filter(|u| shell::setting(u.0, "0") == "1").peekable();
+    if ativos.peek().is_some() {
+        let tf_nome = ui::format(8.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+        let tf_valor = ui::format(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+        let largura_valor = ui::text_width(&tf_valor, "100%") + 2.0;
+        let cy = hh / 2.0;
+        for (_, nome, uso) in ativos {
+            let nome = tr(nome);
+            let largura = largura_valor.max(ui::text_width(&tf_nome, &nome) + 2.0);
+            let bx = slot_in(largura, Kind::Stats, 0, &mut r, 2.0);
+            let valor = if *uso < 0 { "—".to_string() } else { format!("{uso}%") };
+            txt(rt, &nome, &tf_nome, rf(bx.left, cy - 11.0, bx.right, cy), &br);
+            txt(rt, &valor, &tf_valor, rf(bx.left, cy - 2.0, bx.right, cy + 11.0), &br);
         }
+    }
+    let mut name = s().desktop_name.clone();
+    let name_width = (r - lim_d.max(left_end + 8.0) - 2.0 * padd).clamp(0.0, 144.0).floor();
+    if !name.is_empty() && name_width >= 18.0 {
+        let mut width = ui::text_width(&tf_n, &name).ceil();
+        if width > name_width && name_width < 64.0 {
+            name = format!("{}{}", tr("Mesa "), s().desktop_number);
+            width = ui::text_width(&tf_n, &name).ceil();
+            if width > name_width {
+                name = s().desktop_number.to_string();
+                width = ui::text_width(&tf_n, &name).ceil();
+            }
+        } else if width > name_width {
+            while let Some((end, _)) = name.char_indices().next_back() {
+                name.truncate(end);
+                width = ui::text_width(&tf_n, &format!("{name}…")).ceil();
+                if width <= name_width {
+                    break;
+                }
+            }
+            name.push('…');
+        }
+        let bx = slot(width.min(name_width), Kind::Desktop, 0, &mut r);
+        txt(rt, &name, &tf_n, bx, &br);
     }
     let px = (17.0 * sc).round() as u32;
     let icons = tray::icons();
@@ -2139,6 +2233,9 @@ fn run(id: i32, app: Option<&mut App>) {
     }
 }
 fn show_at(hit: i32, items: &[Item]) -> i32 {
+    with_menu_at(hit, |owner, p| ctxmenu::show_items(owner, p, items))
+}
+fn with_menu_at<T>(hit: i32, show: impl FnOnce(HWND, POINT) -> T) -> T {
     s().open = hit;
     s().open_bar = cur();
     render();
@@ -2162,7 +2259,7 @@ fn show_at(hit: i32, items: &[Item]) -> i32 {
         let _ = ShowWindow(s().owner, SW_SHOWNA); // escondida fora do menu: visível, recebia o foco ao minimizar a janela da frente (#199)
         let _ = SetForegroundWindow(s().owner); // o menu fecha se a janela dona não estiver na frente
     }
-    let id = ctxmenu::show_items(s().owner, p, items);
+    let result = show(s().owner, p);
     unsafe {
         let _ = ShowWindow(s().owner, SW_HIDE);
     }
@@ -2177,7 +2274,57 @@ fn show_at(hit: i32, items: &[Item]) -> i32 {
             let _ = SetForegroundWindow(s().fg);
         }
     }
-    id
+    result
+}
+
+fn tray_available(t: &TrayIcon) -> bool {
+    !t.hidden && !t.icon.0.is_null() && !tray::is_privacy(t) && unsafe { IsWindow(t.hwnd).as_bool() }
+}
+
+fn tray_menu_item(t: &TrayIcon, id: i32) -> Item {
+    let name = tray_key(t);
+    let mut item = it(&if name.is_empty() { tr("(sem nome)") } else { name }, id);
+    item.img = 32;
+    item.img_px = crate::barraicones::resolve(t, 32, ui::dark() && !liquid::leopard(), true);
+    item
+}
+
+fn tray_current_row(original: &TrayIcon, icons: &[TrayIcon]) -> Option<usize> {
+    icons.iter().position(|t| t.hwnd == original.hwnd && t.uid == original.uid && t.guid == original.guid && tray_available(t))
+}
+
+fn over_menu_bar(p: POINT) -> bool {
+    std::iter::once(s().bar).chain(s().extras.clone()).any(|bar| unsafe {
+        let mut r = RECT::default();
+        IsWindowVisible(bar).as_bool() && GetWindowRect(bar, &mut r).is_ok() && PtInRect(&r, p).as_bool()
+    })
+}
+
+fn open_tray_drawer(hit: i32) {
+    use ctxmenu::PointerSelection::{Activate, Context, Drop};
+    let displayed: Vec<i32> = bs().hits.iter().filter(|h| h.kind == Kind::Tray).map(|h| h.index).collect();
+    let rows: Vec<TrayIcon> = tray::icons().into_iter().enumerate()
+        .filter(|(i, t)| !displayed.contains(&(*i as i32)) && tray_available(t))
+        .map(|(_, t)| t).collect();
+    if rows.is_empty() {
+        return;
+    }
+    let items: Vec<_> = rows.iter().enumerate().map(|(i, t)| tray_menu_item(t, i as i32 + 1)).collect();
+    let Some(selection) = with_menu_at(hit, |owner, p| ctxmenu::show_draggable_items(owner, p, &items)) else { return };
+    let id = match selection {
+        Activate(id, _) | Context(id, _) | Drop(id, _) => id,
+    };
+    let icons = tray::icons();
+    let Some(index) = rows.get((id - 1) as usize).and_then(|row| tray_current_row(row, &icons)) else { return };
+    match selection {
+        Activate(_, p) => tray::click(index, WM_LBUTTONUP, p),
+        Context(_, p) => tray::click(index, WM_RBUTTONUP, p),
+        Drop(_, p) if over_menu_bar(p) && !is_pinned(&icons[index]) => {
+            set_shown(&icons[index], true);
+            render_all();
+        }
+        Drop(_, _) => {}
+    }
 }
 fn click(p: Ponto, right: bool) {
     let achado = bs().hits.iter().position(|h| p.x >= h.r.left && p.x < h.r.right);
@@ -2260,7 +2407,8 @@ fn click(p: Ponto, right: bool) {
             }
         },
         Kind::Tray => tray::click(h.index as usize, if right { WM_RBUTTONUP } else { WM_LBUTTONUP }, spt),
-        Kind::Cc | Kind::More if h.kind == Kind::More || right => {
+        Kind::More if !right => open_tray_drawer(hit),
+        Kind::Cc | Kind::More if right => {
             // lista dos ícones guardados: abrir, menu do app, mostrar na barra (botão direito da Central também)
             let icons = tray::icons();
             let mut items = Vec::new();
@@ -2269,17 +2417,10 @@ fn click(p: Ponto, right: bool) {
             let na_barra: Vec<i32> = bs().hits.iter().filter(|x| x.kind == Kind::Tray).map(|x| x.index).collect();
             let mut da_barra = Vec::new();
             for (i, t) in icons.iter().enumerate() {
-                if t.hidden || t.icon.0.is_null() || tray::is_privacy(t) {
+                if !tray_available(t) {
                     continue;
                 }
-                let mut name = tray_key(t);
-                if name.is_empty() {
-                    name = tr("(sem nome)");
-                }
-                let mut item = it(&name, 0);
-                // o ícone do app na linha; os de uma cor só saem na cor do texto do menu
-                item.img = 32;
-                item.img_px = crate::barraicones::resolve(t, 32, ui::dark() && !liquid::leopard(), true);
+                let mut item = tray_menu_item(t, 0);
                 let i = i as i32;
                 // PR #358: também o ícone estilizado, um ícone próprio e voltar ao padrão
                 let (embutido, estilizado, restaurar) = crate::barraicones::menu_flags(t);
@@ -2309,19 +2450,21 @@ fn click(p: Ponto, right: bool) {
             let id = show_at(hit, &items);
             if id >= 1000 {
                 let (i, op) = (((id - 1000) / 8) as usize, (id - 1000) % 8);
-                if let Some(t) = tray::icons().get(i).cloned() {
+                let current = tray::icons();
+                if let Some(i) = icons.get(i).and_then(|t| tray_current_row(t, &current)) {
+                    let t = &current[i];
                     match op {
-                        2 => set_shown(&t, !is_shown(&t)),
-                        3 => crate::barraicones::toggle_stylized(&t),
+                        2 => set_shown(t, !is_shown(t)),
+                        3 => crate::barraicones::toggle_stylized(t),
                         4 => {
-                            let mut name = tray_key(&t);
+                            let mut name = tray_key(t);
                             if name.is_empty() {
                                 name = tr("(sem nome)");
                             }
-                            crate::barraicones::choose(&name, &crate::barraicones::file_key(&t));
+                            crate::barraicones::choose(&name, &crate::barraicones::file_key(t));
                         }
-                        5 => crate::barraicones::restore(&t),
-                        6 => encerra_bandeja(&t),
+                        5 => crate::barraicones::restore(t),
+                        6 => encerra_bandeja(t),
                         _ => tray::click(i, if op == 1 { WM_RBUTTONUP } else { WM_LBUTTONUP }, spt),
                     }
                 }
@@ -2406,6 +2549,19 @@ fn click(p: Ponto, right: bool) {
             render();
         },
         Kind::Letra => ilha::letra_toggle(), // #342: liga/desliga a letra (na ilha e aqui em cima)
+        Kind::Desktop => {
+            if let Some(list) = crate::mesas::list() {
+                let items: Vec<Item> = list.desktops.iter().enumerate()
+                    .map(|(i, desk)| it(&desk.name, i as i32 + 1).checked(desk.id == list.current))
+                    .collect();
+                let selected = show_at(hit, &items);
+                if let Some(desk) = selected.checked_sub(1).and_then(|i| list.desktops.get(i as usize)) {
+                    crate::mesas::switch_to(desk.id);
+                    refresh_desktop();
+                    render_if_changed();
+                }
+            }
+        }
         Kind::Clock => {
             if !right {
                 notificacoes::toggle(); // clique: Central de Notificações; botão direito: data e ajustes
@@ -2440,6 +2596,16 @@ pub fn render_all() {
     render();
     s().cur = keep;
 }
+fn refresh_desktop() {
+    let current = if shell::setting("barra_mesa", "1") != "0" {
+        crate::mesas::list()
+            .and_then(|list| list.desktops.into_iter().enumerate().find(|(_, desk)| desk.id == list.current))
+            .map(|(index, desk)| (desk.name, index + 1))
+    } else {
+        None
+    };
+    (s().desktop_name, s().desktop_number) = current.unwrap_or_default();
+}
 /// redesenha só quando algo visível mudou
 fn render_if_changed() {
     let st = &s().st;
@@ -2461,6 +2627,7 @@ fn render_if_changed() {
         }
     }
     sig += &format!("|{}-{}", s().vao_e, s().vao_d);
+    sig += &format!("|{}:{}", s().desktop_number, s().desktop_name);
     if sig == s().last_sig {
         return;
     }
@@ -2767,6 +2934,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             }
             refresh_status();
             assenta();
+            refresh_desktop();
             update();
             sync_vidro(s().bar);
             for b in s().extras.clone() {
@@ -3206,6 +3374,7 @@ pub fn create(hi: HINSTANCE) -> bool {
         bar_glass(bar);
         formats();
         refresh_status();
+        refresh_desktop();
         let _ = ShowWindow(bar, SW_SHOWNOACTIVATE);
         SetTimer(bar, 1, 1000, None);
     }

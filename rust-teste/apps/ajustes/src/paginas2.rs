@@ -446,10 +446,17 @@ pub fn central_controle() -> Page {
     // PR #358: os ícones mínimos embutidos (por app compatível) e o filtro cinza dos originais
     let tray_style = with_icon(popup("Estilo dos ícones da barra de menus", &["Original", "Minimal"], || if setting("barra_icone_estilo", "minimal") == "original" { 0 } else { 1 }, |i| set_setting("barra_icone_estilo", if i == 0 { "original" } else { "minimal" })), 0xE790, C_GRAY);
     let tray_gray = with_icon(toggle("Filtro em tons de cinza para ícones originais", || setting("barra_icone_cinza", "1") != "0", |v| set_setting("barra_icone_cinza", if v { "1" } else { "0" }), "Aplica um filtro monocromático aos ícones originais na barra de menus. O estilo Minimal usa ícones macOS integrados apenas para aplicativos compatíveis."), 0xE771, C_GRAY);
-    p.groups.push(g(vec![tray, tray_style, tray_gray, bar_glass], "Barra de Menus", "Ícones que os aplicativos põem na área de notificação do Windows."));
+    p.groups.push(g(vec![tray, tray_style, tray_gray, bar_glass], "Barra de Menus", "Abra o menu » e arraste um ícone para a barra de menus para fixá-lo. Para gerenciar os ícones, clique com o botão direito na Central de Controle."));
+    let desktop = with_icon(toggle("Mostrar a área de trabalho virtual", not0("barra_mesa", "1"), flag_set("barra_mesa"), "Mostra o nome da área de trabalho virtual atual na barra de menus. Clique no nome para trocar de área."), 0xE7C4, C_BLUE);
+    p.groups.push(g(vec![desktop], "Áreas de trabalho virtuais", ""));
     // issue #44: uso do sistema na barra (como o Stats e o iStat Menus no Mac)
     let uso = |rotulo: &str, chave: &'static str, icone: u16| with_icon(toggle(rotulo, is1(chave, "0"), flag_set(chave), ""), icone, C_GRAY);
-    p.groups.push(g(vec![uso("CPU", "barra_cpu", 0xE950), uso("GPU", "barra_gpu", 0xE7F4), uso("Memória", "barra_memoria", 0xE964), uso("Disco", "barra_disco", 0xEDA2)], "Uso do Sistema", "Mostra o uso em porcentagem na barra de menus, atualizado a cada segundo. O disco é o espaço ocupado no disco do Windows. Clique para abrir o Monitor de Atividade."));
+    p.groups.push(g(vec![
+        uso("CPU", "barra_cpu", 0xE950),
+        uso("GPU", "barra_gpu", 0xE7F4),
+        uso("RAM", "barra_memoria", 0xE964),
+        uso("Disco", "barra_disco", 0xEDA2),
+    ], "Uso do Sistema", "Escolha os indicadores que aparecem na barra de menus. Um traço indica que a leitura está indisponível. Clique em um indicador para abrir o Monitor de Atividade."));
     let clock = with_icon(popup("Relógio", &["Dia, data e hora", "Só a hora"], || (setting("relogio_curto", "0") == "1") as i32, |i| set_setting("relogio_curto", if i == 1 { "1" } else { "0" })), 0xE787, C_GRAY);
     // issue #43: 24 horas ou 12 horas (AM/PM); Automático segue o formato de hora do Windows
     let formato = with_icon(popup("Formato da hora", &["Automático", "24 horas", "12 horas (AM/PM)"], || match setting("relogio_formato", "auto").as_str() {

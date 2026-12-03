@@ -30,7 +30,7 @@ use windows::Win32::System::Threading::{GetCurrentThreadId, INFINITE};
 use windows::Win32::System::WinRT::Composition::*;
 use windows::Win32::System::WinRT::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
@@ -962,6 +962,31 @@ struct Session {
     pend_item: i32,
     /// início do show (medição)
     t_show: u32,
+    draggable: bool,
+    press: Option<PointerPress>,
+    pointer_result: Option<PointerSelection>,
+}
+#[derive(Clone, Copy)]
+struct PointerPress {
+    hwnd: HWND,
+    id: i32,
+    start: POINT,
+    dragging: bool,
+}
+impl PointerPress {
+    fn update(&mut self, p: POINT) {
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
+        self.dragging |= unsafe {
+            (p.x - self.start.x).abs() >= GetSystemMetricsForDpi(SM_CXDRAG, dpi).max(1)
+                || (p.y - self.start.y).abs() >= GetSystemMetricsForDpi(SM_CYDRAG, dpi).max(1)
+        };
+    }
+}
+
+pub enum PointerSelection {
+    Activate(i32, POINT),
+    Context(i32, POINT),
+    Drop(i32, POINT),
 }
 static SES: Global<Option<Session>> = Global::new(None);
 fn ses() -> Option<&'static mut Session> {
@@ -2076,6 +2101,70 @@ unsafe extern "system" fn popup_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> 
         return LRESULT(0);
     }
     let li = find_level(h);
+    if li == 0 && ses().is_some_and(|s| s.draggable) {
+        let s = ses().unwrap();
+        let point = || {
+            let mut p = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
+            let _ = ClientToScreen(h, &mut p);
+            p
+        };
+        let row = |s: &Session, p: POINT| {
+            let level = &s.levels[0];
+            let item = level.items().get(hit_item(level, p) as usize)?;
+            (item.cmd != 0 && selectable(item)).then_some(item.cmd as i32)
+        };
+        match m {
+            WM_LBUTTONDOWN => {
+                let p = point();
+                if let Some(id) = row(s, p) {
+                    s.press = Some(PointerPress { hwnd: h, id, start: p, dragging: false });
+                    SetCapture(h);
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE if s.press.is_some() => {
+                let press = s.press.as_mut().unwrap();
+                press.update(point());
+                if press.dragging {
+                    SetCursor(LoadCursorW(None, IDC_SIZEALL).unwrap_or_default());
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                if let Some(mut press) = s.press.take() {
+                    let p = point();
+                    press.update(p);
+                    s.pointer_result = if press.dragging {
+                        Some(PointerSelection::Drop(press.id, p))
+                    } else if row(s, p) == Some(press.id) {
+                        Some(PointerSelection::Activate(press.id, p))
+                    } else {
+                        None
+                    };
+                    s.done = press.dragging || s.pointer_result.is_some();
+                    if GetCapture() == press.hwnd {
+                        let _ = ReleaseCapture();
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_RBUTTONUP => {
+                let p = point();
+                if s.press.is_none() {
+                    if let Some(id) = row(s, p) {
+                        s.pointer_result = Some(PointerSelection::Context(id, p));
+                        s.done = true;
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE if s.press.is_some() => {
+                s.done = true;
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
     match m {
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -2143,11 +2232,14 @@ fn is_dark_mode() -> bool {
 }
 /// mostra o menu e devolve o item escolhido (ou None). Laço modal próprio, como o TrackPopupMenu.
 fn run_menu(owner: HWND, items: &mut Vec<MItem>, p: POINT, t_show: u32) -> Option<MItem> {
+    run_menu_with_pointer(owner, items, p, t_show, false).0
+}
+fn run_menu_with_pointer(owner: HWND, items: &mut Vec<MItem>, p: POINT, t_show: u32, draggable: bool) -> (Option<MItem>, Option<PointerSelection>) {
     ensure_init();
     if ses().is_some() {
-        return None; // já há um menu aberto
+        return (None, None); // já há um menu aberto
     }
-    *SES.get() = Some(Session { owner, dark: is_dark_mode() && !leopard(), pend_level: -1, pend_item: -1, result: std::ptr::null_mut(), t_show, ..Default::default() });
+    *SES.get() = Some(Session { owner, dark: is_dark_mode() && !leopard(), pend_level: -1, pend_item: -1, result: std::ptr::null_mut(), t_show, draggable, ..Default::default() });
     *PLAIN.get() = std::mem::take(PLAIN_NEXT.get());
     *ABOVE.get() = std::mem::take(ABOVE_NEXT.get());
     unsafe {
@@ -2173,9 +2265,15 @@ fn run_menu(owner: HWND, items: &mut Vec<MItem>, p: POINT, t_show: u32) -> Optio
                 PostQuitMessage(msg.wParam.0 as i32);
                 break;
             }
+            if draggable && (ses().unwrap().done || (!demo && GetForegroundWindow() != owner)) {
+                break;
+            }
             let on_popup = find_level(msg.hwnd) >= 0;
             match msg.message {
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
+                    if ses().unwrap().press.is_some() && VIRTUAL_KEY(msg.wParam.0 as u16) != VK_ESCAPE {
+                        continue;
+                    }
                     on_key(VIRTUAL_KEY(msg.wParam.0 as u16));
                     continue;
                 }
@@ -2209,7 +2307,15 @@ fn run_menu(owner: HWND, items: &mut Vec<MItem>, p: POINT, t_show: u32) -> Optio
         }
     }
     cancel_pending();
+    if let Some(press) = ses().unwrap().press.take() {
+        unsafe {
+            if GetCapture() == press.hwnd {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
     let s = ses().unwrap();
+    let pointer = s.pointer_result.take();
     let res = if s.result.is_null() { None } else { Some(unsafe { (*s.result).clone() }) };
     log(&match &res {
         Some(r) => format!("  menu fechado: escolheu \"{}\" id={}", r.label, r.cmd),
@@ -2223,7 +2329,7 @@ fn run_menu(owner: HWND, items: &mut Vec<MItem>, p: POINT, t_show: u32) -> Optio
     }
     close_levels_after(-1);
     *SES.get() = None;
-    res
+    (res, pointer)
 }
 pub fn is_open() -> bool {
     ses().is_some()
@@ -2257,6 +2363,13 @@ pub fn show_items(owner: HWND, p: POINT, items: &[Item]) -> i32 {
     let t = unsafe { GetTickCount() };
     let mut m = to_mitems(items);
     run_menu(owner, &mut m, p, t).map(|r| r.cmd as i32).unwrap_or(0)
+}
+/// Menu de itens que podem ser arrastados. Coordenadas de seleção e de soltura em pixels da tela.
+pub fn show_draggable_items(owner: HWND, p: POINT, items: &[Item]) -> Option<PointerSelection> {
+    let t = unsafe { GetTickCount() };
+    let mut m = to_mitems(items);
+    let (selected, pointer) = run_menu_with_pointer(owner, &mut m, p, t, true);
+    pointer.or_else(|| selected.map(|r| PointerSelection::Activate(r.cmd as i32, p)))
 }
 unsafe fn invoke_cmd(owner: HWND, cm: &IContextMenu, cmd: u32, p: POINT, folder: &str) -> HRESULT {
     let dir = wz(folder);

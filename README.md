@@ -111,9 +111,10 @@ themes).
 
 ## Features
 
-- **Menu bar** with the active app's real menus, the Apple menu, status icons and the system tray. Hidden tray icons
-  open from a list that shows each app's icon and name. New: you can move the menu bar to the **bottom, beside the
-  Dock** (System Settings > Control Center).
+- **Menu bar** with the active app's real menus, the Apple menu, status icons and the system tray. Click the current
+  virtual desktop's name to switch desktops. Open the **»** menu and drag a notification icon onto the bar to pin it.
+  In **System Settings > Control Center**, choose how notification icons appear, enable CPU, GPU and RAM readings
+  individually, or move the bar to the **bottom, beside the Dock**. Click a reading to open Activity Monitor.
 - **Dock** with magnification, running indicators, stacks (Downloads), minimized windows and the Trash. Put it on
   the **bottom, left or right**, hide it always or only when a window touches it (**smart hide**), and customize
   spacing, distance from the edge, corner rounding, glass color and opacity, labels, indicators and the divider.

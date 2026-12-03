@@ -100,7 +100,11 @@ O visual Aqua de 2007, desenhado do zero (sem reutilizar elementos dos temas mod
 
 ## Recursos
 
-- **Barra de menus** com os menus reais do aplicativo ativo, menu Apple, ícones de status e bandeja do sistema. Os ícones ocultos da bandeja são exibidos em uma lista que mostra o ícone e o nome de cada aplicativo. Novidade: você pode mover a barra de menus para a **parte inferior, ao lado do Dock** (Ajustes do Sistema > Central de Controle).
+- **Barra de menus** com os menus reais do aplicativo ativo, menu Apple, ícones de status e bandeja do sistema. Clique
+  no nome da mesa atual para trocar de mesa. Abra o menu **»** e arraste um ícone de notificação para a barra para
+  fixá-lo. Em **Ajustes do Sistema > Central de Controle**, escolha como os ícones de notificação aparecem, ative os
+  indicadores de CPU, GPU e RAM individualmente ou mova a barra para a **parte inferior, ao lado do Dock**. Clique em
+  um indicador para abrir o Monitor de Atividade.
 - **Dock** com ampliação dos ícones, indicadores de aplicativos em execução, pilhas (Downloads), janelas minimizadas e Lixeira. Posicione-o na **parte inferior, à esquerda ou à direita**, oculte-o permanentemente ou apenas quando uma janela encostar nele (**ocultação inteligente**) e personalize o espaçamento, a distância da borda, o arredondamento dos cantos, a cor e a opacidade do vidro, os rótulos, os indicadores e o divisor.
   Solte um aplicativo sobre o centro de um aplicativo fixado ou de uma pilha de apps para agrupá-lo. Role sobre a pilha para trocar o aplicativo da frente, clique para abri-lo ou use o botão do meio para ver todos os aplicativos da pilha.
 - **Alterar Ícone…**: clique com o botão direito em um aplicativo no Dock ou no Launchpad para usar seu próprio arquivo PNG/ICO (e restaurar o ícone original).

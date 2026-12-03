@@ -238,21 +238,27 @@ fn load_desks() {
         st.desks.push(tr("Mesa 1"));
     }
 }
-fn key(vk: VIRTUAL_KEY, up: bool) {
+fn desktop_key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     let ext = vk == VK_LEFT || vk == VK_RIGHT;
-    let inp = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: (if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }) | (if ext { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) }), time: 0, dwExtraInfo: KEY_MARK } } };
-    unsafe {
-        SendInput(&[inp], std::mem::size_of::<INPUT>() as i32);
-    }
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: (if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }) | (if ext { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) }), time: 0, dwExtraInfo: KEY_MARK } } }
 }
 /// Win+Ctrl+tecla: o Windows troca ou cria a área de trabalho virtual
 fn win_ctrl(vk: VIRTUAL_KEY) {
-    key(VK_LWIN, false);
-    key(VK_LCONTROL, false);
-    key(vk, false);
-    key(vk, true);
-    key(VK_LCONTROL, true);
-    key(VK_LWIN, true);
+    win_ctrl_steps(vk, 1);
+}
+pub fn win_ctrl_steps(vk: VIRTUAL_KEY, steps: usize) -> bool {
+    let mut keys = vec![desktop_key(VK_LWIN, false), desktop_key(VK_LCONTROL, false)];
+    for _ in 0..steps {
+        keys.extend([desktop_key(vk, false), desktop_key(vk, true)]);
+    }
+    keys.extend([desktop_key(VK_LCONTROL, true), desktop_key(VK_LWIN, true)]);
+    let sent = unsafe { SendInput(&keys, std::mem::size_of::<INPUT>() as i32) } as usize;
+    if sent > 0 && sent != keys.len() {
+        // Release the keys if Windows accepted only part of the batch.
+        let release = [desktop_key(vk, true), desktop_key(VK_LCONTROL, true), desktop_key(VK_LWIN, true)];
+        unsafe { SendInput(&release, std::mem::size_of::<INPUT>() as i32) };
+    }
+    sent == keys.len()
 }
 // ---- janelas da mesa atual
 fn class_of(h: HWND) -> String {

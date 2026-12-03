@@ -9,13 +9,145 @@ use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::Registry::*;
+use comum::windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use comum::windows::Win32::System::SystemInformation::GetTickCount64;
+use comum::windows::Win32::System::Threading::GetCurrentProcessId;
+use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
 use comum::windows::Win32::UI::Shell::Common::IObjectArray;
 use comum::windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
+use comum::windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
 use crate::{log, mesa};
 
 const CLSID_IMMERSIVE_SHELL: GUID = GUID::from_u128(0xC2F03A33_21F5_47FA_B4BB_156362A2F239);
 const CLSID_VDM_INTERNAL: GUID = GUID::from_u128(0xC5E0CDCA_7B6E_41B2_9FC4_D93975CC467B);
+const DESKTOP_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops");
+
+pub struct Desktop {
+    pub id: GUID,
+    pub name: String,
+}
+
+pub struct DesktopList {
+    pub desktops: Vec<Desktop>,
+    pub current: GUID,
+}
+
+pub fn list() -> Option<DesktopList> {
+    if mesa::standalone() {
+        return None;
+    }
+    let tray = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.ok()?;
+
+    let mut ids = registry_ids();
+    let current = if ids.is_empty() {
+        // Explorer can leave VirtualDesktopIDs unset until a second desktop is created.
+        // Poll the registry every second, but avoid a COM round trip each tick on this path.
+        static FIRST: comum::Global<Option<(HWND, u64, Option<GUID>)>> = comum::Global::new(None);
+        let now = unsafe { GetTickCount64() };
+        let id = match *FIRST.get() {
+            Some((window, at, id)) if window == tray && now - at < 10_000 => id,
+            _ => {
+                let id = iface::first_desktop();
+                *FIRST.get() = Some((tray, now, id));
+                id
+            }
+        }?;
+        ids.push(id);
+        id
+    } else if ids.len() == 1 {
+        ids[0]
+    } else {
+        registry_current(&ids).or_else(|| iface::current_desktop().filter(|id| ids.contains(id)))?
+    };
+
+    let desktops = ids.into_iter().enumerate().map(|(index, id)| {
+        let subkey = comum::wz(&name_key(id));
+        let name = registry_name(comum::pc(&subkey)).unwrap_or_else(|| format!("{}{}", comum::tr("Mesa "), index + 1));
+        Desktop { id, name }
+    }).collect();
+    Some(DesktopList { desktops, current })
+}
+
+fn name_key(id: GUID) -> String {
+    format!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops\\Desktops\\{{{id:?}}}")
+}
+
+fn registry_name(subkey: PCWSTR) -> Option<String> {
+    unsafe {
+        let mut bytes = 0;
+        RegGetValueW(HKEY_CURRENT_USER, subkey, w!("Name"), RRF_RT_REG_SZ, None, None, Some(&mut bytes)).ok().ok()?;
+        let mut buffer = vec![0u16; (bytes as usize).div_ceil(2)];
+        RegGetValueW(HKEY_CURRENT_USER, subkey, w!("Name"), RRF_RT_REG_SZ, None, Some(buffer.as_mut_ptr().cast()), Some(&mut bytes)).ok().ok()?;
+        let name = comum::from_w(&buffer);
+        (!name.trim().is_empty()).then_some(name)
+    }
+}
+
+fn registry_guids(subkey: PCWSTR, value: PCWSTR) -> Option<Vec<GUID>> {
+    unsafe {
+        let mut size = 0;
+        RegGetValueW(HKEY_CURRENT_USER, subkey, value, RRF_RT_REG_BINARY, None, None, Some(&mut size)).ok().ok()?;
+        let mut bytes = vec![0; size as usize];
+        RegGetValueW(HKEY_CURRENT_USER, subkey, value, RRF_RT_REG_BINARY, None, Some(bytes.as_mut_ptr().cast()), Some(&mut size)).ok().ok()?;
+        let bytes = bytes.get(..size as usize)?;
+        if bytes.len() % 16 != 0 {
+            return None;
+        }
+        Some(bytes.chunks_exact(16).map(guid_from_registry).collect())
+    }
+}
+
+fn guid_from_registry(bytes: &[u8]) -> GUID {
+    GUID::from_values(
+        u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+        u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
+        u16::from_le_bytes(bytes[6..8].try_into().unwrap()),
+        bytes[8..16].try_into().unwrap(),
+    )
+}
+
+fn registry_ids() -> Vec<GUID> {
+    registry_guids(DESKTOP_KEY, w!("VirtualDesktopIDs")).unwrap_or_default()
+}
+
+fn registry_current(ordered: &[GUID]) -> Option<GUID> {
+    let read = |key| registry_guids(key, w!("CurrentVirtualDesktop")).and_then(|ids| {
+        (ids.len() == 1).then(|| ids[0]).filter(|id| ordered.contains(id))
+    });
+    if let Some(id) = read(DESKTOP_KEY) {
+        return Some(id);
+    }
+    let mut session = 0;
+    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }.ok()?;
+    let key = comum::wz(&format!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SessionInfo\\{session}\\VirtualDesktops"));
+    read(comum::pc(&key))
+}
+
+/// Resolve the menu selection again by GUID, since Explorer can reorder desktops while the menu is open.
+pub fn switch_to(id: GUID) -> bool {
+    if mesa::standalone() || unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.is_err() {
+        return false;
+    }
+
+    if iface::switch_to_id(id) {
+        return true;
+    }
+
+    // Older builds use the OS shortcuts only when both GUIDs are in Explorer's fresh ordered list.
+    let ids = registry_ids();
+    let Some(current) = registry_current(&ids) else { return false };
+    let Some(from) = ids.iter().position(|&id| id == current) else { return false };
+    let Some(to) = ids.iter().position(|&desktop| desktop == id) else { return false };
+    if from == to {
+        return true;
+    }
+    if [VK_LWIN, VK_RWIN, VK_MENU, VK_SHIFT, VK_CONTROL].into_iter().any(|key| unsafe { GetAsyncKeyState(key.0 as i32) } < 0) {
+        return false;
+    }
+    let key = if from < to { VK_RIGHT } else { VK_LEFT };
+    crate::missioncontrol::win_ctrl_steps(key, from.abs_diff(to))
+}
 
 mod iface {
     use super::*;
@@ -50,24 +182,6 @@ mod iface {
         sp.QueryService::<T>(service).ok()
     }
 
-fn registry_ids() -> Vec<GUID> {
-    let mut ids = [0u8; 16 * 64];
-    let mut cb = ids.len() as u32;
-    let ok = unsafe { RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops"), w!("VirtualDesktopIDs"), RRF_RT_REG_BINARY, None, Some(ids.as_mut_ptr() as *mut _), Some(&mut cb)).is_ok() };
-    if !ok {
-        return Vec::new();
-    }
-    ids[..cb as usize].chunks_exact(16).map(|c| GUID::from_u128(u128::from_be_bytes(guid_be(c)))).collect()
-}
-/// os 16 bytes do GUID como estão na memória (Data1..3 little-endian) para a forma u128 do GUID::from_u128
-fn guid_be(c: &[u8]) -> [u8; 16] {
-    let mut o = [0u8; 16];
-    o[0..4].copy_from_slice(&[c[3], c[2], c[1], c[0]]);
-    o[4..6].copy_from_slice(&[c[5], c[4]]);
-    o[6..8].copy_from_slice(&[c[7], c[6]]);
-    o[8..16].copy_from_slice(&c[8..16]);
-    o
-}
 fn service_provider() -> Option<IServiceProvider> {
     unsafe { CoCreateInstance(&CLSID_IMMERSIVE_SHELL, None, CLSCTX_LOCAL_SERVER).ok() }
 }
@@ -78,10 +192,7 @@ fn open() -> Option<(IVDMI, Vec<IVD>)> {
     }
     unsafe {
         let sp = service_provider()?;
-        let Some(m) = query::<IVDMI>(&sp, &CLSID_VDM_INTERNAL) else {
-            log!("mesas: interface interna indisponível; usando atalhos");
-            return None;
-        };
+        let m = query::<IVDMI>(&sp, &CLSID_VDM_INTERNAL)?;
         let reg = registry_ids();
         let mut n = 0u32;
         let mut desks = Vec::new();
@@ -108,7 +219,6 @@ fn open() -> Option<(IVDMI, Vec<IVD>)> {
             }
         }
         if !ok {
-            log!("mesas: interface interna não confere com o registro; usando atalhos");
             return None;
         }
         Some((m, desks))
@@ -118,7 +228,13 @@ fn open() -> Option<(IVDMI, Vec<IVD>)> {
 pub fn switch_to_window(h: HWND) -> bool {
     let id = unsafe { CoCreateInstance::<_, IVirtualDesktopManager>(&VirtualDesktopManager, None, CLSCTX_ALL).ok().and_then(|v| v.GetWindowDesktopId(h).ok()) };
     let Some(id) = id.filter(|g| *g != GUID::zeroed()) else { return false };
+    switch_to_id(id)
+}
+pub(super) fn switch_to_id(id: GUID) -> bool {
     let Some((m, d)) = open() else { return false };
+    if get_current(&m) == Some(id) {
+        return true;
+    }
     for dk in &d {
         let mut g = GUID::zeroed();
         if unsafe { dk.GetID(&mut g).is_ok() } && g == id {
@@ -126,6 +242,27 @@ pub fn switch_to_window(h: HWND) -> bool {
         }
     }
     false
+}
+fn get_current(manager: &IVDMI) -> Option<GUID> {
+    let mut raw = std::ptr::null_mut();
+    unsafe {
+        manager.GetCurrentDesktop(&mut raw).ok().ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let desktop = IUnknown::from_raw(raw).cast::<IVD>().ok()?;
+        let mut id = GUID::zeroed();
+        desktop.GetID(&mut id).ok().ok()?;
+        (id != GUID::zeroed()).then_some(id)
+    }
+}
+pub(super) fn first_desktop() -> Option<GUID> {
+    let (manager, desks) = open()?;
+    (desks.len() == 1).then(|| get_current(&manager)).flatten()
+}
+pub(super) fn current_desktop() -> Option<GUID> {
+    let (manager, _) = open()?;
+    get_current(&manager)
 }
 pub fn switch(index: usize) -> bool {
     let Some((m, d)) = open() else { return false };
@@ -181,3 +318,16 @@ pub fn remove(index: usize) -> bool {
 }
 #[allow(unused_imports)] // nem todo uso passa por aqui
 pub use iface::{create, move_window, remove, switch, switch_to_window};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explorer_binary_guid_resolves_the_renamed_desktop_key() {
+        let bytes = [0x67, 0x45, 0x23, 0x01, 0xAB, 0x89, 0xEF, 0xCD, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10];
+        let guid = guid_from_registry(&bytes);
+        assert_eq!(guid, GUID::from_u128(0x01234567_89AB_CDEF_FEDC_BA9876543210));
+        assert!(name_key(guid).ends_with(r"\Desktops\{01234567-89AB-CDEF-FEDC-BA9876543210}"));
+    }
+}

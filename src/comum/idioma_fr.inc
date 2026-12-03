@@ -171,6 +171,7 @@
 { L"Limpar Tudo de ", L"Tout effacer de " },
 { L"Ajustes de Notificações…", L"Réglages Notifications…" },
 { L"Memória", L"Mémoire" },
+{ L"Escolha os indicadores que aparecem na barra de menus. Um traço indica que a leitura está indisponível. Clique em um indicador para abrir o Monitor de Atividade.", L"Choisissez les indicateurs à afficher dans la barre des menus. Un tiret indique qu’une mesure est indisponible. Cliquez sur un indicateur pour ouvrir le Moniteur d’activité." },
 { L"Número de série", L"Numéro de série" },
 { L"Mais Informações…", L"Plus d’infos…" },
 { L"Certificação Regulatória", L"Certification réglementaire" },
