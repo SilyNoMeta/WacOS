@@ -2018,6 +2018,25 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     let usos = USO_QUER.load(Ordering::Relaxed);
     let cy = hh / 2.0 + 2.0;
     let pct = |uso: i32| if uso < 0 { "—".into() } else { format!("{uso}\u{a0}%") };
+    thread_local! {
+        static TF_NOME_USO: IDWriteTextFormat = ui::format(8.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+        static TF_VALOR_USO: IDWriteTextFormat = ui::format(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+        static TF_REDE_USO: IDWriteTextFormat = ui::format(9.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+    enum TextoIndicador {
+        Empilhado {
+            superior: String,
+            inferior: String,
+            largura: f32,
+        },
+        Horizontal {
+            texto: String,
+            curto: String,
+            largura: f32,
+            largura_curta: f32,
+        },
+    }
+    let largura_texto = |texto: &str| ui::text_width(&tf_n, texto).ceil();
     let mut indicadores = Vec::new();
     for (i, &(bit, chave, nome, aba)) in INDICADORES.iter().enumerate().rev() {
         if usos & bit == 0 {
@@ -2037,6 +2056,10 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
                 }),
                 "≈999.9 pts",
             ),
+            MonitorTab::Network if modo == ModoIndicador::Valor => (
+                taxa_rede(st.rede.as_ref().map(|rede| rede.upload), "↑"),
+                "↓ 999 MB/s",
+            ),
             MonitorTab::Network => (
                 st.rede.as_ref().map_or_else(|| "—".into(), |rede| {
                     format!("{}  {}", taxa_rede(Some(rede.download), "↓"), taxa_rede(Some(rede.upload), "↑"))
@@ -2044,19 +2067,51 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
                 "↓ 999 MB/s  ↑ 999 MB/s",
             ),
         };
-        let texto = if modo.mostra_valor() { format!("{nome} {valor}") } else { nome.clone() };
-        let referencia = if modo.mostra_valor() { format!("{nome} {referencia}") } else { nome.clone() };
-        // Em espaço estreito o ícone identifica a métrica, mantendo os valores e a curva escolhidos.
-        let curto = if modo.mostra_valor() { valor } else { String::new() };
-        indicadores.push((i, aba, modo, texto, referencia, curto));
+        let texto = if modo == ModoIndicador::Valor {
+            let (superior, largura) = if aba == MonitorTab::Network {
+                let download = taxa_rede(st.rede.as_ref().map(|rede| rede.download), "↓");
+                let largura = TF_REDE_USO.with(|tf| {
+                    ui::text_width(tf, referencia)
+                        .max(ui::text_width(tf, &download))
+                        .max(ui::text_width(tf, &valor))
+                });
+                (download, largura)
+            } else {
+                let largura_nome = TF_NOME_USO.with(|tf| ui::text_width(tf, &nome));
+                let largura_valor = TF_VALOR_USO.with(|tf| {
+                    ui::text_width(tf, referencia).max(ui::text_width(tf, &valor))
+                });
+                (nome, largura_nome.max(largura_valor))
+            };
+            TextoIndicador::Empilhado { superior, inferior: valor, largura: largura.ceil() + 6.0 }
+        } else {
+            let (texto, referencia, curto) = if modo.mostra_valor() {
+                (format!("{nome} {valor}"), format!("{nome} {referencia}"), valor)
+            } else {
+                (nome.clone(), nome, String::new())
+            };
+            // Em espaço estreito o ícone identifica a métrica, mantendo os valores e a curva escolhidos.
+            TextoIndicador::Horizontal {
+                largura: largura_texto(&texto).max(largura_texto(&referencia)),
+                largura_curta: largura_texto(&curto),
+                texto,
+                curto,
+            }
+        };
+        indicadores.push((i, aba, modo, texto));
     }
     let limite = lim_d.max(left_end + 8.0);
-    let largura_texto = |texto: &str| ui::text_width(&tf_n, texto).ceil();
+    let largura_indicador = |texto: &TextoIndicador, compacto: bool, curva: f32, moldura: f32| {
+        match texto {
+            TextoIndicador::Empilhado { largura, .. } => *largura,
+            TextoIndicador::Horizontal { largura, largura_curta, .. } => {
+                let largura_texto = if compacto { *largura_curta } else { *largura };
+                moldura + largura_texto + curva + 5.0
+            }
+        }
+    };
     let largura_total = |compacto: bool, curva: f32, moldura: f32| -> f32 {
-        indicadores.iter().map(|(_, _, modo, texto, referencia, curto)| {
-            let largura = if compacto { largura_texto(curto) } else { largura_texto(texto).max(largura_texto(referencia)) };
-            moldura + largura + if modo.mostra_curva() { curva + 5.0 } else { 0.0 }
-        }).sum()
+        indicadores.iter().map(|(_, _, _, texto)| largura_indicador(texto, compacto, curva, moldura)).sum()
     };
     let ideal = (false, 30.0, 30.0);
     let compacto = (true, 12.0, 22.0);
@@ -2072,13 +2127,8 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     ].into_iter().find(|&(abreviado, curva, moldura)| largura_total(abreviado, curva, moldura) <= disponivel)
         .unwrap_or(compacto);
     let mut tem_indicador = false;
-    for (i, aba, modo, texto, referencia, curto) in indicadores {
-        let (texto, largura_texto) = if abreviado {
-            (curto.as_str(), largura_texto(&curto))
-        } else {
-            (texto.as_str(), largura_texto(&texto).max(largura_texto(&referencia)))
-        };
-        let largura = moldura + largura_texto + if modo.mostra_curva() { largura_curva + 5.0 } else { 0.0 };
+    for (i, aba, modo, texto) in indicadores {
+        let largura = largura_indicador(&texto, abreviado, largura_curva, moldura);
         let esquerda = r - largura;
         if esquerda < limite {
             continue;
@@ -2090,19 +2140,38 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             rt.DrawLine(pt(r, cy - 5.5), pt(r, cy + 5.5), &br, 0.7, None);
         }
         br.SetColor(&cor);
-        desenha_icone_uso(rt, &br, aba, esquerda + moldura / 2.0 - 1.0, cy);
-        let texto_x = esquerda + moldura - 5.0;
-        if !texto.is_empty() {
-            txt(rt, texto, &tf_n, rf(texto_x, cy - hh / 2.0, texto_x + largura_texto + 1.0, cy + hh / 2.0), &br);
-        }
-        if modo.mostra_curva() {
-            let curva_x = texto_x + largura_texto + 5.0;
-            let historico = &st.historico_uso[i];
-            if historico.iter().any(Option::is_some) {
-                br.SetColor(&if dark || lit_now.get() { col(0.35, 0.68, 1.0, 1.0) } else { col(0.05, 0.42, 0.97, 1.0) });
-                desenha_curva_uso(rt, &br, historico, aba, rf(curva_x, cy - 5.0, curva_x + largura_curva, cy + 4.0));
-            } else if modo == ModoIndicador::Curva {
-                txt(rt, "—", &tf_n, rf(curva_x, cy - hh / 2.0, curva_x + largura_curva, cy + hh / 2.0), &br);
+        match texto {
+            TextoIndicador::Empilhado { superior, inferior, .. } => {
+                let altura_linha = (hh / 2.0).min(11.0);
+                let meio = cy.min(hh - altura_linha);
+                let linha_superior = rf(esquerda + 3.0, meio - altura_linha, r - 3.0, meio);
+                if aba == MonitorTab::Network {
+                    let linha_inferior = rf(esquerda + 3.0, meio, r - 3.0, meio + altura_linha);
+                    TF_REDE_USO.with(|tf| {
+                        txt(rt, &superior, tf, linha_superior, &br);
+                        txt(rt, &inferior, tf, linha_inferior, &br);
+                    });
+                } else {
+                    let linha_inferior = rf(esquerda + 3.0, meio - 2.0, r - 3.0, meio + altura_linha);
+                    TF_NOME_USO.with(|tf| txt(rt, &superior, tf, linha_superior, &br));
+                    TF_VALOR_USO.with(|tf| txt(rt, &inferior, tf, linha_inferior, &br));
+                }
+            }
+            TextoIndicador::Horizontal { texto, curto, largura, largura_curta } => {
+                let (texto, largura_texto) = if abreviado { (curto, largura_curta) } else { (texto, largura) };
+                desenha_icone_uso(rt, &br, aba, esquerda + moldura / 2.0 - 1.0, cy);
+                let texto_x = esquerda + moldura - 5.0;
+                if !texto.is_empty() {
+                    txt(rt, &texto, &tf_n, rf(texto_x, cy - hh / 2.0, texto_x + largura_texto + 1.0, cy + hh / 2.0), &br);
+                }
+                let curva_x = texto_x + largura_texto + 5.0;
+                let historico = &st.historico_uso[i];
+                if historico.iter().any(Option::is_some) {
+                    br.SetColor(&if dark || lit_now.get() { col(0.35, 0.68, 1.0, 1.0) } else { col(0.05, 0.42, 0.97, 1.0) });
+                    desenha_curva_uso(rt, &br, historico, aba, rf(curva_x, cy - 5.0, curva_x + largura_curva, cy + 4.0));
+                } else if modo == ModoIndicador::Curva {
+                    txt(rt, "—", &tf_n, rf(curva_x, cy - hh / 2.0, curva_x + largura_curva, cy + hh / 2.0), &br);
+                }
             }
         }
         tem_indicador = true;
