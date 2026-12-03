@@ -301,6 +301,7 @@ struct App {
     sort_asc: [bool; N_TABS],
     sel: u32,
     scroll: f32,
+    scroll_grab: Option<f32>,
     search: String,
     search_focus: bool,
     rows: Vec<u32>,
@@ -1097,6 +1098,38 @@ fn list_bottom() -> f32 {
 fn max_scroll() -> f32 {
     (a().rows.len() as f32 * ROW_H + 8.0 - (list_bottom() - list_top())).max(0.0)
 }
+struct Scrollbar {
+    track: RectF,
+    thumb: RectF,
+    limit: f32,
+}
+impl Scrollbar {
+    fn scroll_for(&self, y: f32, grab: f32) -> f32 {
+        let thumb_height = self.thumb.bottom - self.thumb.top;
+        let travel = self.track.bottom - self.track.top - thumb_height;
+        ((y - self.track.top - grab * thumb_height) / travel).clamp(0.0, 1.0) * self.limit
+    }
+}
+fn scrollbar() -> Option<Scrollbar> {
+    let (width, _) = client();
+    let (top, bottom, limit) = (list_top(), list_bottom(), max_scroll());
+    let height = bottom - top;
+    if limit <= 0.0 || height <= 30.0 {
+        return None;
+    }
+    let thumb_height = (height * height / (height + limit)).max(30.0);
+    let y = top + (height - thumb_height) * (a().scroll.clamp(0.0, limit) / limit);
+    Some(Scrollbar {
+        track: rf(width - 16.0, top, width - 6.0, bottom),
+        thumb: rf(width - 13.0, y, width - 6.0, y + thumb_height),
+        limit,
+    })
+}
+unsafe fn end_scroll_drag(h: HWND) {
+    if a().scroll_grab.take().is_some() && GetCapture() == h {
+        let _ = ReleaseCapture();
+    }
+}
 fn name_w() -> f32 {
     let others: f32 = COLS[a().tab].iter().map(|c| c.w).sum();
     (client().0 - 26.0 - others).clamp(180.0, 440.0)
@@ -1504,13 +1537,11 @@ unsafe fn draw_rows(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, pal: &Pal
             }
         }
     }
-    let ms = max_scroll();
-    if ms > 0.0 {
-        let h = bottom - top;
-        let th = (h * h / (h + ms)).max(30.0);
-        let ty = top + (h - th) * (a().scroll / ms);
+    if let Some(mut bar) = scrollbar() {
+        bar.thumb.top += 2.0;
+        bar.thumb.bottom -= 2.0;
         br.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.3) } else { col(0.0, 0.0, 0.0, 0.3) });
-        rt.FillRoundedRectangle(&rr(rf(cw - 11.0, ty + 2.0, cw - 4.0, ty + th - 2.0), 3.5, 3.5), br);
+        rt.FillRoundedRectangle(&rr(bar.thumb, 3.5, 3.5), br);
     }
     rt.PopAxisAlignedClip();
 }
@@ -2150,6 +2181,12 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 (*(l.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: (1000.0 * sc) as i32, y: (440.0 * sc) as i32 };
             }
             WM_SIZE => {
+                if w_.0 != SIZE_MINIMIZED as usize {
+                    a().scroll = a().scroll.clamp(0.0, max_scroll());
+                }
+                if w_.0 == SIZE_MINIMIZED as usize || scrollbar().is_none() {
+                    end_scroll_drag(h);
+                }
                 if let Some(g) = GFX.get().as_mut() {
                     if w_.0 != SIZE_MINIMIZED as usize {
                         g.resize(loword(l.0 as usize), hiword(l.0 as usize));
@@ -2238,6 +2275,15 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_MOUSEMOVE => {
                 let p = pcli();
+                if let Some(grab) = a().scroll_grab {
+                    if let Some(bar) = scrollbar() {
+                        a().scroll = bar.scroll_for(p.y, grab);
+                        invalidate();
+                    } else {
+                        end_scroll_drag(h);
+                    }
+                    return LRESULT(0);
+                }
                 let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 let _ = TrackMouseEvent(&mut t);
                 let hb = (0..3).rev().find(|&k| inr(&btn_rect(k), p)).unwrap_or(-1);
@@ -2249,6 +2295,8 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     invalidate();
                 }
             }
+            WM_LBUTTONUP | WM_CANCELMODE => end_scroll_drag(h),
+            WM_CAPTURECHANGED => a().scroll_grab = None,
             WM_MOUSELEAVE => {
                 ampliacao::verde(h, false);
                 if a().hover_btn >= 0 || a().hover_lights {
@@ -2262,6 +2310,19 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 if a().sheet != Sheet::None {
                     if let Some(id) = a().sheet_btns.iter().find(|(r, _)| inr(r, p)).map(|x| x.1) {
                         sheet_action(id);
+                    }
+                    return LRESULT(0);
+                }
+                if let Some(bar) = scrollbar().filter(|bar| inr(&bar.track, p)) {
+                    if (bar.thumb.top..bar.thumb.bottom).contains(&p.y) {
+                        SetCapture(h);
+                        if GetCapture() == h {
+                            a().scroll_grab = Some((p.y - bar.thumb.top) / (bar.thumb.bottom - bar.thumb.top));
+                        }
+                    } else {
+                        let page = bar.track.bottom - bar.track.top;
+                        a().scroll = (a().scroll + if p.y < bar.thumb.top { -page } else { page }).clamp(0.0, bar.limit);
+                        invalidate();
                     }
                     return LRESULT(0);
                 }
@@ -2410,6 +2471,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 }
             }
             WM_DESTROY => {
+                end_scroll_drag(h);
                 if let Some(sh) = SOMBRA.get().as_mut() {
                     sh.destroy();
                 }
@@ -2538,6 +2600,7 @@ fn main() {
         sort_asc: [false; N_TABS],
         sel: 0,
         scroll: 0.0,
+        scroll_grab: None,
         search: String::new(),
         search_focus: false,
         rows: Vec::new(),
