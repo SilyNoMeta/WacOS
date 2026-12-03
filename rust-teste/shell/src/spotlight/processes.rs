@@ -324,6 +324,27 @@ impl Target {
         self.created.is_some() && self.pid > 4 && self.pid != unsafe { GetCurrentProcessId() }
     }
 
+    fn check_identity(&self, pid: u32, created: u64) -> std::result::Result<(), StopError> {
+        if self.pid != pid || self.created != Some(created) {
+            return Err(StopError::Stale);
+        }
+        Ok(())
+    }
+
+    fn check_port_owner(
+        &self,
+        owners: &BTreeMap<u32, Vec<Endpoint>>,
+    ) -> std::result::Result<(), StopError> {
+        if !owners.get(&self.pid).is_some_and(|present| {
+            self.endpoints
+                .iter()
+                .any(|endpoint| present.contains(endpoint))
+        }) {
+            return Err(StopError::PortChanged);
+        }
+        Ok(())
+    }
+
     pub fn stop(&self) -> std::result::Result<(), StopError> {
         if !self.eligible() {
             return Err(StopError::Protected);
@@ -343,9 +364,10 @@ impl Target {
             })?;
             let handle = Owned::new(handle);
             // Verifique e encerre pelo mesmo handle, para um PID reutilizado nunca virar alvo.
-            if Some(creation(*handle).map_err(|_| StopError::Unavailable)?) != self.created {
-                return Err(StopError::Stale);
-            }
+            self.check_identity(
+                GetProcessId(*handle),
+                creation(*handle).map_err(|_| StopError::Unavailable)?,
+            )?;
             let mut critical = FALSE;
             if IsProcessCritical(*handle, &mut critical).is_err() || critical.as_bool() {
                 return Err(StopError::Protected);
@@ -353,14 +375,71 @@ impl Target {
             if let Some(endpoint) = self.endpoints.first() {
                 let owners =
                     port_owners(endpoint.addr.port()).map_err(|_| StopError::Unavailable)?;
-                if !owners
-                    .get(&self.pid)
-                    .is_some_and(|present| self.endpoints.iter().any(|addr| present.contains(addr)))
-                {
-                    return Err(StopError::PortChanged);
-                }
+                self.check_port_owner(&owners)?;
             }
             TerminateProcess(*handle, 1).map_err(|_| StopError::Unavailable)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{TcpListener, UdpSocket};
+
+    #[test]
+    fn refuses_changed_pid_creation_date_or_protocol_on_the_same_port() {
+        let addr = "127.0.0.1:53210".parse().unwrap();
+        let tcp = Endpoint {
+            protocol: Protocol::Tcp,
+            addr,
+        };
+        let udp = Endpoint {
+            protocol: Protocol::Udp,
+            addr,
+        };
+        let target = Target {
+            pid: 12345,
+            name: "test.exe".into(),
+            path: String::new(),
+            created: Some(111),
+            endpoints: vec![tcp],
+        };
+        assert_eq!(target.check_identity(12345, 111), Ok(()));
+        assert_eq!(target.check_identity(12345, 112), Err(StopError::Stale));
+        assert_eq!(target.check_identity(12346, 111), Err(StopError::Stale));
+        assert_eq!(
+            target.check_port_owner(&BTreeMap::from([(12345, vec![tcp]), (12346, vec![udp])])),
+            Ok(())
+        );
+        assert_eq!(
+            target.check_port_owner(&BTreeMap::from([(12346, vec![tcp]), (12345, vec![udp])])),
+            Err(StopError::PortChanged)
+        );
+    }
+
+    #[test]
+    fn windows_reports_tcp_listener_and_udp_binding_on_the_same_local_port() {
+        // Keep the sockets open throughout the query, even if another program briefly takes a UDP port.
+        let (tcp, udp) = (0..8)
+            .find_map(|_| {
+                let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+                let udp = UdpSocket::bind(tcp.local_addr().ok()?).ok()?;
+                Some((tcp, udp))
+            })
+            .expect("available TCP and UDP port");
+        let addr = tcp.local_addr().unwrap();
+        assert_eq!(udp.local_addr().unwrap(), addr);
+        let pid = unsafe { GetCurrentProcessId() };
+        let owners = port_owners(addr.port()).unwrap();
+        let endpoints = &owners[&pid];
+        assert!(endpoints.contains(&Endpoint {
+            protocol: Protocol::Tcp,
+            addr
+        }));
+        assert!(endpoints.contains(&Endpoint {
+            protocol: Protocol::Udp,
+            addr
+        }));
     }
 }

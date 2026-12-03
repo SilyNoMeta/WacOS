@@ -119,10 +119,13 @@ themes).
   percentage) by the number of logical processors and adding 0.5 points per MB/s of physical disk reads and
   writes. Click any reading to open its tab in Activity Monitor.
 - **Screenshot menu** in the menu bar, enabled in **System Settings > Control Center**. Capture the full screen,
-  a window or a region as PNG, or record the full screen or a region as MP4. Use the red recording indicator
-  to stop recording. Choose **Capture History** from the menu or middle-click the camera to see recent captures
-  and recordings. Open, change or reset the PNG and MP4 folders independently from the menu. The initial
-  destinations are the Windows Screenshots and Captures folders, including redirected locations.
+  a window or a region, or choose **Other Captures** for scrolling capture, text extraction and QR reading. The
+  recording indicator shows elapsed time and offers pause, resume and stop. **Capture Shortcuts** lets you
+  change the default Alt+1 through Alt+3 screenshot shortcuts and Alt+Shift+1 through Alt+Shift+3 recording
+  shortcuts. Choose **Capture History** or middle-click the camera to browse images, recordings and exported GIFs.
+  The gallery can restore a floating thumbnail, pin an image above other windows or remove a history entry
+  while keeping its file. The default destinations are the Windows Screenshots and Captures folders, including
+  redirected locations.
 - **Dock** with magnification, running indicators, stacks (Downloads), minimized windows and the Trash. Put it on
   the **bottom, left or right**, hide it always or only when a window touches it (**smart hide**), and customize
   spacing, distance from the edge, corner rounding, glass color and opacity, labels, indicators and the divider.
@@ -133,9 +136,11 @@ themes).
 - **Finder** (file manager), **Spotlight**, **Control Center**, **Notification Center**, **Mission Control**,
   **Launchpad / Apps**, **Quick Look**, **Stage Manager** and **Hot Corners**.
 - **Spotlight** searches apps, files, folders and the web, does math, and completes the best match as you type, with
-  Applications, Files, Actions and Clipboard modes. New: it also finds **Windows settings and tools**
-  ("device manager", "add or remove programs", services, display, Wi-Fi and about 200 Control Panel tasks), each
-  with its own icon.
+  Applications, Files, Actions and Clipboard modes. Use `process node`, `pid 1234` or `port 3000` to find local
+  processes, TCP listeners and bound UDP sockets. **Actions** (Ctrl+K) opens the available commands for the
+  selection, such as revealing a file, copying its path or confirming a process stop. Spotlight also finds
+  Windows settings and tools, including Device Manager, Services and Wi-Fi. Use **Quick Links** to assign websites
+  to keywords and **Text Snippets** to save and copy named text. Clipboard history opens the native Windows panel.
 - **Mac title bars** (traffic lights, rounded corners, shadows) on other apps' windows, including GTK apps like
   GIMP 3. Chrome, Discord, Spotify and other Chromium/Electron apps keep their own bar but get rounded corners and a
   Mac-style border that matches the app's own light or dark look.

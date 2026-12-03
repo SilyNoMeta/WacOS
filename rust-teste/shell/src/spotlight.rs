@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 mod processes;
+mod library;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::c_void;
@@ -99,6 +100,9 @@ enum Kind {
     Command,
     Process,
     Status,
+    LibraryLink,
+    LibrarySnippet,
+    LibraryNew,
 }
 const KINDS: [Kind; 10] = [Kind::App, Kind::Setting, Kind::Doc, Kind::Folder, Kind::Image, Kind::Media, Kind::Other, Kind::Calc, Kind::Web, Kind::Ai];
 #[derive(Clone)]
@@ -353,6 +357,8 @@ struct S {
     index_waiting: bool,
     files_done: bool,
     process_results: Option<Result<Vec<processes::Target>>>,
+    library: Vec<library::Entry>,
+    local_library: bool,
     calc: String,
     sugg: Vec<String>,
     sugg_for: String,
@@ -431,6 +437,8 @@ fn s() -> &'static mut S {
         index_waiting: false,
         files_done: false,
         process_results: None,
+        library: Vec::new(),
+        local_library: false,
         calc: String::new(),
         sugg: Vec::new(),
         sugg_for: String::new(),
@@ -1279,7 +1287,7 @@ fn icon_worker() {
     }
 }
 fn request_icon(r: &Res, px: i32) {
-    if matches!(r.kind, Kind::Command | Kind::Process | Kind::Status) {
+    if matches!(r.kind, Kind::Command | Kind::Process | Kind::Status | Kind::LibraryLink | Kind::LibrarySnippet | Kind::LibraryNew) {
         return;
     }
     let key = icon_key(r);
@@ -1448,6 +1456,9 @@ fn section(k: Kind) -> String {
         Kind::Other => tr("Outros"),
         Kind::Process => tr("Processos locais"),
         Kind::Command | Kind::Status => tr("Comandos"),
+        Kind::LibraryLink => tr("Links rápidos"),
+        Kind::LibrarySnippet => tr("Trechos de texto"),
+        Kind::LibraryNew => tr("Biblioteca do Spotlight"),
     }
 }
 // ---- sugestões do Google (spotlight_google=0 desliga): o texto digitado vai para suggestqueries.google.com
@@ -1572,7 +1583,7 @@ fn chips() -> Vec<String> {
 }
 fn has_chips() -> bool {
     let st = s();
-    processes::query(&st.query).is_none()
+    !st.local_library && processes::query(&st.query).is_none()
         && ((mode_panel() && st.mode != 3) || (liquid::golden() && st.mode == 0 && !st.query.is_empty()))
 }
 /// macOS 27: com fichas, a lista começa 6 abaixo delas
@@ -1702,9 +1713,42 @@ fn command_shortcuts() {
     for (name, command, hint) in [
         ("Buscar um processo", process, "Use o nome do executável ou o PID"),
         ("Buscar uma porta local", port, "Exemplo: port 3000"),
+        ("Links rápidos", format!("{} ", tr("links")), "Abrir sites por palavra-chave"),
+        ("Trechos de texto", format!("{} ", tr("trechos")), "Buscar e copiar textos salvos"),
     ] {
         push_res(res(Kind::Command, &tr(name), &command, &tr(hint), 0), RowType::Row);
     }
+}
+
+fn build_library_results(command: library::Query<'_>) {
+    let st = s();
+    let text = fold(command.text);
+    let mut entries: Vec<_> = if let Some(entry) = command.alias {
+        vec![entry]
+    } else {
+        st.library.iter().filter(|entry| {
+            entry.kind == command.kind && [entry.title.as_str(), entry.key.as_str(), entry.value.as_str()]
+                .iter().any(|field| fold(field).contains(&text))
+        }).cloned().collect()
+    };
+    entries.sort_by(|a, b| fold(&a.title).cmp(&fold(&b.title)).then(a.key.cmp(&b.key)));
+    let (kind, section, create, target) = match command.kind {
+        library::Kind::Link => (Kind::LibraryLink, "Links rápidos", "Criar link rápido…", "link"),
+        library::Kind::Snippet => (Kind::LibrarySnippet, "Trechos de texto", "Criar trecho de texto…", "snippet"),
+    };
+    if !liquid::golden() {
+        st.rows.push(row(&tr(section), -1, RowType::Head));
+    }
+    for entry in entries.into_iter().take(80) {
+        let detail = if entry.kind == library::Kind::Link {
+            format!("{} · {}", entry.key, entry.value)
+        } else {
+            entry.key.clone()
+        };
+        push_res(res(kind, &entry.title, &entry.key, &detail, 0), RowType::Row);
+    }
+    push_res(res(Kind::LibraryNew, &tr(create), target, "", 0), RowType::Row);
+    s().sel = s().rows.iter().position(|row| row.res >= 0).unwrap_or_default() as i32;
 }
 
 fn build_process_results() {
@@ -1812,8 +1856,15 @@ fn rebuild() {
     st.can_more.clear();
     st.sel = -1;
     st.scroll = 0.0;
+    st.local_library = false;
     if processes::query(&st.query).is_some() {
         build_process_results();
+        return;
+    }
+    let input = st.query.clone();
+    if let Some(command) = library::query(&input, &st.library) {
+        st.local_library = true;
+        build_library_results(command);
         return;
     }
     let q = fold(&st.query).trim_end().to_string();
@@ -2111,7 +2162,7 @@ fn panel_h() -> f32 {
 }
 
 fn action_result(result: &Res) -> bool {
-    result.kind == Kind::Process
+    matches!(result.kind, Kind::Process | Kind::LibraryLink | Kind::LibrarySnippet)
         || matches!(result.kind, Kind::App | Kind::Doc | Kind::Folder | Kind::Image | Kind::Media | Kind::Other)
             && std::path::Path::new(&result.target).is_absolute()
 }
@@ -2150,6 +2201,8 @@ unsafe fn paint_action_footer(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush,
                     result.detail.clone()
                 }
             }).unwrap_or_default()
+        } else if matches!(result.kind, Kind::LibraryLink | Kind::LibrarySnippet) {
+            result.detail.clone()
         } else {
             result.target.clone()
         };
@@ -2214,12 +2267,15 @@ fn sym(rt: &ID2D1RenderTarget, name: &str, r: RectF, br: &ID2D1SolidColorBrush) 
     unsafe { simbolo::draw(rt, name, r, &br.cast().unwrap()) }
 }
 unsafe fn draw_icon(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: &Res, bx: RectF, p: &Pal) {
-    if matches!(r.kind, Kind::Command | Kind::Process | Kind::Status) {
+    if matches!(r.kind, Kind::Command | Kind::Process | Kind::Status | Kind::LibraryLink | Kind::LibrarySnippet | Kind::LibraryNew) {
         br.SetColor(&p.text2);
         let symbol = match r.kind {
             Kind::Status => "info.circle.fill",
             Kind::Process if r.detail.contains("TCP ") || r.detail.contains("UDP ") => "network",
             Kind::Process => "waveform",
+            Kind::LibraryLink => "globe",
+            Kind::LibrarySnippet => "note.text",
+            Kind::LibraryNew => "plus.circle.fill",
             _ => "keyboard",
         };
         sym(rt, symbol, inflate(bx, -(bx.right - bx.left) * 0.13), br);
@@ -2310,7 +2366,7 @@ fn accessory(r: &Res) -> String {
         }
         Kind::Web => "\u{2197}".into(),
         Kind::Calc => tr("Calculadora"),
-        Kind::Process | Kind::Command => r.detail.clone(),
+        Kind::Process | Kind::Command | Kind::LibraryLink | Kind::LibrarySnippet => r.detail.clone(),
         _ => r.detail.rsplit('\\').next().unwrap_or(&r.detail).to_string(),
     }
 }
@@ -3359,7 +3415,7 @@ fn query_changed() {
     refresh();
     unsafe {
         let _ = KillTimer(st.wnd, T_SEARCH);
-        if fold(&st.query).chars().count() >= 2 {
+        if !st.local_library && fold(&st.query).chars().count() >= 2 {
             let delay = if processes::query(&st.query).is_some() || indice::ready() { 45 } else { 100 };
             SetTimer(st.wnd, T_SEARCH, delay, None);
         }
@@ -3461,11 +3517,76 @@ fn confirm_process_stop(target: processes::Target) {
     }), &executable);
 }
 
+fn library_entry(result: &Res) -> Option<library::Entry> {
+    let kind = if result.kind == Kind::LibraryLink { library::Kind::Link } else { library::Kind::Snippet };
+    s().library.iter().find(|entry| entry.kind == kind && entry.key == result.target).cloned()
+}
+
+fn edit_library(kind: library::Kind, entry: Option<library::Entry>) {
+    let position = place_rect();
+    let dpi = unsafe { comum::windows::Win32::UI::HiDpi::GetDpiForWindow(s().wnd) }.max(96);
+    close(false);
+    library::edit(position, dpi, kind, entry);
+    s().library = library::load();
+}
+
+fn use_library(entry: &library::Entry) {
+    if entry.kind == library::Kind::Snippet {
+        copy_text(&entry.value);
+        close(false);
+    } else {
+        let query = s().query.clone();
+        let alias = library::query(&query, &s().library).filter(|command| command.alias.is_some());
+        if alias.is_none() && entry.value.contains("{query}") {
+            s().query = format!("{} ", entry.key);
+            s().sel_all = false;
+            query_changed();
+        } else if let Some(url) = library::expand(entry, alias.map_or("", |command| command.text)) {
+            close(false);
+            shell::abrir(Some("open"), &url, "", "", SW_SHOWNORMAL);
+        }
+    }
+}
+
+fn library_actions(h: HWND, origin: POINT, entry: library::Entry) {
+    let open = if entry.kind == library::Kind::Link { tr("Abrir") } else { tr("Copiar") };
+    let items = [
+        MItem::new(open, 1).shortcut("Enter").icon(0xE8E5),
+        MItem::new(tr("Editar item…"), 2).icon(0xE70F),
+        MItem::new(tr("Remover item…"), 3).icon(0xE74D),
+    ];
+    match ctxmenu::show_items(h, origin, &items) {
+        1 => use_library(&entry),
+        2 => edit_library(entry.kind, Some(entry)),
+        3 => {
+            let detail = tr("Remover “{nome}” da biblioteca do Spotlight?").replace("{nome}", &entry.title);
+            close(false);
+            crate::alertas::confirm(&tr("Remover item?"), &detail, &tr("Remover"), Box::new(move || {
+                if library::remove(&entry).is_err() {
+                    crate::alertas::informar(&tr("Não foi possível salvar a biblioteca do Spotlight."), "", "");
+                }
+                s().library = library::load();
+            }), "");
+        }
+        _ => {}
+    }
+}
+
 fn row_actions(h: HWND, index: i32) {
     let st = s();
     let Some(result) = st.rows.get(index as usize).and_then(|row| st.res.get(row.res as usize)).cloned().filter(action_result) else {
         return;
     };
+    let k = sc();
+    let button = footer_button(st, st.h);
+    let mut origin = POINT { x: (button.left * k) as i32, y: (button.bottom * k) as i32 };
+    unsafe { let _ = comum::windows::Win32::Graphics::Gdi::ClientToScreen(h, &mut origin); }
+    if matches!(result.kind, Kind::LibraryLink | Kind::LibrarySnippet) {
+        if let Some(entry) = library_entry(&result) {
+            library_actions(h, origin, entry);
+        }
+        return;
+    }
     let target = process_target(st, &result).cloned().filter(|_| result.kind == Kind::Process);
     let commands = if let Some(target) = &target {
         vec![
@@ -3480,10 +3601,6 @@ fn row_actions(h: HWND, index: i32) {
             MItem::new(tr("Copiar caminho"), 3).icon(0xE8C8),
         ]
     };
-    let k = sc();
-    let button = footer_button(st, st.h);
-    let mut origin = POINT { x: (button.left * k) as i32, y: (button.bottom * k) as i32 };
-    unsafe { let _ = comum::windows::Win32::Graphics::Gdi::ClientToScreen(h, &mut origin); }
     let command = ctxmenu::show_items(h, origin, &commands);
     if let Some(target) = target {
         match command {
@@ -3517,6 +3634,16 @@ fn open_row(rowi: i32, reveal: bool) {
             return;
         }
         Kind::Status => return,
+        Kind::LibraryLink | Kind::LibrarySnippet => {
+            if let Some(entry) = library_entry(&r) {
+                use_library(&entry);
+            }
+            return;
+        }
+        Kind::LibraryNew => {
+            edit_library(if r.target == "link" { library::Kind::Link } else { library::Kind::Snippet }, None);
+            return;
+        }
         _ => {}
     }
     if r.kind == Kind::App && !reveal {
@@ -3802,7 +3929,7 @@ fn row_menu(h: HWND, l: LPARAM, i: i32) {
     animate();
     paint();
     let r = st.res[st.rows[i as usize].res as usize].clone();
-    if r.kind == Kind::Process {
+    if matches!(r.kind, Kind::Process | Kind::LibraryLink | Kind::LibrarySnippet) {
         row_actions(h, i);
         return;
     }
@@ -3941,6 +4068,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                     let _ = KillTimer(h, T_SEARCH);
                     let q = st.query.trim_end().to_string();
                     let gen = GEN.load(Ordering::Relaxed);
+                    if st.local_library { return LRESULT(0); }
                     if processes::query(&q).is_some() {
                         std::thread::spawn(move || {
                             let Some(results) = processes::query(&q).and_then(processes::Query::execute) else { return };
@@ -4686,6 +4814,7 @@ fn open_with(mode: i32) {
     st.index_waiting = false;
     st.files_done = false;
     st.process_results = None;
+    st.library = library::load();
     st.open_at = anim::now();
     unsafe {
         SetTimer(st.wnd, T_FRENTE, 300, None);
@@ -4720,7 +4849,7 @@ fn open_with(mode: i32) {
     if st.foto.is_some() {
         return;
     }
-    if !st.query.is_empty() && fold(&st.query).chars().count() >= 2 {
+    if !st.local_library && !st.query.is_empty() && fold(&st.query).chars().count() >= 2 {
         GEN.fetch_add(1, Ordering::Relaxed);
         unsafe { SetTimer(st.wnd, T_SEARCH, 10, None) };
     }
@@ -4751,7 +4880,8 @@ pub fn foto(tela_w: f32, tela_h: f32, busca: &str, modo: i32, circulos: bool) {
     scan_apps();
     st.query = busca.into();
     let command = processes::query(busca);
-    if command.is_none() && busca.chars().count() >= 2 {
+    st.library = library::load();
+    if command.is_none() && library::query(busca, &st.library).is_none() && busca.chars().count() >= 2 {
         let q = busca.trim_end().to_string();
         search_files(GEN.load(Ordering::Relaxed), q);
     }

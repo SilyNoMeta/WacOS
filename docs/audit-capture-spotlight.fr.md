@@ -18,6 +18,19 @@ Revue du 3 décembre 2026. Pour Capture, la référence est CleanShot X 5.0.4, y
 
 Une fonction de Capture doit être accessible depuis l’outil installé. Pour les raccourcis, le test doit couvrir l’usage depuis une autre application, les conflits et le redémarrage. Pour les effets d’image ou de vidéo, la vérification porte sur les pixels et sur le fichier rouvert après export. Une capture de fenêtre doit exclure les autres fenêtres qui la recouvrent. Un projet rééditable et l’image aplatie à partager ont des usages distincts.
 
+### Parcours implémentés sur le fork
+
+| Depuis WacOS | Ce qui a été vérifié |
+|---|---|
+| Caméra → Raccourcis clavier | Les raccourcis globaux par défaut sont Alt + 1, 2 ou 3 pour photographier un écran, une fenêtre ou une zone. Ajouter Maj déclenche la vidéo correspondante. Le formulaire français permet d’affecter, d’effacer et de rétablir les combinaisons. Un conflit simulé avec un autre programme conserve l’affectation précédente. |
+| Caméra → Autres captures | Sélection de texte ou de QR, décodage local et copie. Une fenêtre de test que l’on fait défiler à la verticale ou à l’horizontale a produit un assemblage identique au contenu d’origine. Ce mode demande de faire défiler la zone en laissant une partie de la vue précédente visible. |
+| Vignette et historique | Le clic molette sur la caméra ouvre l’historique. Il permet de filtrer les images, vidéos et GIF, restaurer une vignette, épingler une image ou retirer puis réafficher une entrée. Le retrait laisse le fichier en place. Le verrouillage d’une image épinglée laisse passer les clics vers la fenêtre située dessous. |
+| Éditeur d’images | Flèches, formes, texte, surlignage, numérotation, projecteur, flou, mosaïque et masque opaque. Les images déposées deviennent des calques repositionnables. Recadrage, redimensionnement exact, arrière-plans et préréglages sont disponibles dans l’éditeur. Les tests ont rouvert un rendu aplati avec masquage et un projet local avec source et calques séparés. Le projet peut contenir l’original, y compris sous un masque. |
+| Enregistrement | Captures écran, zone et fenêtre isolée, choix du format et de la cadence, pause et reprise. Le test d’isolation a filmé une fenêtre synthétique rouge entièrement recouverte par une fenêtre bleue. L’enregistrement contenait la fenêtre rouge. Le test de mixage utilise deux sources audio synthétiques. |
+| Studio vidéo | L’ouverture d’une vidéo depuis l’historique donne accès au montage, au cadrage, aux zooms, au pointeur, à la caméra et à l’export MP4 ou GIF. Un export MP4 avec caméra synthétique a été relu après retrait de la piste caméra de travail. Un GIF animé a également été décodé. Les tests de webcam et de micro n’ont utilisé aucun périphérique personnel. |
+
+Le moteur OCR utilise les langues disponibles dans Windows. Les supports de travail du Studio sont locaux. Les pistes de caméra et de pointeur servent au montage lorsque leurs options sont activées. La vidéo exportée peut être partagée seule. Le mode présentation sait suspendre les notifications de WacOS. Le démarrage programmatique d’une session de concentration Windows complète est une fonctionnalité à accès restreint. [Documentation Microsoft](https://learn.microsoft.com/en-us/uwp/api/windows.ui.shell.focussessionmanager.trystartfocussession)
+
 ## Spotlight
 
 Alfred documente les actions contextuelles sur un résultat et les recherches de fichiers par mot-clé. Raycast propose aussi un catalogue de commandes utilisables au clavier. Pour WacOS, les cas prioritaires sont la recherche indexée, les actions sur fichiers et l’identification d’un processus par nom, PID ou port local. [Alfred](https://www.alfredapp.com/help/features/) · [Raycast](https://www.raycast.com/)
@@ -36,3 +49,5 @@ Pour arrêter le propriétaire d’un port, le lanceur doit afficher le nom, le 
 | Temps du moteur sur cet essai | Sans réutiliser les résultats intermédiaires, médiane de 56,13 ms et 95ᵉ percentile de 77,59 ms. Avec le cache de préfixes, médiane de 0,42 ms et 95ᵉ percentile de 68,27 ms. Ces mesures excluent le délai de saisie de 45 ms et le rendu de la fenêtre. Une nouvelle recherche sans préfixe réutilisable parcourt l’index. |
 
 Le panneau **Actions** s’ouvre au clavier avec **Ctrl + K**. Sur un fichier, il propose l’ouverture, l’affichage dans le Finder et la copie du chemin. Sur un processus, il propose aussi la copie du PID et l’arrêt avec confirmation. Les commandes locales acceptent notamment `processus node`, `pid 1234`, `port 3000` et `kill port 3000`. [Actions dans Alfred](https://www.alfredapp.com/help/features/) · [Recherche de fichiers dans Raycast](https://manual.raycast.com/file-search)
+
+Les commandes **liens** et **extraits** ouvrent deux bibliothèques locales. Un lien rapide peut contenir `{query}`. Le lanceur encode la saisie avant d’ouvrir l’URL. Un extrait peut contenir plusieurs lignes et se copie dans le presse-papiers sur demande. Les essais ont couvert la persistance du texte Unicode, le changement de mot-clé et la suppression d’une entrée.

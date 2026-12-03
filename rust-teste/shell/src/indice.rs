@@ -793,3 +793,60 @@ pub fn teste(q: &str) {
         println!("  {} {} ({})", h.score, h.path, if h.dir { "pasta" } else { "arquivo" });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(names: impl IntoIterator<Item = String>) -> Index {
+        let mut ix = Index::default();
+        for (i, label) in std::iter::once("C:\\Fixture".into()).chain(names).enumerate() {
+            let name = ix.names.len() as u32;
+            ix.names.extend(label.encode_utf16());
+            ix.nodes.push(Node {
+                name,
+                len: (ix.names.len() as u32 - name) as u16,
+                parent: if i == 0 { ROOT } else { 0 },
+                dir: u16::from(i == 0),
+                mtime: i as u64,
+            });
+        }
+        ix
+    }
+
+    fn lookup(query: &str) -> Vec<(String, String, i32, bool)> {
+        let mut hits = Vec::new();
+        search(query, 2, || false, &mut hits);
+        hits.into_iter().map(|hit| (hit.path, hit.name, hit.score, hit.dir)).collect()
+    }
+
+    #[test]
+    fn prefix_cache_preserves_results_and_is_invalidated_on_index_replacement() {
+        replace_index(fixture(
+            (0..100).map(|i| format!("Échantillon {i:03}.txt"))
+                .chain(["Échantillon spécial.txt".into(), "Autre.txt".into()]),
+        ));
+        READY.store(true, Ordering::Relaxed);
+        let keys = ["ech", "echa", "echantillon", "echantillon special", "echa"];
+        let baseline = keys.map(|query| {
+            clear_prefixes();
+            lookup(query)
+        });
+        clear_prefixes();
+        for (query, expected) in keys.into_iter().zip(&baseline) {
+            assert_eq!(lookup(query), *expected, "query {query}");
+        }
+        assert_eq!(baseline[3][0].1, "Échantillon spécial.txt");
+        assert!(PREFIXES.lock().unwrap().iter().any(|prefix| prefix.ids.len() > 2));
+        let mut hits = Vec::new();
+        search("echantillon", 2, || true, &mut hits);
+        assert!(hits.is_empty());
+
+        replace_index(fixture(["Sans rapport.txt".into(), "Échange nouveau.txt".into()]));
+        assert!(PREFIXES.lock().unwrap().is_empty());
+        assert_eq!(lookup("ech")[0].1, "Échange nouveau.txt");
+        assert!(lookup("echantillon").is_empty());
+        replace_index(Index::default());
+        READY.store(false, Ordering::Relaxed);
+    }
+}
