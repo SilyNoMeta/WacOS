@@ -672,6 +672,42 @@ fn placeholder(r: RectF, game: &Game, p: Palette) {
     );
 }
 
+fn hero_button(r: RectF, value: &str, action: Action, over_art: bool, p: Palette) {
+    let hot = hovered(&action);
+    let dark_glass = over_art || p.dark;
+    let fg = if dark_glass { rgb(0xffffff) } else { p.text };
+    let tint = if dark_glass {
+        rgb(0xf1f4ff)
+    } else {
+        rgb(0x243b62)
+    };
+    let alpha = if dark_glass {
+        if hot {
+            0.29
+        } else {
+            0.17
+        }
+    } else if hot {
+        0.18
+    } else {
+        0.09
+    };
+    fill(r, opacity(tint, alpha), 19.0);
+    stroke_rect(r, opacity(tint, if hot { 0.66 } else { 0.40 }), 19.0, 1.0);
+    icon(
+        Icon::Play,
+        pt(r.left + 21.0, (r.top + r.bottom) / 2.0),
+        fg,
+        1.04,
+    );
+    label(
+        value,
+        rf(r.left + 37.0, r.top, r.right - 12.0, r.bottom),
+        fg,
+    );
+    point(r, action, p);
+}
+
 fn home(w: f32, h: f32, p: Palette) -> bool {
     let history = recent_games();
     let featured = history.first().cloned().or_else(|| {
@@ -728,9 +764,14 @@ fn home(w: f32, h: f32, p: Palette) -> bool {
                 opacity(rgb(0x000000), 0.0),
             );
             gradient(
-                rf(hero.left, hero.top + hero_h * 0.28, hero.right, hero.bottom),
+                rf(hero.left, hero.top + hero_h * 0.20, hero.right, hero.bottom),
                 opacity(rgb(0x0b0d13), 0.0),
                 opacity(rgb(0x0b0d13), 0.97),
+            );
+            gradient(
+                rf(hero.left, hero.bottom - 31.0, hero.right, hero.bottom),
+                opacity(p.back, 0.0),
+                p.back,
             );
         } else {
             gradient(hero, p.card, p.back);
@@ -739,24 +780,17 @@ fn home(w: f32, h: f32, p: Palette) -> bool {
         text(
             &game.name,
             &state().view.hero_title,
-            rf(x, hero.bottom - 128.0, w - x, hero.bottom - 68.0),
+            rf(x, hero.bottom - 136.0, w - x, hero.bottom - 76.0),
             fg,
         );
-        let resume = rf(x, hero.bottom - 61.0, x + 153.0, hero.bottom - 23.0);
+        let resume = rf(x, hero.bottom - 69.0, x + 145.0, hero.bottom - 31.0);
         if app2d::modo_foto() || !matches!(game.launch, library::Launch::Unavailable) {
             let value = if history.is_empty() {
                 t("Jogar", "Play", "Jouer")
             } else {
                 t("Retomar", "Resume", "Reprendre")
             };
-            button(
-                resume,
-                &value,
-                Some(Icon::Play),
-                Action::Resume(game.id),
-                true,
-                p,
-            );
+            hero_button(resume, &value, Action::Resume(game.id), over_art, p);
         } else {
             label(
                 &t("Indisponível", "Unavailable", "Indisponible"),
