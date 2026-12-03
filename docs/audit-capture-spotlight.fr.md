@@ -25,3 +25,14 @@ Alfred documente les actions contextuelles sur un résultat et les recherches de
 Le Spotlight de départ tient déjà son propre index de noms en mémoire, le sauvegarde sur disque et écoute les changements du système de fichiers. Il peut aussi interroger Windows Search. Il apprend quelles applications sont ouvertes et adapte son interface aux thèmes de WacOS. La mesure de performance doit distinguer le premier affichage, une recherche sur index chaud et le comportement si Windows Search est indisponible. Une réponse arrivée en retard ne doit pas remplacer les résultats de la saisie suivante.
 
 Pour arrêter le propriétaire d’un port, le lanceur doit afficher le nom, le PID et l’adresse locale avant confirmation. Il doit revérifier l’identité du processus et la possession du port au moment de l’arrêt. Les essais de terminaison utilisent exclusivement un processus témoin créé pour le test.
+
+### Résultats de la revue de Spotlight
+
+| Vérification | Résultat observé |
+|---|---|
+| Recherche par port | Deux processus témoins partageaient le même numéro de port. L’un écoutait en TCP et l’autre avait ouvert une socket UDP. Spotlight a identifié les adresses IPv4 et IPv6. Après sélection et confirmation du processus TCP, le témoin UDP était toujours actif. |
+| Changement de cible | Une date de création différente, un PID invalide ou un port qui n’appartenait plus au processus ont empêché l’arrêt. La vérification de l’identité et l’arrêt utilisent le même handle Windows. |
+| Recherche de fichier pendant la frappe | Sur un index de 3 015 875 entrées, 126 requêtes ont reproduit une saisie progressive et des retours arrière. Les chemins, les scores et l’ordre des résultats ont été comparés entre les deux modes. |
+| Temps du moteur sur cet essai | Sans réutiliser les résultats intermédiaires, médiane de 56,13 ms et 95ᵉ percentile de 77,59 ms. Avec le cache de préfixes, médiane de 0,42 ms et 95ᵉ percentile de 68,27 ms. Ces mesures excluent le délai de saisie de 45 ms et le rendu de la fenêtre. Une nouvelle recherche sans préfixe réutilisable parcourt l’index. |
+
+Le panneau **Actions** s’ouvre au clavier avec **Ctrl + K**. Sur un fichier, il propose l’ouverture, l’affichage dans le Finder et la copie du chemin. Sur un processus, il propose aussi la copie du PID et l’arrêt avec confirmation. Les commandes locales acceptent notamment `processus node`, `pid 1234`, `port 3000` et `kill port 3000`. [Actions dans Alfred](https://www.alfredapp.com/help/features/) · [Recherche de fichiers dans Raycast](https://manual.raycast.com/file-search)

@@ -1572,7 +1572,8 @@ fn chips() -> Vec<String> {
 }
 fn has_chips() -> bool {
     let st = s();
-    (mode_panel() && st.mode != 3) || (liquid::golden() && st.mode == 0 && !st.query.is_empty())
+    processes::query(&st.query).is_none()
+        && ((mode_panel() && st.mode != 3) || (liquid::golden() && st.mode == 0 && !st.query.is_empty()))
 }
 /// macOS 27: com fichas, a lista começa 6 abaixo delas
 fn list_top() -> f32 {
@@ -2215,8 +2216,13 @@ fn sym(rt: &ID2D1RenderTarget, name: &str, r: RectF, br: &ID2D1SolidColorBrush) 
 unsafe fn draw_icon(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: &Res, bx: RectF, p: &Pal) {
     if matches!(r.kind, Kind::Command | Kind::Process | Kind::Status) {
         br.SetColor(&p.text2);
-        let symbol = if r.kind == Kind::Status { "info.circle" } else { "terminal" };
-        sym(rt, symbol, bx, br);
+        let symbol = match r.kind {
+            Kind::Status => "info.circle.fill",
+            Kind::Process if r.detail.contains("TCP ") || r.detail.contains("UDP ") => "network",
+            Kind::Process => "waveform",
+            _ => "keyboard",
+        };
+        sym(rt, symbol, inflate(bx, -(bx.right - bx.left) * 0.13), br);
         return;
     }
     if r.kind == Kind::Ai {

@@ -5,10 +5,10 @@
 //! reiniciou: indice.db.vivo); depois o vigia das pastas relê só as que mudaram. A busca é uma passada na memória.
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
@@ -56,6 +56,23 @@ static READY: AtomicBool = AtomicBool::new(false);
 static DEAD: AtomicU64 = AtomicU64::new(0);
 static ULTIMA_COMPLETA: AtomicU64 = AtomicU64::new(0);
 static FILE: OnceLock<String> = OnceLock::new();
+const PREFIX_CACHE_SIZE: usize = 6;
+const PREFIX_CANDIDATE_LIMIT: usize = 180_000;
+struct Prefix {
+    query: Vec<u16>,
+    ids: Arc<[u32]>,
+}
+static PREFIXES: Mutex<VecDeque<Prefix>> = Mutex::new(VecDeque::new());
+
+fn clear_prefixes() {
+    PREFIXES.lock().unwrap().clear();
+}
+
+fn replace_index(ix: Index) {
+    let mut previous = IDX.write().unwrap();
+    *previous = ix;
+    clear_prefixes();
+}
 
 fn file() -> &'static str {
     FILE.get().map(|s| s.as_str()).unwrap_or("")
@@ -253,7 +270,7 @@ fn rebuild() {
     ix.names.shrink_to_fit();
     save(&ix);
     ULTIMA_COMPLETA.store(agora_ft(), Ordering::Relaxed);
-    *IDX.write().unwrap() = ix;
+    replace_index(ix);
     DEAD.store(0, Ordering::Relaxed);
     READY.store(true, Ordering::Relaxed);
     log!("índice: {n} itens em {} ms ({per_root})", unsafe { GetTickCount() } - t0);
@@ -442,6 +459,7 @@ fn incremental(dirs: &[String]) -> bool {
         ix.nodes.push(n);
     }
     ix.names.extend_from_slice(&add.names);
+    clear_prefixes();
     DEAD.fetch_add(dead, Ordering::Relaxed);
     log!("índice: {} pasta(s) relidas em {} ms (+{}, -{dead})", targets.len(), unsafe { GetTickCount() } - t0, add.nodes.len());
     true
@@ -636,7 +654,7 @@ pub fn start() {
         let loaded = load(&mut ix);
         if loaded {
             let n = ix.nodes.len();
-            *IDX.write().unwrap() = ix;
+            replace_index(ix);
             READY.store(true, Ordering::Relaxed);
             log!("índice: {n} itens lidos do disco");
             // com o índice salvo a busca já funciona: a varredura nova espera o login assentar
@@ -685,21 +703,23 @@ pub fn search(folded: &str, max: usize, cancelled: impl Fn() -> bool, out: &mut 
     }
     let ix = IDX.read().unwrap();
     let q: Vec<u16> = folded.encode_utf16().collect();
+    // O lock do índice mantém os ids válidos até o fim da consulta; mutações invalidam
+    // todos os prefixos sob o mesmo lock de escrita. Um prefixo contém todos os candidatos.
+    let cached = PREFIXES.lock().unwrap().iter().filter(|prefix| q.starts_with(&prefix.query))
+        .max_by_key(|prefix| prefix.query.len()).map(|prefix| Arc::clone(&prefix.ids));
     let first = q[0];
     let tail = &q[1..];
     let fold = fold_table();
     let mut cands: Vec<(u32, i32, u64)> = Vec::new();
-    for (i, n) in ix.nodes.iter().enumerate() {
-        if i & 0xFFFF == 0 && cancelled() {
-            return;
-        }
+    let mut match_node = |id: u32| {
+        let n = &ix.nodes[id as usize];
         if n.parent == ROOT || (n.len as usize) < q.len() {
-            continue;
+            return;
         }
         let s_ = &ix.names[n.name as usize..n.name as usize + n.len as usize];
         let Some(hit) = s_.windows(q.len()).position(|w_| {
             fold[w_[0] as usize] == first && w_[1..].iter().zip(tail).all(|(a, b)| fold[*a as usize] == *b)
-        }) else { continue };
+        }) else { return };
         let score = if hit == 0 {
             if s_.len() == q.len() {
                 120
@@ -711,7 +731,32 @@ pub fn search(folded: &str, max: usize, cancelled: impl Fn() -> bool, out: &mut 
         } else {
             50
         };
-        cands.push((i as u32, score, n.mtime));
+        cands.push((id, score, n.mtime));
+    };
+    if let Some(ids) = cached {
+        for (i, &id) in ids.iter().enumerate() {
+            if i & 0x0FFF == 0 && cancelled() {
+                return;
+            }
+            match_node(id);
+        }
+    } else {
+        for i in 0..ix.nodes.len() {
+            if i & 0xFFFF == 0 && cancelled() {
+                return;
+            }
+            match_node(i as u32);
+        }
+    }
+    if cancelled() {
+        return;
+    }
+    if cands.len() <= PREFIX_CANDIDATE_LIMIT {
+        let ids = cands.iter().map(|candidate| candidate.0).collect();
+        let mut prefixes = PREFIXES.lock().unwrap();
+        prefixes.retain(|prefix| prefix.query != q);
+        prefixes.push_front(Prefix { query: q, ids });
+        prefixes.truncate(PREFIX_CACHE_SIZE);
     }
     let order = |a: &(u32, i32, u64), b: &(u32, i32, u64)| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0));
     if cands.len() > max {
@@ -737,7 +782,7 @@ pub fn teste(q: &str) {
         return;
     }
     let n = ix.nodes.len();
-    *IDX.write().unwrap() = ix;
+    replace_index(ix);
     READY.store(true, Ordering::Relaxed);
     let t1 = unsafe { GetTickCount() };
     let mut hits = Vec::new();
