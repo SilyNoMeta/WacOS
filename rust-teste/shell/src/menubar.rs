@@ -2291,6 +2291,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         h.r.left += offset;
         h.r.right += offset;
         let (r, kind) = (h.r, h.kind);
+        rt.SetTransform(&original);
         highlight_hit(r, kind, index);
         br.SetColor(&fg_or_lit());
         rt.SetTransform(&mat::mul(&mat::trans(offset, 0.0), &original));
