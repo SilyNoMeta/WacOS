@@ -84,8 +84,8 @@ pub(super) fn configure() -> bool {
         .collect();
     a.selected = fixture.selected.map(|index| index.to_string());
     a.page = match fixture.page {
-        Some(FixturePage::Library) => Page::Library,
-        Some(FixturePage::Home) | None => Page::Home,
+        Some(FixturePage::Home) => Page::Home,
+        Some(FixturePage::Library) | None => Page::Library,
     };
     a.prefs.recently_played = fixture
         .recently_played

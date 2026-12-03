@@ -8,7 +8,8 @@ use std::mem::ManuallyDrop;
 use std::path::Path;
 
 const BAR: f32 = 48.0;
-const NAV_BOTTOM: f32 = 59.0;
+const NAV_BOTTOM: f32 = BAR;
+const SIDEBAR: f32 = 148.0;
 const INSET: f32 = 22.0;
 const GAP: f32 = 18.0;
 const SPLIT: f32 = 1020.0;
@@ -86,6 +87,7 @@ impl Resources {
 pub struct Palette {
     dark: bool,
     back: Cor,
+    sidebar: Cor,
     hover: Cor,
     card: Cor,
     text: Cor,
@@ -113,6 +115,7 @@ impl Palette {
         Self {
             dark,
             back: c(0x1e1f26, 0xf6f6f9),
+            sidebar: c(0x181a24, 0xebedf4),
             hover: c(0x314579, 0xd1e1ff),
             card: c(0x2a2d37, 0xf0f0f5),
             text: c(0xf7f8ff, 0x141824),
@@ -270,6 +273,7 @@ enum Icon {
     Close,
     Refresh,
     Search,
+    Settings,
     Plus,
 }
 
@@ -293,6 +297,15 @@ fn icon(kind: Icon, at: Ponto, c: Cor, scale: f32) {
     let path = |items: &[(f32, f32)]| segments(at, items, scale, c, st);
     match kind {
         Icon::Search => app2d::icon_search(at, c, scale),
+        Icon::Settings => {
+            circle(at, 5.3 * scale, c, false, st);
+            circle(at, 2.0 * scale, c, false, st);
+            for step in 0..8 {
+                let angle = step as f32 * std::f32::consts::FRAC_PI_4;
+                let (s, n) = angle.sin_cos();
+                path(&[(n * 5.3, s * 5.3), (n * 7.3, s * 7.3)]);
+            }
+        }
         Icon::Plus => app2d::icon_plus(at, c, 6.0 * scale),
         Icon::Library => {
             stroke_rect(box_at(-7.0, -7.0, 14.0, 14.0), c, 2.0, st);
@@ -446,122 +459,71 @@ fn traffic() {
     }
 }
 
-fn navigation_layout(w: f32) -> (RectF, [f32; 2], RectF) {
-    let nav_w = (w - 188.0).clamp(270.0, 420.0);
-    let nav = rf((w - nav_w) / 2.0, 8.0, (w + nav_w) / 2.0, BAR);
-    let tabs = [96.0, 136.0];
-    let search = rf(
-        nav.left + 8.0 + tabs.iter().sum::<f32>(),
-        nav.top + 4.0,
-        nav.right - 4.0,
-        nav.bottom - 4.0,
-    );
-    (nav, tabs, search)
-}
-
 pub(super) fn search_bounds(w: f32) -> RectF {
-    navigation_layout(w).2
+    let right = w - 56.0;
+    rf(right - (w * 0.26).clamp(175.0, 256.0), 11.0, right, BAR - 10.0)
 }
 
-fn navigation(w: f32, over_art: bool, p: Palette) {
-    let (nav, tabs, search) = navigation_layout(w);
-    let dark_glass = over_art || p.dark;
-    let glass = if dark_glass {
-        rgb(0x20232b)
-    } else {
-        rgb(0xffffff)
-    };
-    let fg = if dark_glass { rgb(0xffffff) } else { p.text };
-    let muted = if dark_glass { rgb(0xd7dbe6) } else { p.dim };
-    fill(
-        rf(
-            nav.left - 2.0,
-            nav.top + 2.0,
-            nav.right + 2.0,
-            nav.bottom + 5.0,
-        ),
-        opacity(rgb(0x000000), if dark_glass { 0.22 } else { 0.08 }),
-        23.0,
-    );
-    fill(nav, opacity(glass, 0.83), 20.0);
-    stroke_rect(nav, opacity(fg, 0.18), 20.0, 1.0);
-    app2d::bar_button(nav);
-
-    for (index, (page, symbol, name)) in [
-        (Page::Home, Icon::Controller, t("Início", "Home", "Accueil")),
-        (
-            Page::Library,
-            Icon::Library,
-            t("Biblioteca", "Library", "Bibliothèque"),
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let left = nav.left + 4.0 + if index == 0 { 0.0 } else { tabs[0] };
-        let tab = rf(left, nav.top + 4.0, left + tabs[index], nav.bottom - 4.0);
-        let action = Action::Page(page);
-        let active = (state().page == Page::Home) == (page == Page::Home);
-        if active || hovered(&action) {
-            fill(tab, opacity(fg, if active { 0.16 } else { 0.08 }), 16.0);
-        }
-        icon(
-            symbol,
-            pt(left + 15.0, (tab.top + tab.bottom) / 2.0),
-            fg,
-            0.83,
-        );
-        label(
-            &name,
-            rf(left + 28.0, tab.top, tab.right - 4.0, tab.bottom),
-            fg,
-        );
-        point(tab, action, p);
-    }
+fn toolbar(w: f32, p: Palette) {
+    fill(rf(0.0, 0.0, w, BAR), p.back, 0.0);
+    line(pt(0.0, BAR - 0.5), pt(w, BAR - 0.5), p.rule, 1.0);
+    center(&title(), rf(w / 2.0 - 57.0, 0.0, w / 2.0 + 57.0, BAR), p.text);
+    let search = search_bounds(w);
     let search_open = !app2d::s().field.h.is_invalid();
-    fill(
-        search,
-        if search_open {
-            p.field
-        } else {
-            opacity(fg, 0.09)
-        },
-        16.0,
-    );
-    icon(
-        Icon::Search,
-        pt(search.left + 16.0, (search.top + search.bottom) / 2.0),
-        if search_open { p.dim } else { muted },
-        0.83,
-    );
+    fill(search, p.field, 8.0);
+    stroke_rect(search, if search_open { p.accent } else { p.outline }, 8.0, 0.8);
+    icon(Icon::Search, pt(search.left + 15.0, BAR / 2.0), p.dim, 0.83);
     if !search_open {
         let query = state().search.clone();
         let value = if query.is_empty() {
-            t("Buscar", "Search", "Rechercher")
+            t("Buscar jogos", "Search games", "Rechercher des jeux")
         } else {
             query
         };
-        body(
-            &value,
-            rf(
-                search.left + 30.0,
-                search.top,
-                search.right - 7.0,
-                search.bottom,
-            ),
-            muted,
-        );
+        body(&value, rf(search.left + 28.0, search.top, search.right - 7.0, search.bottom), p.dim);
     }
     point(search, Action::Search, p);
+    app2d::bar_button(search);
+
+    let settings = rf(w - 43.0, 8.0, w - 13.0, BAR - 8.0);
+    let action = Action::Settings;
+    if hovered(&action) {
+        fill(settings, p.card, 7.0);
+    }
+    icon(Icon::Settings, pt(w - 28.0, BAR / 2.0), p.dim, 1.0);
+    point(settings, action, p);
+    app2d::bar_button(settings);
     traffic();
 }
 
+fn sidebar(h: f32, p: Palette) {
+    fill(rf(0.0, BAR, SIDEBAR, h), p.sidebar, 0.0);
+    line(pt(SIDEBAR - 0.5, BAR), pt(SIDEBAR - 0.5, h), p.rule, 1.0);
+    for (i, (page, symbol, name)) in [
+        (Page::Library, Icon::Library, t("Biblioteca", "Library", "Bibliothèque")),
+        (Page::Favorites, Icon::Star, t("Favoritos", "Favorites", "Favoris")),
+        (Page::Sources, Icon::Folder, t("Fontes", "Sources", "Sources")),
+        (Page::Home, Icon::Controller, t("Início", "Home", "Accueil")),
+    ].into_iter().enumerate() {
+        let y = BAR + 14.0 + i as f32 * 33.0;
+        let r = rf(9.0, y, SIDEBAR - 9.0, y + 29.0);
+        let action = Action::Page(page);
+        let active = state().page == page;
+        if active || hovered(&action) {
+            fill(r, if active { p.hover } else { p.card }, 6.0);
+        }
+        let ink = if active { p.accent } else { p.dim };
+        icon(symbol, pt(25.0, y + 14.5), ink, 0.85);
+        label(&name, rf(39.0, r.top, r.right - 5.0, r.bottom), p.text);
+        point(r, action, p);
+    }
+}
 fn split_at(w: f32) -> Option<f32> {
     (w >= SPLIT).then(|| w - (w * 0.31).clamp(345.0, 470.0))
 }
 
 pub fn detail_at(x: f32) -> bool {
-    if !state().details || state().page == Page::Sources {
+    if x < SIDEBAR || !state().details || state().page == Page::Sources {
         return false;
     }
     state().page == Page::Home || split_at(app2d::size().width).is_none_or(|split| x >= split)
@@ -579,7 +541,7 @@ fn library_toolbar(r: RectF, p: Palette) -> f32 {
     text(
         &title,
         &state().view.section,
-        rf(r.left + INSET, top - 4.0, right - 372.0, top + 39.0),
+        rf(r.left + INSET, top - 4.0, right - 178.0, top + 39.0),
         p.text,
     );
     let plus = rf(right - 35.0, top, right, top + 34.0);
@@ -589,28 +551,7 @@ fn library_toolbar(r: RectF, p: Palette) -> f32 {
         button(refresh, "", Some(Icon::Refresh), Action::Refresh, false, p);
         return plus.bottom + 18.0;
     }
-    let sources = rf(plus.left - 94.0, top, plus.left - 8.0, plus.bottom);
-    button(
-        sources,
-        &t("Fontes", "Sources", "Sources"),
-        None,
-        Action::Page(Page::Sources),
-        false,
-        p,
-    );
-    let mut filter_right = sources.left - 8.0;
-    if page != Page::Favorites {
-        let favorites = rf(filter_right - 93.0, top, filter_right, plus.bottom);
-        button(
-            favorites,
-            &t("Favoritos", "Favorites", "Favoris"),
-            None,
-            Action::Page(Page::Favorites),
-            false,
-            p,
-        );
-        filter_right = favorites.left - 8.0;
-    }
+    let filter_right = plus.left - 8.0;
     let source = rf(filter_right - 122.0, top, filter_right, plus.bottom);
     let value = state()
         .filter
@@ -708,7 +649,8 @@ fn hero_button(r: RectF, value: &str, action: Action, over_art: bool, p: Palette
     point(r, action, p);
 }
 
-fn home(w: f32, h: f32, p: Palette) -> bool {
+fn home(r: RectF, p: Palette) {
+    let (w, h) = (width(r), height(r));
     let history = recent_games();
     let featured = history.first().cloned().or_else(|| {
         state()
@@ -744,8 +686,8 @@ fn home(w: f32, h: f32, p: Palette) -> bool {
     let content_h = hero_h + row_h;
     let scroll = state().scroll.min((content_h - h).max(0.0));
     state().scroll = scroll;
-    let hero = rf(0.0, -scroll, w, hero_h - scroll);
-    let mut over_art = false;
+    let hero = rf(r.left, r.top - scroll, r.right, r.top + hero_h - scroll);
+    app2d::push_clip(r);
 
     if let Some(game) = featured {
         request_art(&game);
@@ -754,7 +696,7 @@ fn home(w: f32, h: f32, p: Palette) -> bool {
             .as_ref()
             .and_then(|path| state().view.image(path))
             .or_else(|| game.art.as_ref().and_then(|path| state().view.image(path)));
-        over_art = bitmap.is_some();
+        let over_art = bitmap.is_some();
         let fg = if over_art { rgb(0xffffff) } else { p.text };
         if let Some(bitmap) = bitmap {
             picture(&bitmap, hero, 0.0, false);
@@ -776,22 +718,22 @@ fn home(w: f32, h: f32, p: Palette) -> bool {
         } else {
             gradient(hero, p.card, p.back);
         }
-        let x = INSET + 4.0;
+        let x = r.left + INSET + 4.0;
         text(
             &game.name,
             &state().view.hero_title,
-            rf(x, hero.bottom - 136.0, w - x, hero.bottom - 76.0),
+            rf(x, hero.bottom - 136.0, r.right - INSET, hero.bottom - 76.0),
             fg,
         );
         let resume = rf(x, hero.bottom - 69.0, x + 145.0, hero.bottom - 31.0);
-        if app2d::modo_foto() || !matches!(game.launch, library::Launch::Unavailable) {
+        if resume.top >= r.top && (app2d::modo_foto() || !matches!(game.launch, library::Launch::Unavailable)) {
             let value = if history.is_empty() {
                 t("Jogar", "Play", "Jouer")
             } else {
                 t("Retomar", "Resume", "Reprendre")
             };
             hero_button(resume, &value, Action::Resume(game.id), over_art, p);
-        } else {
+        } else if resume.top >= r.top {
             label(
                 &t("Indisponível", "Unavailable", "Indisponible"),
                 resume,
@@ -815,12 +757,12 @@ fn home(w: f32, h: f32, p: Palette) -> bool {
         text(
             &status,
             &state().view.section,
-            rf(INSET, hero.bottom - 120.0, w - INSET, hero.bottom - 74.0),
+            rf(r.left + INSET, hero.bottom - 120.0, r.right - INSET, hero.bottom - 74.0),
             p.text,
         );
-        if !state().busy {
+        if !state().busy && hero.bottom - 65.0 >= r.top {
             button(
-                rf(INSET, hero.bottom - 65.0, INSET + 172.0, hero.bottom - 28.0),
+                rf(r.left + INSET, hero.bottom - 65.0, r.left + INSET + 172.0, hero.bottom - 28.0),
                 &t("Adicionar pasta", "Add folder", "Ajouter un dossier"),
                 Some(Icon::Folder),
                 Action::AddFirstFolder,
@@ -830,8 +772,8 @@ fn home(w: f32, h: f32, p: Palette) -> bool {
         }
     }
 
-    let x = INSET + 4.0;
-    let right = w - x;
+    let x = r.left + INSET + 4.0;
+    let right = r.right - INSET - 4.0;
     let y = hero.bottom + 14.0;
     let heading = if history.is_empty() && !row.is_empty() {
         t(
@@ -919,37 +861,26 @@ fn home(w: f32, h: f32, p: Palette) -> bool {
                 p.text,
             );
         }
-        if top < h && bounds.bottom > 0.0 {
+        if top < r.bottom && bounds.bottom > r.top {
             point(
-                rf(left, top.max(0.0), art.right, bounds.bottom.min(h)),
+                rf(left, top.max(r.top), art.right, bounds.bottom.min(r.bottom)),
                 action,
                 p,
             );
         }
     }
-    scrollbar(
-        rf(0.0, 0.0, w, h),
-        NAV_BOTTOM,
-        (content_h - h).max(0.0),
-        scroll,
-        p,
-    );
-    over_art
+    app2d::pop_clip();
+    scrollbar(r, r.top, (content_h - h).max(0.0), scroll, p);
 }
 
 fn gallery(r: RectF, top: f32, p: Palette) {
     let all = visible();
     let a = state();
-    let free = (width(r) - 2.0 * INSET).min(752.0);
-    let left = r.left + (width(r) - free) / 2.0;
-    let cols = if free >= 558.0 {
-        3
-    } else if free >= 311.0 {
-        2
-    } else {
-        1
-    };
-    let card_w = (free - GAP * (cols - 1) as f32) / cols as f32;
+    let free = width(r) - 2.0 * INSET;
+    let left = r.left + INSET;
+    let cols = (((free + GAP) / (176.0 + GAP)) as usize).clamp(1, if free >= 1110.0 { 5 } else { 4 });
+    let card_limit = ((r.bottom - top - 42.0) / 1.5).clamp(115.0, 230.0);
+    let card_w = ((free - GAP * (cols - 1) as f32) / cols as f32).min(card_limit);
     let cover_h = card_w * 1.5;
     let step = cover_h + 54.0;
     let rows = all.len().div_ceil(cols);
@@ -1387,14 +1318,13 @@ pub fn paint() {
     let (w, h) = (size.width, size.height);
     let current = selected().filter(|_| state().details);
     let page = state().page;
-    let mut over_art = false;
     if page == Page::Home && current.is_none() {
-        over_art = home(w, h, p);
+        home(rf(SIDEBAR, NAV_BOTTOM, w, h), p);
     } else {
         let split = current
             .as_ref()
             .and_then(|_| (page != Page::Home).then(|| split_at(w)).flatten());
-        let content = rf(0.0, NAV_BOTTOM, split.unwrap_or(w), h);
+        let content = rf(SIDEBAR, NAV_BOTTOM, split.unwrap_or(w), h);
         if let (None, Some(game)) = (split, current.as_ref()) {
             details(content, game, false, p);
         } else {
@@ -1410,7 +1340,8 @@ pub fn paint() {
         }
     }
     let content_points = state().points.len();
-    navigation(w, over_art, p);
+    toolbar(w, p);
+    sidebar(h, p);
     state().points.rotate_left(content_points);
     app2d::end_paint();
 }

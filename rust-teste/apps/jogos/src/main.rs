@@ -30,6 +30,7 @@ enum Page {
 #[derive(Clone, PartialEq, Eq)]
 enum Action {
     Page(Page),
+    Settings,
     Search,
     SourceFilter,
     AddFolder,
@@ -365,6 +366,20 @@ fn dispatch(action: Action, bounds: RectF) {
             a.page = page;
             a.details = false;
             reset_scroll();
+        }
+        Action::Settings => {
+            let rows = [
+                (1, t("Gerenciar fontes…", "Manage Sources…", "Gérer les sources…"), false),
+                (2, t("Adicionar pasta…", "Add Folder…", "Ajouter un dossier…"), false),
+                (3, t("Buscar jogos instalados", "Scan for Installed Games", "Rechercher les jeux installés"), false),
+            ];
+            let command = match popup(bounds, &rows) {
+                1 => Action::Page(Page::Sources),
+                2 => Action::AddFolder,
+                3 => Action::Refresh,
+                _ => return,
+            };
+            dispatch(command, bounds);
         }
         Action::Search => {
             let field = app2d::s().field.h;
@@ -769,7 +784,7 @@ fn main() {
     let prefs = library::load_preferences();
     *APP.get() = Some(State {
         games: Vec::new(),
-        page: Page::Home,
+        page: Page::Library,
         filter: None,
         selected: None,
         search: String::new(),
