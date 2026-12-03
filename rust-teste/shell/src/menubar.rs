@@ -2258,7 +2258,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     for &i in vis_tray.iter().rev() {
         let t = icons[i].clone();
         if r - 37.0 < if lim_d > 0.0 { lim_d + 34.0 } else { left_end + 60.0 } {
-            s().overflow = true; // sem espaço: some, como no Mac (macOS 27: aparece a »)
+            s().overflow = true; // sem espaço: o ícone passa para a gaveta
             break;
         }
         let bx = slot(17.0, Kind::Tray, i as i32, &mut r);
@@ -2318,23 +2318,14 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             br.SetColor(&fg_or_lit());
         }
     };
-    if mostra_gaveta && golden {
-        // macOS 27: quando os ícones não cabem, uma seta dupla » mostra os escondidos
-        let bx = slot(14.0, Kind::More, 0, &mut r);
+    if mostra_gaveta {
+        let bx = slot(largura_gaveta, Kind::More, 0, &mut r);
         destacar_gaveta(bx);
         let (cx, cy) = ((bx.left + bx.right) / 2.0, hh / 2.0);
-        for k in 0..2 {
-            let ox = cx - 3.5 + k as f32 * 5.5;
-            rt.DrawLine(pt(ox - 2.2, cy - 4.5), pt(ox + 2.2, cy), &br, 1.5, None);
-            rt.DrawLine(pt(ox + 2.2, cy), pt(ox - 2.2, cy + 4.5), &br, 1.5, None);
-        }
-    } else if mostra_gaveta {
-        let bx = slot(8.0, Kind::More, 0, &mut r);
-        destacar_gaveta(bx);
-        if !sym("chevron.left", bx, 12.0) {
-            let (cx, cy) = ((bx.left + bx.right) / 2.0, hh / 2.0);
-            rt.DrawLine(pt(cx + 2.0, cy - 5.0), pt(cx - 2.5, cy), &br, 1.6, None);
-            rt.DrawLine(pt(cx - 2.5, cy), pt(cx + 2.0, cy + 5.0), &br, 1.6, None);
+        let glyph_box = rf(cx - 4.5, cy - 3.0, cx + 4.5, cy + 3.0);
+        if !simbolo::draw(rt, "chevron.down", glyph_box, bb) {
+            rt.DrawLine(pt(cx - 4.0, cy - 2.0), pt(cx, cy + 2.0), bb, 1.4, None);
+            rt.DrawLine(pt(cx, cy + 2.0), pt(cx + 4.0, cy - 2.0), bb, 1.4, None);
         }
     } else if tem_bandeja && r - largura_gaveta - 2.0 * padd >= lim_d {
         // A gaveta vazia aparece durante o arrasto sem mover os demais itens.
@@ -3670,7 +3661,7 @@ fn click(p: Ponto, right: bool) {
             let icons = tray::icons();
             let mut items = Vec::new();
             // PR #517 (Enesuygurs): os ícones já desenhados na barra vão para um submenu "Barra de Menus", para não
-            // aparecerem duas vezes na lista (a » mostra primeiro os que não couberam)
+            // aparecerem duas vezes na lista (a gaveta mostra primeiro os que não couberam)
             let na_barra: Vec<i32> = bs().hits.iter().filter(|x| x.kind == Kind::Tray).map(|x| x.index).collect();
             let mut da_barra = Vec::new();
             for (i, t) in icons.iter().enumerate() {
