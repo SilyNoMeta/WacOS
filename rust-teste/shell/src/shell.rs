@@ -440,11 +440,19 @@ pub fn open_calculator(target: &str) -> bool {
 }
 /// Monitor de Atividade; sem ele, o Gerenciador de Tarefas
 pub fn open_monitor() {
-    let mut exe = exe_nosso(nomes::EXE_MONITOR);
-    if !std::path::Path::new(&exe).exists() {
-        exe = "taskmgr.exe".into();
+    open_monitor_with_tab(None);
+}
+pub fn open_monitor_tab(tab: comum::monitor::MonitorTab) {
+    open_monitor_with_tab(Some(tab));
+}
+fn open_monitor_with_tab(tab: Option<comum::monitor::MonitorTab>) {
+    let exe = exe_nosso(nomes::EXE_MONITOR);
+    if std::path::Path::new(&exe).exists() {
+        let args = tab.map(|tab| format!("--tab {}", tab.name())).unwrap_or_default();
+        abrir_simples(&exe, &args);
+    } else {
+        abrir_simples("taskmgr.exe", "");
     }
-    abrir_simples(&exe, "");
 }
 /// Forçar Encerrar Aplicativos; sem ele, o Monitor de Atividade
 pub fn open_force_quit(memory: bool) {

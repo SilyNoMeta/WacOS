@@ -3,13 +3,18 @@
 //! o painel de cada aba com gráfico, as folhas de Encerrar e Informações.
 //! Desenha como no C++: Direct2D sobre DirectComposition (comum::tahoe), com o vidro, os cantos de 26 pt e a sombra
 //! própria do Tahoe.
+//! --tab cpu|memory|energy|disk|network|gpu abre a aba na janela do Monitor.
 //! Teste: --foto saida.png [--aba 0..5] tira a foto depois de duas amostras, sem mostrar a janela.
 #![windows_subsystem = "windows"]
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::time::{Duration, Instant};
 
 use comum::app2d::{self, d2d, dw, salvar_png, screen_to_client, wheel_delta};
+use comum::energia::ImpactoEnergetico;
+use comum::monitor::MonitorTab;
 use comum::pressao::{self, PressaoMemoria};
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
@@ -56,12 +61,15 @@ const HIST: usize = 90;
 const T_SAMPLE: usize = 1;
 const T_SEG: usize = 9;
 const SAMPLE_MS: u32 = 2000;
-const N_TABS: usize = 6;
-const T_CPU: usize = 0;
-const T_MEM: usize = 1;
-const T_ENERGY: usize = 2;
-const T_DISK: usize = 3;
-const T_NET: usize = 4;
+const N_TABS: usize = MonitorTab::ALL.len();
+const T_CPU: usize = MonitorTab::Cpu as usize;
+const T_MEM: usize = MonitorTab::Memory as usize;
+const T_ENERGY: usize = MonitorTab::Energy as usize;
+const T_DISK: usize = MonitorTab::Disk as usize;
+const T_NET: usize = MonitorTab::Network as usize;
+const WM_MONITOR_TAB: u32 = WM_APP + 1;
+const MONITOR_CLASS: PCWSTR = w!("MonitorAtividadeJanela");
+const FOTO_CLASS: PCWSTR = w!("MonitorAtividadeFoto");
 
 #[derive(Clone, Copy, PartialEq)]
 enum K {
@@ -245,7 +253,8 @@ struct Coleta {
     net_out_sec: f64,
     pkt_in_sec: f64,
     pkt_out_sec: f64,
-    energy_total: f64,
+    energy: ImpactoEnergetico,
+    energy_total: Option<f64>,
     first: bool,
     press: PressaoMemoria,
     h_cpu_sys: Vec<f32>,
@@ -760,13 +769,15 @@ fn sample() {
         co.pkt_in_sec = rate(pi_, prev(pi_, co.pkt_in));
         co.pkt_out_sec = rate(po, prev(po, co.pkt_out));
         (co.net_in, co.net_out, co.pkt_in, co.pkt_out) = (ni, no, pi_, po);
-        co.energy_total = co.procs.values().map(|p| p.energy).sum();
+        co.energy_total = co.energy.atualizar();
         // gráficos
         push_h(&mut co.h_cpu_sys, (co.cpu_sys / 100.0) as f32);
         push_h(&mut co.h_cpu_user, (co.cpu_user / 100.0) as f32);
         co.press = pressao::medir();
         push_h(&mut co.h_mem, co.press.valor);
-        push_h(&mut co.h_energy, (co.energy_total / 400.0).min(1.0) as f32);
+        if let Some(impacto) = co.energy_total {
+            push_h(&mut co.h_energy, (impacto / 400.0).min(1.0) as f32);
+        }
         let lg = |v: f64, full: f64| ((1.0 + v).log10() / (1.0 + full).log10()).min(1.0) as f32;
         push_h(&mut co.h_rd, lg(co.rd_ops_sec, 5000.0));
         push_h(&mut co.h_wr, lg(co.wr_ops_sec, 5000.0));
@@ -1632,7 +1643,8 @@ unsafe fn draw_panel(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, pal: &Pa
             stats(rt, br, pal, r_, &[s("Memória de Apps:", bytes(co.app_mem as f64), t), s("Memória do Kernel:", bytes(co.pi.KernelTotal as f64 * page), t), s("Comprimida:", bytes(co.compressed as f64), t)]);
         }
         T_ENERGY => {
-            stats(rt, br, pal, l_, &[s("Impacto Energético:", pct(co.energy_total), t), s("Processos:", thousands(co.proc_count as u64), t)]);
+            let impacto = co.energy_total.map_or_else(|| "—".into(), |v| format!("≈{} pts", pct(v)));
+            stats(rt, br, pal, l_, &[s("Impacto Energético:", impacto, t), s("Processos:", thousands(co.proc_count as u64), t)]);
             title_in(m_, "IMPACTO ENERGÉTICO");
             graph(rt, br, g, &co.h_energy, blue, None, blue, false, false);
             let mut ps = SYSTEM_POWER_STATUS::default();
@@ -2106,6 +2118,15 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
         let sc = scale();
         let pcli = || pt(get_x_lparam(l) as f32 / sc, get_y_lparam(l) as f32 / sc);
         match m {
+            WM_MONITOR_TAB => {
+                if l.0 == 0 && a().foto.is_none() {
+                    if let Some(tab) = MonitorTab::from_index(w_.0) {
+                        set_tab(tab as usize);
+                        return LRESULT(1);
+                    }
+                }
+                return LRESULT(0);
+            }
             WM_NCCALCSIZE if w_.0 != 0 => {
                 if IsZoomed(h).as_bool() {
                     let p = &mut *(l.0 as *mut NCCALCSIZE_PARAMS);
@@ -2411,22 +2432,64 @@ fn foto_salvar() {
     println!("foto: {p} {r:?} ({} processos)", co().procs.len());
 }
 
-fn main() {
-    let foto = arg_valor("--foto");
-    unsafe {
-        if foto.is_none() {
-            let _ = CreateMutexW(None, true, w!("MonitorAtividadeUmaJanela"));
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                if let Some(wd) = find_window("MonitorAtividadeJanela") {
-                    if IsIconic(wd).as_bool() {
-                        let _ = ShowWindow(wd, SW_RESTORE);
+fn monitor_instance(tab: Option<MonitorTab>) -> Option<OwnedHandle> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        unsafe {
+            let mutex = CreateMutexW(None, false, w!("MonitorAtividadeUmaJanela"))
+                .unwrap_or_else(|_| std::process::exit(1));
+            let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+            let mutex = OwnedHandle::from_raw_handle(mutex.0);
+            if !exists {
+                return Some(mutex);
+            }
+            // Não mantém vivo o objeto da outra instância enquanto espera a janela.
+            drop(mutex);
+
+            if let Ok(hwnd) = FindWindowW(MONITOR_CLASS, None) {
+                if IsWindowVisible(hwnd).as_bool() {
+                    let accepted = tab.is_none_or(|tab| {
+                        let mut result = 0;
+                        SendMessageTimeoutW(hwnd, WM_MONITOR_TAB, WPARAM(tab as usize), LPARAM(0),
+                            SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, Some(&mut result)).0 != 0 && result == 1
+                    });
+                    if accepted {
+                        if IsIconic(hwnd).as_bool() {
+                            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                        }
+                        let _ = SetForegroundWindow(hwnd);
+                        return None;
                     }
-                    let _ = SetForegroundWindow(wd);
                 }
-                return;
             }
         }
+        if Instant::now() >= deadline {
+            std::process::exit(1);
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn main() {
+    let foto = arg_valor("--foto");
+    let mut tab = arg_valor("--aba").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(N_TABS - 1);
+    let _instance = if foto.is_some() {
+        None
+    } else {
+        let requested = if tem_arg("--tab") {
+            Some(arg_valor("--tab").and_then(|name| MonitorTab::from_name(&name))
+                .unwrap_or_else(|| std::process::exit(2)))
+        } else {
+            None
+        };
+        if let Some(requested) = requested {
+            tab = requested as usize;
+        }
+        let Some(instance) = monitor_instance(requested) else {
+            return;
+        };
+        Some(instance)
+    };
     if !app2d::init() {
         std::process::exit(1);
     }
@@ -2450,7 +2513,6 @@ fn main() {
         me: std::env::var("USERNAME").unwrap_or_default(),
         ..Default::default()
     };
-    let tab = arg_valor("--aba").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(N_TABS - 1);
     *A.get() = Some(App {
         hwnd: HWND::default(),
         co,
@@ -2502,13 +2564,14 @@ fn main() {
     }
     unsafe {
         let hi: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let class = if foto.is_some() { FOTO_CLASS } else { MONITOR_CLASS };
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc),
             hInstance: hi,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: w!("MonitorAtividadeJanela"),
+            lpszClassName: class,
             ..Default::default()
         };
         RegisterClassExW(&wc);
@@ -2524,7 +2587,7 @@ fn main() {
         let titulo = wz(&tr_pick("Monitor de Atividade", "Activity Monitor"));
         // fora do modo foto: sem bitmap de redirecionamento, o desenho vai pela Composição (como no C++)
         let ex = if foto.is_none() { WS_EX_NOREDIRECTIONBITMAP } else { WINDOW_EX_STYLE(0) };
-        let Ok(h) = CreateWindowExW(ex, w!("MonitorAtividadeJanela"), pc(&titulo), WS_OVERLAPPEDWINDOW, (mi.rcWork.left + mi.rcWork.right - ww) / 2, (mi.rcWork.top + mi.rcWork.bottom - hh) / 2, ww, hh, None, None, hi, None) else {
+        let Ok(h) = CreateWindowExW(ex, class, pc(&titulo), WS_OVERLAPPEDWINDOW, (mi.rcWork.left + mi.rcWork.right - ww) / 2, (mi.rcWork.top + mi.rcWork.bottom - hh) / 2, ww, hh, None, None, hi, None) else {
             std::process::exit(1)
         };
         a().hwnd = h;

@@ -113,8 +113,10 @@ themes).
 
 - **Menu bar** with the active app's real menus, the Apple menu, status icons and the system tray. Click the current
   virtual desktop's name to switch desktops. Open the **»** menu and drag a notification icon onto the bar to pin it.
-  In **System Settings > Control Center**, choose how notification icons appear, enable CPU, GPU and RAM readings
-  individually, or move the bar to the **bottom, beside the Dock**. Click a reading to open Activity Monitor.
+  In **System Settings > Control Center**, choose how notification icons appear, enable CPU, GPU, RAM, Disk,
+  Network and Energy readings individually, or move the bar to the **bottom, beside the Dock**. Network shows
+  download and upload rates. Energy shows an estimated impact score in points, including on desktops. Click
+  any reading to open its tab in Activity Monitor.
 - **Dock** with magnification, running indicators, stacks (Downloads), minimized windows and the Trash. Put it on
   the **bottom, left or right**, hide it always or only when a window touches it (**smart hide**), and customize
   spacing, distance from the edge, corner rounding, glass color and opacity, labels, indicators and the divider.

@@ -320,3 +320,4 @@
 { L"Áreas de trabalho virtuais", L"Bureaux virtuels" },
 { L"Mostrar a área de trabalho virtual", L"Afficher le bureau virtuel" },
 { L"Mostra o nome da área de trabalho virtual atual na barra de menus. Clique no nome para trocar de área.", L"Affiche le nom du bureau virtuel actif dans la barre des menus. Cliquez sur le nom pour changer de bureau." },
+{ L"Rede mostra as taxas de download e upload. Energia mostra uma estimativa do impacto energético em pontos. Um traço indica que a leitura está indisponível. Clique em um indicador para abrir a aba correspondente no Monitor de Atividade.", L"Réseau affiche les débits de réception et d’envoi. Énergie affiche une estimation de l’impact énergétique en points. Un tiret indique qu’une mesure est indisponible. Cliquez sur un indicateur pour ouvrir l’onglet correspondant dans le Moniteur d’activité." },

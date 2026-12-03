@@ -515,3 +515,4 @@
 { L"Áreas de trabalho virtuais", L"Virtual Desktops" },
 { L"Mostrar a área de trabalho virtual", L"Show the virtual desktop" },
 { L"Mostra o nome da área de trabalho virtual atual na barra de menus. Clique no nome para trocar de área.", L"Shows the name of the current virtual desktop in the menu bar. Click the name to switch desktops." },
+{ L"Rede mostra as taxas de download e upload. Energia mostra uma estimativa do impacto energético em pontos. Um traço indica que a leitura está indisponível. Clique em um indicador para abrir a aba correspondente no Monitor de Atividade.", L"Network shows download and upload rates. Energy shows an estimated energy impact in points. A dash means the reading is unavailable. Click an indicator to open its tab in Activity Monitor." },

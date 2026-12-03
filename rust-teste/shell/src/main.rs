@@ -33,6 +33,7 @@ mod jogo;
 mod jogos;
 mod launchpad;
 mod letra;
+mod medidores_amostras;
 mod menubar;
 mod menus;
 mod mesa;

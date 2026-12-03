@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::sync::Mutex;
 
 use comum::ctxmenu::Item;
+use comum::monitor::MonitorTab;
 use comum::windows::core::*;
 use comum::windows::Win32::Devices::Bluetooth::*;
 use comum::windows::Win32::Foundation::*;
@@ -50,6 +51,7 @@ use crate::ilha;
 use crate::spotlight;
 use crate::central;
 use crate::notificacoes;
+use crate::medidores_amostras::{MedidoresAmostras, TaxasRede};
 use comum::windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use crate::tray::{self, TrayIcon};
 use crate::{backdrop, liquid, log, shell, ui};
@@ -110,7 +112,7 @@ enum Kind {
     Bt,
     Input,
     Siri,
-    Stats,
+    Stats(MonitorTab),
 }
 #[derive(Clone, Copy)]
 struct Hit {
@@ -611,6 +613,8 @@ struct Status {
     gpu: i32,
     ram: i32,
     disk: i32,
+    rede: Option<TaxasRede>,
+    energia: Option<f64>,
 }
 /// o Wi-Fi está conectado? (o nome da rede só sai com a permissão de localização; issue #40)
 fn wifi_name() -> Option<String> {
@@ -645,7 +649,17 @@ fn wifi_name() -> Option<String> {
         ok
     }
 }
-/// o que a barra mostra do uso do sistema (bits: 1 CPU, 2 GPU, 4 memória, 8 disco)
+const USO_REDE: i32 = 16;
+const USO_ENERGIA: i32 = 32;
+const INDICADORES: [(i32, &str, &str, MonitorTab); 6] = [
+    (1, "barra_cpu", "CPU", MonitorTab::Cpu),
+    (2, "barra_gpu", "GPU", MonitorTab::Gpu),
+    (4, "barra_memoria", "RAM", MonitorTab::Memory),
+    (8, "barra_disco", "Disco", MonitorTab::Disk),
+    (USO_REDE, "barra_rede", "Rede", MonitorTab::Network),
+    (USO_ENERGIA, "barra_energia", "Energia", MonitorTab::Energy),
+];
+
 static USO_QUER: AtomicI32 = AtomicI32::new(0);
 #[derive(Default)]
 struct Uso {
@@ -653,6 +667,7 @@ struct Uso {
     gpu: Option<ConsultaGpu>,
     gpu_tentativa: Option<u32>,
     disco_at: u32,
+    amostras: MedidoresAmostras,
 }
 
 struct ConsultaGpu {
@@ -737,6 +752,9 @@ mod tests_uso {
 
 fn ler_uso(st: &mut Status, u: &mut Uso) {
     let q = USO_QUER.load(Ordering::Relaxed);
+    let amostras = u.amostras.atualizar(q & USO_REDE != 0, q & USO_ENERGIA != 0);
+    st.rede = amostras.rede;
+    st.energia = amostras.energia;
     unsafe {
         st.cpu = -1;
         if q & 1 != 0 {
@@ -801,6 +819,22 @@ fn ler_uso(st: &mut Status, u: &mut Uso) {
         }
     }
 }
+
+fn taxa_rede(valor: Option<f64>, seta: &str) -> String {
+    let Some(mut taxa) = valor else { return format!("{seta} —") };
+    for unidade in ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"] {
+        if taxa < 999.5 || unidade == "TB/s" {
+            return if unidade != "B/s" && taxa < 9.95 {
+                format!("{seta} {taxa:.1} {unidade}")
+            } else {
+                format!("{seta} {taxa:.0} {unidade}")
+            };
+        }
+        taxa /= 1000.0;
+    }
+    unreachable!()
+}
+
 static AUDIO_STALE: AtomicBool = AtomicBool::new(false);
 struct Leitor {
     wifi_at: u32,
@@ -925,8 +959,8 @@ static ST_LIDO: Mutex<Option<Status>> = Mutex::new(None);
 static PEDIDO: AtomicIsize = AtomicIsize::new(0);
 fn pede_status() {
     // Os ajustes só são lidos na thread da interface.
-    let b = |k: &str, v: i32| if shell::setting(k, "0") == "1" { v } else { 0 };
-    USO_QUER.store(b("barra_cpu", 1) | b("barra_gpu", 2) | b("barra_memoria", 4) | b("barra_disco", 8), Ordering::Relaxed);
+    let usos = INDICADORES.iter().filter(|(_, chave, _, _)| shell::setting(chave, "0") == "1").map(|(bit, _, _, _)| bit).sum();
+    USO_QUER.store(usos, Ordering::Relaxed);
     if shell::foto() {
         // a foto lê na hora (sem a thread)
         let mut l = Leitor { wifi_at: 0, audio_at: 0, bt_at: 0, vol: None, uso: Uso::default() };
@@ -1778,21 +1812,50 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     if baterias.is_empty() && show_bt {
         draw_bluetooth(&mut r);
     }
-    // Cada indicador tem sua própria área de clique e largura estável de 0% a 100%.
-    let usos = [("barra_cpu", "CPU", st.cpu), ("barra_gpu", "GPU", st.gpu), ("barra_memoria", "RAM", st.ram), ("barra_disco", "Disco", st.disk)];
-    let mut ativos = usos.iter().rev().filter(|u| shell::setting(u.0, "0") == "1").peekable();
+    // Cada indicador abre a aba correspondente no Monitor de Atividade.
+    let usos = USO_QUER.load(Ordering::Relaxed);
+    let mut ativos = INDICADORES.iter().rev().filter(|(bit, _, _, _)| usos & bit != 0).peekable();
     if ativos.peek().is_some() {
         let tf_nome = ui::format(8.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
         let tf_valor = ui::format(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+        let tf_rede = ui::format(9.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
         let largura_valor = ui::text_width(&tf_valor, "100%") + 2.0;
         let cy = hh / 2.0;
-        for (_, nome, uso) in ativos {
+        let pct = |uso: i32| if uso < 0 { "—".to_string() } else { format!("{uso}%") };
+        for &(_, _, nome, aba) in ativos {
+            if aba == MonitorTab::Network {
+                let download = taxa_rede(st.rede.as_ref().map(|rede| rede.download), "↓");
+                let upload = taxa_rede(st.rede.as_ref().map(|rede| rede.upload), "↑");
+                let largura = ui::text_width(&tf_rede, "↓ 999 MB/s")
+                    .max(ui::text_width(&tf_rede, &download))
+                    .max(ui::text_width(&tf_rede, &upload)) + 2.0;
+                if r - largura - padd - 2.0 >= lim_d.max(left_end + 8.0) {
+                    let bx = slot_in(largura, Kind::Stats(aba), 0, &mut r, 2.0);
+                    txt(rt, &download, &tf_rede, rf(bx.left, cy - 11.0, bx.right, cy), &br);
+                    txt(rt, &upload, &tf_rede, rf(bx.left, cy, bx.right, cy + 11.0), &br);
+                }
+                continue;
+            }
             let nome = tr(nome);
-            let largura = largura_valor.max(ui::text_width(&tf_nome, &nome) + 2.0);
-            let bx = slot_in(largura, Kind::Stats, 0, &mut r, 2.0);
-            let valor = if *uso < 0 { "—".to_string() } else { format!("{uso}%") };
-            txt(rt, &nome, &tf_nome, rf(bx.left, cy - 11.0, bx.right, cy), &br);
-            txt(rt, &valor, &tf_valor, rf(bx.left, cy - 2.0, bx.right, cy + 11.0), &br);
+            let (valor, largura_valor) = match aba {
+                MonitorTab::Cpu => (pct(st.cpu), largura_valor),
+                MonitorTab::Gpu => (pct(st.gpu), largura_valor),
+                MonitorTab::Memory => (pct(st.ram), largura_valor),
+                MonitorTab::Disk => (pct(st.disk), largura_valor),
+                MonitorTab::Energy => (
+                    st.energia.map_or_else(|| "—".into(), |energia| format!("≈{energia:.1}")),
+                    ui::text_width(&tf_valor, "≈999.9") + 2.0,
+                ),
+                MonitorTab::Network => unreachable!(),
+            };
+            let largura = largura_valor
+                .max(ui::text_width(&tf_nome, &nome) + 2.0)
+                .max(ui::text_width(&tf_valor, &valor) + 2.0);
+            if r - largura - padd - 2.0 >= lim_d.max(left_end + 8.0) {
+                let bx = slot_in(largura, Kind::Stats(aba), 0, &mut r, 2.0);
+                txt(rt, &nome, &tf_nome, rf(bx.left, cy - 11.0, bx.right, cy), &br);
+                txt(rt, &valor, &tf_valor, rf(bx.left, cy - 2.0, bx.right, cy + 11.0), &br);
+            }
         }
     }
     let mut name = s().desktop_name.clone();
@@ -2473,7 +2536,7 @@ fn click(p: Ponto, right: bool) {
         Kind::Cc => central::toggle(),
         Kind::Spot => spotlight::toggle(),
         Kind::Siri => siri::abrir(false),
-        Kind::Stats => shell::open_monitor(), // issue #44
+        Kind::Stats(aba) => shell::open_monitor_tab(aba),
         Kind::Net => {
             let st = s().st.clone();
             let ssid = if st.ssid.is_empty() { tr("Conectado") } else { st.ssid };
