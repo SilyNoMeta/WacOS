@@ -16,6 +16,22 @@ pub struct Image {
     pub pixels: Vec<u8>,
 }
 
+pub fn read_capture(mut source: impl std::io::Read) -> std::io::Result<Image> {
+    let mut size = [0; 8];
+    source.read_exact(&mut size)?;
+    let width = u32::from_le_bytes(size[..4].try_into().unwrap());
+    let height = u32::from_le_bytes(size[4..].try_into().unwrap());
+    let len = super::project::byte_count(width, height)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+    let mut pixels = vec![0; len];
+    source.read_exact(&mut pixels)?;
+    Ok(Image {
+        width,
+        height,
+        pixels,
+    })
+}
+
 impl Image {
     fn reduce(self, limit: u32) -> Self {
         let longest = self.width.max(self.height);

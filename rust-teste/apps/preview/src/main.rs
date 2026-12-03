@@ -7,15 +7,18 @@
 mod canvas;
 mod effects;
 mod extras;
+mod form;
 mod project;
 mod recognition;
+mod revision;
+mod styles;
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use comum::app2d::{self, d2d, dw, message_box, pick_file, salvar_png, screen_to_client, wheel_delta};
 use comum::windows::core::*;
@@ -201,7 +204,7 @@ struct App {
     tool: i32,
     color: usize,
     cur: Ann,
-    img_px: Vec<u8>,
+    img_px: Arc<Vec<u8>>,
     img_w: u32,
     img_h: u32,
     img_dpi: (f64, f64),
@@ -212,6 +215,7 @@ struct App {
     text_old: isize,
     text_at: Ponto,
     text_page: i32,
+    text_style: i32,
     text_replace: Option<usize>,
     text_font: HFONT,
     mbtns: Vec<MBtn>,
@@ -269,7 +273,7 @@ fn decode_stream(wic: &IWICImagingFactory, st: &IStream) -> Option<DecodedImage>
         cv.Initialize(&fr, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
         let (mut w_, mut h) = (0, 0);
         cv.GetSize(&mut w_, &mut h).ok()?;
-        let mut px = vec![0u8; w_ as usize * h as usize * 4];
+        let mut px = vec![0u8; project::byte_count(w_, h)?];
         cv.CopyPixels(std::ptr::null(), w_ * 4, &mut px).ok()?;
         let (mut dx, mut dy) = (96.0, 96.0);
         if fr.GetResolution(&mut dx, &mut dy).is_err() || !dx.is_finite() || !dy.is_finite() || dx <= 0.0 || dy <= 0.0 {
@@ -416,6 +420,9 @@ fn capture_text(pt: &str, en: &str, fr: &str) -> String {
     if idioma::current() == idioma::FR { fr.to_string() } else { tr_pick(pt, en) }
 }
 fn tool_name(tool: i32) -> String {
+    if let Some((pt, en, fr)) = styles::labels(tool) {
+        return capture_text(pt, en, fr);
+    }
     let labels = match tool {
         T_PEN => ("Caneta", "Pen", "Stylo"),
         T_HILITE => ("Marca-texto", "Highlighter", "Surligneur"),
@@ -444,7 +451,10 @@ fn annotation_bounds(an: &Ann) -> Option<RectF> {
     let bounds = an.pts.iter().fold(rf(first.x, first.y, first.x, first.y), |r, point|
         rf(r.left.min(point.x), r.top.min(point.y), r.right.max(point.x), r.bottom.max(point.y)));
     Some(match an.tool {
-        T_TEXT => rf(bounds.left - 4.0, bounds.top - 4.0, bounds.left + (an.text.chars().count() as f32 * 10.0).max(16.0), bounds.top + 26.0),
+        style if styles::is_text(style) => {
+            let size = styles::text_size(style);
+            rf(bounds.left - 4.0, bounds.top - 4.0, bounds.left + (an.text.chars().count() as f32 * size * 0.62).max(16.0), bounds.top + size * 1.5)
+        }
         T_COUNTER | T_HILITE => inflate(bounds, 14.0),
         _ => inflate(bounds, 6.0),
     })
@@ -470,10 +480,13 @@ fn open(path: &str) {
     a.anns.clear();
     a.editor.project = None;
     a.editor.selected = None;
+    a.editor.selected_layer = None;
+    a.editor.layers.clear();
+    a.editor.history = revision::History::default();
     a.editor.moving = None;
     a.dirty = false;
     set_title();
-    a.img_px.clear();
+    a.img_px = Arc::default();
     a.img_w = 0;
     a.img_h = 0;
     if a.pdf {
@@ -487,11 +500,12 @@ fn open(path: &str) {
         match project::read(Path::new(path)) {
             Ok(project) => {
                 a.pages.push(Page { w: project.width as f32, h: project.height as f32, ..Default::default() });
-                a.img_px = project.source;
+                a.img_px = project.source.into();
                 a.img_w = project.width;
                 a.img_h = project.height;
                 a.img_dpi = project.dpi;
                 a.anns = project.annotations;
+                a.editor.layers = project.layers;
                 a.editor.project = Some(path.to_owned());
                 reset_image_page();
                 set_markup(true);
@@ -504,7 +518,7 @@ fn open(path: &str) {
         match (dec, a.rt.clone()) {
             (Some(im), Some(rt)) => {
                 a.pages.push(Page { w: im.width as f32, h: im.height as f32, bmp: make_bitmap(&rt, im.width, im.height, &im.pixels), ..Default::default() });
-                a.img_px = im.pixels;
+                a.img_px = im.pixels.into();
                 a.img_w = im.width;
                 a.img_h = im.height;
                 a.img_dpi = im.dpi;
@@ -564,6 +578,7 @@ fn markup_tools(anchor: RectF) {
             }
             app2d::append_menu(menu, flags, (100 + tool) as usize, &tool_name(tool));
         }
+        styles::append_tool_choices(menu);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         app2d::append_menu(menu, MF_STRING, extras::PALETTE as usize, &capture_text("Paleta personalizada…", "Custom colors…", "Couleurs personnalisées…"));
         if !a().pdf && !a().img_px.is_empty() {
@@ -747,21 +762,26 @@ fn drop_res() {
         p.bmp = None;
         p.rendered_w = 0;
     }
+    for layer in &mut a().editor.layers {
+        layer.screen_bitmap = None;
+    }
     a().br = None;
     a().rt = None;
     a().hrt = None;
-    if !a().pdf && !a().path.is_empty() {
+    if !a().pdf && !a().img_px.is_empty() {
         create_res();
-        let (z, f, ro, sx, sy) = (a().zoom, a().fit, a().rot, a().sx, a().sy);
-        let p = a().path.clone();
-        let anns = std::mem::take(&mut a().anns);
-        open(&p);
-        let a = a();
-        (a.zoom, a.fit, a.rot, a.sx, a.sy, a.anns) = (z, f, ro, sx, sy, anns);
+        reset_image_page();
     }
 }
 
 // ---- marcação
+fn annotations_in_render_order(page: usize) -> impl Iterator<Item = (usize, &'static Ann)> {
+    let annotations = a().anns.iter().enumerate().filter(move |(_, an)| an.page == page as i32);
+    // Opaque redaction must cover every effect even if another tool is used later.
+    annotations.clone().filter(|(_, an)| an.tool != T_MASK)
+        .chain(annotations.filter(|(_, an)| an.tool == T_MASK))
+}
+
 fn draw_ann(rt: &ID2D1RenderTarget, an: &Ann, r: RectF, z: f32, draft: bool) {
     if an.pts.is_empty() {
         return;
@@ -819,7 +839,7 @@ fn draw_ann(rt: &ID2D1RenderTarget, an: &Ann, r: RectF, z: f32, draft: bool) {
                 T_BLUR | T_PIXELATE => {
                     let dims = rf((q.left - r.left) / z, (q.top - r.top) / z, (q.right - r.left) / z, (q.bottom - r.top) / z);
                     let state = a();
-                    if let Some(patch) = effects::patch(&state.img_px, state.img_w, state.img_h, dims, an.tool == T_BLUR) {
+                    if let Some(patch) = effects::patch(&state.img_px, state.img_w, state.img_h, dims, an.tool == T_BLUR, &state.editor.layers) {
                         if let Some(bitmap) = make_bitmap(rt, patch.width, patch.height, &patch.bgra) {
                             let q = patch.bounds;
                             let bounds = rf(r.left + q.left * z, r.top + q.top * z, r.left + q.right * z, r.top + q.bottom * z);
@@ -829,14 +849,7 @@ fn draw_ann(rt: &ID2D1RenderTarget, an: &Ann, r: RectF, z: f32, draft: bool) {
                     }
                 }
                 T_OVAL => rt.DrawEllipse(&ell(pt((q.left + q.right) / 2.0, (q.top + q.bottom) / 2.0), (q.right - q.left) / 2.0, (q.bottom - q.top) / 2.0), &b, wd, None),
-                T_ARROW => {
-                    rt.DrawLine(p0, p1, &b, wd, round.as_ref());
-                    let ang = (p1.y - p0.y).atan2(p1.x - p0.x);
-                    let l = 14.0 * z;
-                    for s in [0.5f32, -0.5] {
-                        rt.DrawLine(p1, pt(p1.x - l * (ang + s).cos(), p1.y - l * (ang + s).sin()), &b, wd, round.as_ref());
-                    }
-                }
+                style if styles::is_arrow(style) => styles::draw_arrow(rt, &b, p0, p1, style, wd, z, round.as_ref()),
                 T_CROP | T_SPOTLIGHT | T_OCR_AREA | T_QR_AREA => {
                     if let Some(dim) = brush(rt, col(0.0, 0.0, 0.0, 0.45)) {
                         rt.FillRectangle(&rf(r.left, r.top, r.right, q.top), &dim);
@@ -865,13 +878,8 @@ fn draw_ann(rt: &ID2D1RenderTarget, an: &Ann, r: RectF, z: f32, draft: bool) {
                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             txt(rt, &b, &an.text, &format, rf(center.x - radius, center.y - radius, center.x + radius, center.y + radius), true);
         }
-        if an.tool == T_TEXT && !an.text.is_empty() {
-            let n = DWRITE_FONT_WEIGHT_NORMAL;
-            let f = cjk::format(dw(), "Helvetica", n, DWRITE_FONT_STYLE_NORMAL, (18.0 * z).max(1.0), "").or_else(|| cjk::format(dw(), "Arial", n, DWRITE_FONT_STYLE_NORMAL, (18.0 * z).max(1.0), ""));
-            if let Some(f) = f {
-                let q = p(an.pts[0]);
-                rt.DrawText(&w(&an.text), &f, &rf(q.x, q.y, q.x + 4000.0, q.y + 400.0), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-            }
+        if styles::is_text(an.tool) && !an.text.is_empty() {
+            styles::draw_text(rt, &b, an, p(an.pts[0]), z);
         }
     }
 }
@@ -890,21 +898,21 @@ fn bake_rotation() {
         return;
     }
     for _ in 0..a.rot {
-        let (wd, ht) = (a.img_w as usize, a.img_h as usize);
-        let mut o = vec![0u8; a.img_px.len()];
-        for y in 0..ht {
-            for x in 0..wd {
-                let d = (x * ht + (ht - 1 - y)) * 4;
-                let s = (y * wd + x) * 4;
-                o[d..d + 4].copy_from_slice(&a.img_px[s..s + 4]);
-            }
-        }
+        let height = a.img_h as f32;
+        let turned = canvas::rotate_clockwise(&a.img_px, a.img_w, a.img_h);
         for an in &mut a.anns {
             for p in &mut an.pts {
-                *p = pt(ht as f32 - p.y, p.x);
+                *p = pt(height - p.y, p.x);
             }
         }
-        a.img_px = o;
+        for layer in &mut a.editor.layers {
+            let b = layer.bounds;
+            layer.bounds = rf(height - b.bottom, b.left, height - b.top, b.right);
+            layer.pixels = canvas::rotate_clockwise(&layer.pixels, layer.width, layer.height).into();
+            std::mem::swap(&mut layer.width, &mut layer.height);
+            layer.screen_bitmap = None;
+        }
+        a.img_px = turned.into();
         std::mem::swap(&mut a.img_w, &mut a.img_h);
         a.img_dpi = (a.img_dpi.1, a.img_dpi.0);
     }
@@ -915,10 +923,13 @@ fn rotate_image(turns: i32) {
     if a().pdf || a().img_px.is_empty() {
         return;
     }
+    let editing = capture_edit() || a().markup;
+    if editing {
+        revision::checkpoint(a());
+    }
     a().rot = (a().rot + turns) % 4;
-    if capture_edit() || a().markup {
+    if editing {
         bake_rotation();
-        a().dirty = true;
     }
     clamp_scroll();
     invalidate();
@@ -936,13 +947,14 @@ fn apply_crop(p: Ponto, q: Ponto) {
     if x1 - x0 < 8 || y1 - y0 < 8 {
         return;
     }
+    revision::checkpoint(a);
     let (wd, ht) = ((x1 - x0) as usize, (y1 - y0) as usize);
     let mut o = vec![0u8; wd * ht * 4];
     for y in 0..ht {
         let s = ((y0 as usize + y) * a.img_w as usize + x0 as usize) * 4;
         o[y * wd * 4..(y + 1) * wd * 4].copy_from_slice(&a.img_px[s..s + wd * 4]);
     }
-    a.img_px = o;
+    a.img_px = o.into();
     a.img_w = wd as u32;
     a.img_h = ht as u32;
     for an in a.anns.iter_mut() {
@@ -951,8 +963,10 @@ fn apply_crop(p: Ponto, q: Ponto) {
             p.y -= y0 as f32;
         }
     }
+    for layer in &mut a.editor.layers {
+        layer.move_by(-(x0 as f32), -(y0 as f32));
+    }
     reset_image_page();
-    a.dirty = true;
     a.fit = true;
     a.sx = 0.0;
     a.sy = 0.0;
@@ -1042,28 +1056,30 @@ fn commit_text() {
         let _ = DestroyWindow(h);
     }
     let replaced = a().text_replace.take();
-    if let Some(annotation) = replaced.and_then(|index| a().anns.get_mut(index)) {
-        if !t.is_empty() && t != annotation.text {
-            annotation.text = t;
-            a().dirty = true;
+    if let Some(index) = replaced.filter(|&index| index < a().anns.len()) {
+        if !t.is_empty() && t != a().anns[index].text {
+            revision::checkpoint(a());
+            a().anns[index].text = t;
         }
     } else if !t.is_empty() && a().text_page >= 0 {
-        let an = Ann { page: a().text_page, tool: T_TEXT, col: extras::selected_color(), pts: vec![a().text_at], text: t };
+        revision::checkpoint(a());
+        let an = Ann { page: a().text_page, tool: a().text_style, col: extras::selected_color(), pts: vec![a().text_at], text: t };
         a().anns.push(an);
-        a().dirty = true;
     }
     invalidate();
 }
-fn start_text(page: i32, at: Ponto, x: f32, y: f32) {
+fn start_text(page: i32, at: Ponto, x: f32, y: f32, style: i32) {
     commit_text();
     a().text_page = page;
     a().text_at = at;
+    a().text_style = style;
     let (s, z) = (sc(), zoom());
     unsafe {
         if !a().text_font.is_invalid() {
             let _ = DeleteObject(a().text_font);
         }
-        a().text_font = CreateFontW(-((18.0 * z * s).round() as i32), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET.0 as u32, 0, 0, CLEARTYPE_QUALITY.0 as u32, 0, w!("Arial"));
+        let size = styles::text_size(style);
+        a().text_font = CreateFontW(-((size * z * s).round() as i32), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET.0 as u32, 0, 0, CLEARTYPE_QUALITY.0 as u32, 0, w!("Arial"));
         let hi: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let Ok(e) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -1073,7 +1089,7 @@ fn start_text(page: i32, at: Ponto, x: f32, y: f32) {
             (x * s) as i32,
             (y * s) as i32,
             (320.0 * s) as i32,
-            (18.0 * z * s * 1.5 + 6.0) as i32,
+            (size * z * s * 1.5 + 6.0) as i32,
             a().hwnd,
             None,
             hi,
@@ -1116,7 +1132,7 @@ fn encode(src: &IWICBitmap, out: &str, jpg: bool, dpi: (f64, f64)) -> Result<()>
     }
 }
 fn render_export(page: usize, jpg: bool) -> Result<IWICBitmap> {
-    let (wd, ht, src) = if a().pdf {
+    let (wd, ht, src): (u32, u32, &[u8]) = if a().pdf {
         let p = &a().pages[page];
         (p.pw, p.ph, &p.px)
     } else {
@@ -1132,7 +1148,10 @@ fn render_export(page: usize, jpg: bool) -> Result<IWICBitmap> {
         rt.Clear(Some(&col(1.0, 1.0, 1.0, if jpg { 1.0 } else { 0.0 })));
         rt.DrawBitmap(&img, Some(&bounds), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
         let z = wd as f32 / a().pages[page].w;
-        for an in a().anns.iter().filter(|x| x.page == page as i32) {
+        if !a().pdf {
+            extras::draw_layers(&rt, bounds, z, false);
+        }
+        for (_, an) in annotations_in_render_order(page) {
             draw_ann(&rt, an, bounds, z, false);
         }
         rt.EndDraw(None, None)?;
@@ -1187,24 +1206,47 @@ fn recognition_result(recognized: RecognitionResult) {
     if recognized.gen != a().gen {
         return;
     }
-    let message = match recognized.result {
-        Ok(text) if !text.trim().is_empty() && clipboard_set_text(a().hwnd, &text) => {
+    let message = recognition_message(a().hwnd, recognized.kind, recognized.result);
+    message_box(&message, &tr("Pré-Visualização"), MB_OK);
+}
+
+fn recognition_message(owner: HWND, kind: recognition::Kind, result: Result<String>) -> String {
+    match result {
+        Ok(text) if !text.trim().is_empty() && clipboard_set_text(owner, &text) => {
             capture_text("Copiado para a área de transferência.", "Copied to the clipboard.", "Copié dans le presse-papiers.")
         }
         Ok(text) if !text.trim().is_empty() => {
             capture_text("A área de transferência está indisponível.", "The clipboard is unavailable.", "Le presse-papiers est indisponible.")
         }
-        Ok(_) if matches!(recognized.kind, recognition::Kind::Qr) => {
+        Ok(_) if matches!(kind, recognition::Kind::Qr) => {
             capture_text("Nenhum código QR encontrado.", "No QR code found.", "Aucun code QR trouvé.")
         }
         Ok(_) => capture_text("Nenhum texto encontrado.", "No text found.", "Aucun texte trouvé."),
+        Err(_) if matches!(kind, recognition::Kind::Qr) => {
+            capture_text("Não foi possível ler a imagem.", "Could not read the image.", "Impossible de lire l’image.")
+        }
         Err(_) => capture_text(
             "O OCR local do Windows está indisponível. Verifique os idiomas de reconhecimento instalados.",
             "Windows OCR is unavailable. Check which recognition languages are installed.",
             "L’OCR Windows est indisponible. Vérifiez les langues de reconnaissance installées.",
         ),
-    };
-    message_box(&message, &tr("Pré-Visualização"), MB_OK);
+    }
+}
+
+fn analyze_capture(kind: recognition::Kind) {
+    let result = recognition::read_capture(std::io::stdin().lock())
+        .map_err(Error::from)
+        .and_then(|image| recognition::evaluate(kind, image));
+    unsafe {
+        let owner = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""),
+            WINDOW_STYLE(0), 0, 0, 0, 0, HWND_MESSAGE, None, None, None).unwrap_or_default();
+        let message = wz(&recognition_message(owner, kind, result));
+        let title = wz(&capture_text("Captura de Tela", "Screenshot", "Capture d’écran"));
+        MessageBoxW(None, pc(&message), pc(&title), MB_OK | MB_SETFOREGROUND);
+        if !owner.is_invalid() {
+            let _ = DestroyWindow(owner);
+        }
+    }
 }
 
 fn write_capture(path: &Path) -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -1291,7 +1333,7 @@ fn save_capture() {
     drop(_lock);
     match saved {
         Ok(()) => {
-            a().dirty = false;
+            revision::mark_saved(a());
             let p = wz(&path);
             unsafe { SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, Some(p.as_ptr().cast()), None) };
             invalidate();
@@ -1365,7 +1407,7 @@ fn export() {
     let dpi = if a().pdf { (96.0, 96.0) } else { a().img_dpi };
     let ok = render_export(page, jpg).and_then(|image| encode(&image, &out, jpg, dpi));
     if ok.is_ok() && !capture_edit() {
-        a().dirty = false;
+        revision::mark_saved(a());
     } else if ok.is_err() {
         message_box(&tr("Não foi possível exportar."), &tr("Pré-Visualização"), MB_OK | MB_ICONERROR);
     }
@@ -1430,7 +1472,7 @@ unsafe fn paint_markup_bar(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, da
         x += if compact { 29.0 } else { 36.0 };
     }
     x += 14.0;
-    let colors_available = ((wd - (if capture_edit() { 108.0 } else { 70.0 }) - x - 100.0)
+    let colors_available = ((wd - (if capture_edit() { 108.0 } else { 70.0 }) - x - 156.0)
         / (if compact { 23.0 } else { 28.0 })).floor().clamp(0.0, 7.0) as usize;
     for (i, c) in COLORS.iter().take(colors_available).enumerate() {
         let ce = pt(x + 11.0, cy);
@@ -1447,11 +1489,16 @@ unsafe fn paint_markup_bar(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, da
     }
     x += 14.0;
     let u = rf(x, cy - 14.0, x + 32.0, cy + 14.0);
-    let al = if a().anns.is_empty() { 0.3 } else { 0.85 };
+    let al = if revision::available(a(), false) { 0.85 } else { 0.3 };
     br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, al), col(0.0, 0.0, 0.0, al - 0.1)));
     glyph(rt, br, 0xE7A7, u);
     a().mbtns.push(MBtn { kind: 2, arg: 0, r: u });
-    let more = rf(u.right + 4.0, cy - 14.0, u.right + 34.0, cy + 14.0);
+    let redo = rf(u.right, cy - 14.0, u.right + 26.0, cy + 14.0);
+    let al = if revision::available(a(), true) { 0.85 } else { 0.3 };
+    br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, al), col(0.0, 0.0, 0.0, al - 0.1)));
+    glyph(rt, br, 0xE7A6, redo);
+    a().mbtns.push(MBtn { kind: 2, arg: 1, r: redo });
+    let more = rf(redo.right + 4.0, cy - 14.0, redo.right + 34.0, cy + 14.0);
     br.SetColor(&if a().color == COLORS.len() {
         extras::custom_color()
     } else {
@@ -1537,7 +1584,18 @@ fn paint() {
                 rt.SetTransform(&old);
             }
             rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED);
-            for (index, an) in a().anns.iter().enumerate().filter(|(_, x)| x.page == idx as i32) {
+            if !a().pdf {
+                extras::draw_layers(&rt, r, z, true);
+                if a().markup {
+                    if let Some(layer) = a().editor.selected_layer.and_then(|selected| a().editor.layers.get(selected)) {
+                        let b = layer.bounds;
+                        br.SetColor(&col(0.04, 0.52, 1.0, 1.0));
+                        rt.DrawRectangle(&rf(r.left + b.left * z, r.top + b.top * z,
+                            r.left + b.right * z, r.top + b.bottom * z), &br, 1.0, None);
+                    }
+                }
+            }
+            for (index, an) in annotations_in_render_order(idx) {
                 draw_ann(&rt, an, r, z, false);
                 if a().editor.selected == Some(index) && a().markup {
                     if let Some(bounds) = annotation_bounds(an) {
@@ -1862,7 +1920,20 @@ fn imprimir() {
     let path = app.path.clone();
     let nome = path.rsplit(['\\', '/']).next().unwrap_or("").to_string();
     let pdf = app.pdf;
-    let img = if pdf { Vec::new() } else { app.img_px.clone() };
+    let img = if pdf {
+        Vec::new()
+    } else {
+        let Ok(image) = render_export(0, true) else {
+            unsafe { let _ = DeleteDC(pd.hDC); }
+            return;
+        };
+        let mut pixels = vec![0; app.img_px.len()];
+        if unsafe { image.CopyPixels(std::ptr::null(), app.img_w * 4, &mut pixels) }.is_err() {
+            unsafe { let _ = DeleteDC(pd.hDC); }
+            return;
+        }
+        pixels
+    };
     let (iw, ih) = (app.img_w, app.img_h);
     std::thread::spawn(move || {
         let dc = HDC(dc as *mut c_void);
@@ -2060,14 +2131,10 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                             }
                             a().tool = arg;
                             a().editor.selected = None;
+                            a().editor.selected_layer = None;
                         }
                         1 => extras::color_selected(arg as usize),
-                        2 => {
-                            if a().anns.pop().is_some() {
-                                a().editor.selected = None;
-                                a().dirty = true;
-                            }
-                        }
+                        2 => revision::change(arg != 0),
                         4 => markup_tools(bounds),
                         _ if capture_edit() => save_capture(),
                         _ if a().editor.project.is_some() => extras::save_project(false),
@@ -2085,8 +2152,12 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                             an.page == pg && annotation_bounds(an).is_some_and(|bounds| hit(&bounds, at.x, at.y))
                         });
                         a().editor.selected = selection;
-                        if selection.is_some() {
+                        a().editor.selected_layer = if selection.is_none() {
+                            a().editor.layers.iter().rposition(|layer| hit(&layer.bounds, at.x, at.y))
+                        } else { None };
+                        if selection.is_some() || a().editor.selected_layer.is_some() {
                             a().editor.moving = Some(at);
+                            a().editor.move_recorded = false;
                             SetCapture(h);
                         }
                         invalidate();
@@ -2098,18 +2169,18 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                         invalidate();
                         return LRESULT(0);
                     }
-                    if tool == T_TEXT {
-                        start_text(pg, at, x, y - 10.0);
+                    if styles::is_text(tool) {
+                        start_text(pg, at, x, y - 10.0, tool);
                         return LRESULT(0);
                     }
                     if tool == T_SIGN && !a().sign.is_empty() && !a().sign_capture {
                         // põe a assinatura guardada (180 unidades de largura)
                         let sw = 180.0 * if a().pdf { 1.0 } else { (a().pages[pg as usize].w / 900.0).max(1.0) };
+                        revision::checkpoint(a());
                         for s_ in a().sign.clone() {
                             let pts = s_.iter().map(|q| pt(at.x + q.x * sw, at.y + q.y * sw - sw * 0.15)).collect();
                             a().anns.push(Ann { page: pg, tool: T_SIGN, col: COLORS[0], pts, text: String::new() });
                         }
-                        a().dirty = true;
                         invalidate();
                         return LRESULT(0);
                     }
@@ -2127,8 +2198,8 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     if tool == T_COUNTER {
                         let number = a().anns.iter().filter(|an| an.tool == T_COUNTER && an.page == pg)
                             .filter_map(|an| an.text.parse::<u32>().ok()).max().unwrap_or(0).saturating_add(1);
+                        revision::checkpoint(a());
                         a().anns.push(Ann { page: pg, tool, col: c, pts: vec![at], text: number.to_string() });
-                        a().dirty = true;
                         invalidate();
                         return LRESULT(0);
                     }
@@ -2156,12 +2227,29 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     if let Some(rect) = a().anns.get(index).and_then(|an| page_rect(an.page)) {
                         let z = zoom();
                         let now = pt((x - rect.left) / z, (y - rect.top) / z);
+                        if !a().editor.move_recorded && now != previous {
+                            revision::checkpoint(a());
+                            a().editor.move_recorded = true;
+                        }
                         for point in &mut a().anns[index].pts {
                             point.x += now.x - previous.x;
                             point.y += now.y - previous.y;
                         }
                         a().editor.moving = Some(now);
-                        a().dirty = true;
+                        invalidate();
+                    }
+                    return LRESULT(0);
+                }
+                if let Some((index, previous)) = a().editor.selected_layer.zip(a().editor.moving) {
+                    if let Some(rect) = page_rect(0) {
+                        let z = zoom();
+                        let now = pt((x - rect.left) / z, (y - rect.top) / z);
+                        if !a().editor.move_recorded && now != previous {
+                            revision::checkpoint(a());
+                            a().editor.move_recorded = true;
+                        }
+                        a().editor.layers[index].move_by(now.x - previous.x, now.y - previous.y);
+                        a().editor.moving = Some(now);
                         invalidate();
                     }
                     return LRESULT(0);
@@ -2172,6 +2260,9 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     if let Some(r) = page_rect(pg) {
                         let (pw, ph) = (a().pages[pg as usize].w, a().pages[pg as usize].h);
                         let q = pt(((x - r.left) / z).clamp(0.0, pw), ((y - r.top) / z).clamp(0.0, ph));
+                        let q = if a().cur.tool == T_CROP {
+                            extras::crop_point(a().cur.pts[0], q, pw, ph, z)
+                        } else { q };
                         let c = &mut a().cur;
                         if c.tool == T_HILITE && app2d::key_down(VK_SHIFT.0) {
                             c.pts.truncate(1);
@@ -2228,8 +2319,8 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                             recognize(kind, c.page as usize, Some((*p, *q)));
                         }
                     } else {
+                        revision::checkpoint(a());
                         a().anns.push(c);
-                        a().dirty = true;
                     }
                     invalidate();
                     return LRESULT(0);
@@ -2259,13 +2350,13 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_LBUTTONDBLCLK => {
                 if a().markup {
-                    if let Some((index, page, at, text)) = a().editor.selected.and_then(|index| {
-                        let an = a().anns.get(index).filter(|an| an.tool == T_TEXT)?;
-                        Some((index, an.page, *an.pts.first()?, an.text.clone()))
+                    if let Some((index, page, at, text, style)) = a().editor.selected.and_then(|index| {
+                        let an = a().anns.get(index).filter(|an| styles::is_text(an.tool))?;
+                        Some((index, an.page, *an.pts.first()?, an.text.clone(), an.tool))
                     }) {
                         if let Some(bounds) = page_rect(page) {
                             let z = zoom();
-                            start_text(page, at, bounds.left + at.x * z, bounds.top + at.y * z - 10.0);
+                            start_text(page, at, bounds.left + at.x * z, bounds.top + at.y * z - 10.0, style);
                             if !a().text.is_invalid() {
                                 a().text_replace = Some(index);
                                 let value = wz(&text);
@@ -2293,7 +2384,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     let _ = ScreenToClient(h, &mut p);
                     let c = if p.y as f32 / sc() > a().tb && !a().pages.is_empty() {
                         if a().markup {
-                            if a().tool == T_TEXT {
+                            if styles::is_text(a().tool) {
                                 IDC_IBEAM
                             } else {
                                 IDC_CROSS
@@ -2313,8 +2404,14 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 let k = w_.0 as u16;
                 if k == VK_DELETE.0 {
                     if let Some(index) = a().editor.selected.take().filter(|&index| index < a().anns.len()) {
+                        revision::checkpoint(a());
                         a().anns.remove(index);
-                        a().dirty = true;
+                        invalidate();
+                        return LRESULT(0);
+                    }
+                    if let Some(index) = a().editor.selected_layer.take().filter(|&index| index < a().editor.layers.len()) {
+                        revision::checkpoint(a());
+                        a().editor.layers.remove(index);
                         invalidate();
                         return LRESULT(0);
                     }
@@ -2326,13 +2423,8 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                         0x53 if capture_edit() && !app2d::key_down(VK_SHIFT.0) => save_capture(),
                         0x53 if a().editor.project.is_some() && !app2d::key_down(VK_SHIFT.0) => extras::save_project(false),
                         0x53 => export(),
-                        0x5A => {
-                            if a().markup && a().anns.pop().is_some() {
-                                a().editor.selected = None;
-                                a().dirty = true;
-                                invalidate();
-                            }
-                        }
+                        0x5A => revision::change(app2d::key_down(VK_SHIFT.0)),
+                        0x59 => revision::change(true),
                         0x41 if app2d::key_down(VK_SHIFT.0) => set_markup(!a().markup),
                         0x57 => {
                             let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -2398,7 +2490,11 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 if n > 0 {
                     let file = from_w(&b[..n as usize]);
                     if a().markup && !a().pdf && !a().img_px.is_empty() && is_image(&file) {
-                        extras::combine_file(Some(&file), app2d::key_down(VK_SHIFT.0));
+                        if app2d::key_down(VK_SHIFT.0) {
+                            extras::combine_file(Some(&file), true);
+                        } else {
+                            extras::insert_layer(Some(&file));
+                        }
                     } else {
                         open(&file);
                     }
@@ -2502,7 +2598,7 @@ fn init_app(foto: Option<String>) {
         tool: T_PEN,
         color: 1,
         cur: Ann::default(),
-        img_px: Vec::new(),
+        img_px: Arc::default(),
         img_w: 0,
         img_h: 0,
         img_dpi: (96.0, 96.0),
@@ -2513,6 +2609,7 @@ fn init_app(foto: Option<String>) {
         text_old: 0,
         text_at: pt(0.0, 0.0),
         text_page: -1,
+        text_style: T_TEXT,
         text_replace: None,
         text_font: HFONT::default(),
         mbtns: Vec::new(),
@@ -2521,6 +2618,10 @@ fn init_app(foto: Option<String>) {
 }
 
 fn main() {
+    if tem_arg("--capture-text") || tem_arg("--capture-qr") {
+        analyze_capture(if tem_arg("--capture-qr") { recognition::Kind::Qr } else { recognition::Kind::Text });
+        return;
+    }
     let foto = arg_valor("--foto");
     init_app(foto.clone());
     unsafe {
@@ -2669,6 +2770,10 @@ mod tests {
         assert!(other_editor.is_current());
         a().anns.push(Ann { page: 0, tool: T_RECT, col: COLORS[1], pts: vec![pt(30.0, 25.0), pt(62.0, 48.0)], text: String::new() });
         a().anns.push(Ann { page: 0, tool: T_MASK, col: COLORS[0], pts: vec![pt(46.0, 35.0), pt(59.0, 43.0)], text: String::new() });
+        a().editor.layers.push(project::Layer {
+            width: 1, height: 1, bounds: rf(45.0, 35.0, 61.0, 44.0),
+            pixels: vec![0, 255, 0, 255].into(), screen_bitmap: None,
+        });
         apply_crop(pt(10.0, 10.0), pt(86.0, 66.0));
         assert!(a().dirty);
         save_capture();
@@ -2685,6 +2790,7 @@ mod tests {
         assert_eq!(pixel(0, 0), [0, 0, 0, 0]);
         assert_eq!(pixel(30, 20), [255, 0, 0, 255]);
         assert_eq!(pixel(41, 28), [0, 0, 0, 255]);
+        assert_eq!(pixel(49, 30), [0, 255, 0, 255]);
         assert_eq!(pixel(20, 20), [48, 59, 255, 255]);
         assert!((a().img_dpi.0 - 144.0).abs() < 0.1);
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);

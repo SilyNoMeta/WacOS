@@ -7,6 +7,27 @@ pub struct Canvas {
     pub offset: (u32, u32),
 }
 
+pub fn blend_pixel(bottom: &mut [u8], top: &[u8]) {
+    let remainder = 255 - u16::from(top[3]);
+    for channel in 0..4 {
+        let mixed = u16::from(top[channel]) + (u16::from(bottom[channel]) * remainder + 127) / 255;
+        bottom[channel] = mixed.min(255) as u8;
+    }
+}
+
+pub fn rotate_clockwise(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let (width, height) = (width as usize, height as usize);
+    let mut turned = vec![0; pixels.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let source = (y * width + x) * 4;
+            let target = (x * height + height - 1 - y) * 4;
+            turned[target..target + 4].copy_from_slice(&pixels[source..source + 4]);
+        }
+    }
+    turned
+}
+
 fn paste(dst: &mut Canvas, src: &[u8], width: u32, at: (u32, u32), blend: bool) {
     let stride = width as usize * 4;
     for (y, row) in src.chunks_exact(stride).enumerate() {
@@ -14,12 +35,7 @@ fn paste(dst: &mut Canvas, src: &[u8], width: u32, at: (u32, u32), blend: bool) 
         let output = &mut dst.pixels[start..start + stride];
         if blend {
             for (bottom, top) in output.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
-                let remainder = 255 - u16::from(top[3]);
-                for channel in 0..4 {
-                    let mixed = u16::from(top[channel])
-                        + (u16::from(bottom[channel]) * remainder + 127) / 255;
-                    bottom[channel] = mixed.min(255) as u8;
-                }
+                blend_pixel(bottom, top);
             }
         } else {
             output.copy_from_slice(row);
@@ -34,6 +50,7 @@ pub fn background(
     padding: u32,
     aspect: (u32, u32),
     color: [u8; 4],
+    image: Option<(&[u8], u32, u32)>,
 ) -> Option<Canvas> {
     let (mut output_w, mut output_h) = (
         width.checked_add(2 * padding)?,
@@ -64,8 +81,52 @@ pub fn background(
     for pixel in dst.pixels.chunks_exact_mut(4) {
         pixel.copy_from_slice(&color);
     }
+    if let Some((image, width, height)) = image {
+        let scale = (output_w as f64 / width as f64).max(output_h as f64 / height as f64);
+        let left = (width as f64 - output_w as f64 / scale) / 2.0;
+        let top = (height as f64 - output_h as f64 / scale) / 2.0;
+        for y in 0..output_h {
+            let sy = (top + (y as f64 + 0.5) / scale)
+                .floor()
+                .clamp(0.0, height as f64 - 1.0) as usize;
+            for x in 0..output_w {
+                let sx = (left + (x as f64 + 0.5) / scale)
+                    .floor()
+                    .clamp(0.0, width as f64 - 1.0) as usize;
+                let src = (sy * width as usize + sx) * 4;
+                let dst_at = (y as usize * output_w as usize + x as usize) * 4;
+                blend_pixel(&mut dst.pixels[dst_at..dst_at + 4], &image[src..src + 4]);
+            }
+        }
+    }
     paste(&mut dst, src, width, offset, true);
     Some(dst)
+}
+
+pub fn alpha_bounds(pixels: &[u8], width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+    let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+    for (y, row) in pixels.chunks_exact(width as usize * 4).enumerate() {
+        let Some(first) = row.chunks_exact(4).position(|p| p[3] != 0) else {
+            continue;
+        };
+        let last = row.chunks_exact(4).rposition(|p| p[3] != 0).unwrap();
+        left = left.min(first as u32);
+        right = right.max(last as u32 + 1);
+        top = top.min(y as u32);
+        bottom = bottom.max(y as u32 + 1);
+    }
+    (left < right && top < bottom).then_some((left, top, right, bottom))
+}
+
+pub fn crop_pixels(pixels: &[u8], width: u32, bounds: (u32, u32, u32, u32)) -> Vec<u8> {
+    let (left, top, right, bottom) = bounds;
+    let mut result = Vec::with_capacity(((right - left) * (bottom - top) * 4) as usize);
+    for y in top..bottom {
+        let from = (y * width + left) as usize * 4;
+        let to = (y * width + right) as usize * 4;
+        result.extend_from_slice(&pixels[from..to]);
+    }
+    result
 }
 
 pub fn combine(
@@ -138,7 +199,7 @@ mod tests {
         let composed = combine((&gray, 1, 1), (&white, 1, 1), false).unwrap();
         assert_eq!((composed.width, composed.height), (2, 1));
         assert_eq!(composed.pixels, [gray, white].concat());
-        let background = background(&gray, 1, 1, 1, (4, 3), white).unwrap();
+        let background = background(&gray, 1, 1, 1, (4, 3), white, None).unwrap();
         assert_eq!(
             (background.width, background.height, background.offset),
             (4, 3, (1, 1))

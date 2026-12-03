@@ -1,4 +1,4 @@
-use super::{rf, RectF};
+use super::{canvas, project::Layer, rf, RectF};
 
 pub struct Patch {
     pub bounds: RectF,
@@ -13,6 +13,7 @@ pub fn patch(
     height: u32,
     selection: RectF,
     blur: bool,
+    layers: &[Layer],
 ) -> Option<Patch> {
     let len = (width as usize)
         .checked_mul(height as usize)?
@@ -43,9 +44,12 @@ pub fn patch(
             let mut sum = [0u64; 3];
             let count = u64::from(x1 - x0) * u64::from(y1 - y0);
             for y in y0..y1 {
-                let from = (y as usize * width as usize + x0 as usize) * 4;
-                let to = from + (x1 - x0) as usize * 4;
-                for bgra in source[from..to].chunks_exact(4) {
+                for x in x0..x1 {
+                    let at = (y as usize * width as usize + x as usize) * 4;
+                    let mut bgra: [u8; 4] = source[at..at + 4].try_into().unwrap();
+                    for pixel in layers.iter().filter_map(|layer| layer.at(x, y)) {
+                        canvas::blend_pixel(&mut bgra, &pixel);
+                    }
                     // Input is premultiplied. Composite over white to make the
                     // effect itself opaque, including on translucent images.
                     for channel in 0..3 {
@@ -111,12 +115,12 @@ mod tests {
         }
         let bounds = rf(8.0, 6.0, 24.0, 18.0);
         for blur in [false, true] {
-            let output = patch(&pixels, 32, 24, bounds, blur).unwrap();
+            let output = patch(&pixels, 32, 24, bounds, blur, &[]).unwrap();
             assert!(output
                 .bgra
                 .chunks_exact(4)
                 .all(|p| p == [128, 128, 255, 255]));
         }
-        assert!(patch(&pixels, 32, 24, rf(26.0, 16.0, 23.0, 18.0), false).is_none());
+        assert!(patch(&pixels, 32, 24, rf(26.0, 16.0, 23.0, 18.0), false, &[]).is_none());
     }
 }
