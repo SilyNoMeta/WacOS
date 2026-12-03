@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use comum::ctxmenu::{self, Item as MItem};
 use comum::windows::core::*;
@@ -30,6 +30,7 @@ use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
 
 use crate::apps::{self, App};
+use crate::dock_stacks::{AppStack, StackModel};
 use crate::missioncontrol;
 use crate::alertas;
 use crate::genio;
@@ -56,6 +57,8 @@ enum Kind {
 struct It {
     kind: Kind,
     app: i32,
+    stack_anchor: i32,
+    stack_cards: usize,
     cx: f32,
     size: f32,
     /// janela minimizada (MinWin)
@@ -69,7 +72,101 @@ struct It {
 }
 impl It {
     fn new(kind: Kind, app: i32) -> It {
-        It { kind, app, cx: 0.0, size: 0.0, win: HWND::default(), leaving: false, ghost: -1, folder: -1 }
+        It { kind, app, stack_anchor: -1, stack_cards: 0, cx: 0.0, size: 0.0, win: HWND::default(), leaving: false, ghost: -1, folder: -1 }
+    }
+}
+
+const STACK_CARD_OFFSET: f32 = 0.21;
+const STACK_SCROLL_MS: f64 = 180.0;
+
+#[derive(Default)]
+struct StackScroll {
+    anchor: String,
+    remainder: i32,
+}
+
+impl StackScroll {
+    fn advance(&mut self, anchor: &str, delta: i32) -> i32 {
+        if self.anchor != anchor {
+            self.anchor = anchor.to_string();
+            self.remainder = 0;
+        }
+        self.remainder += delta;
+        let steps = self.remainder / WHEEL_DELTA as i32;
+        self.remainder %= WHEEL_DELTA as i32;
+        steps
+    }
+}
+
+enum PressedTile {
+    App(String),
+    Folder(String),
+    Minimized(HWND),
+    Other(Kind),
+}
+
+impl PressedTile {
+    fn from_item(it: &It) -> Option<Self> {
+        Some(match it.kind {
+            Kind::App => Self::App(tile_app(it)?.id.clone()),
+            Kind::Folder => Self::Folder(folder_at(it)?),
+            Kind::MinWin => Self::Minimized(it.win),
+            kind => Self::Other(kind),
+        })
+    }
+
+    fn matches(&self, it: &It) -> bool {
+        match self {
+            Self::App(id) => tile_app(it).is_some_and(|a| a.id == *id),
+            Self::Folder(path) => folder_at(it).as_ref() == Some(path),
+            Self::Minimized(win) => it.kind == Kind::MinWin && it.win == *win,
+            Self::Other(kind) => it.kind == *kind,
+        }
+    }
+}
+
+struct StackTransition {
+    anchor: String,
+    front: String,
+    previous_front: String,
+    direction: i32,
+    start: f64,
+}
+
+fn stacks() -> std::sync::MutexGuard<'static, StackModel> {
+    static STACKS: OnceLock<Mutex<StackModel>> = OnceLock::new();
+    STACKS.get_or_init(|| Mutex::new(StackModel::load())).lock().unwrap()
+}
+
+fn stack_at(it: &It) -> Option<AppStack> {
+    let a = apps::list().get(it.stack_anchor as usize)?;
+    stacks().stack_for(a.stack_id()).cloned()
+}
+
+fn tile_app(it: &It) -> Option<&'static App> {
+    if it.kind != Kind::App {
+        return None;
+    }
+    apps::list().get(if it.stack_anchor >= 0 { it.stack_anchor } else { it.app } as usize)
+}
+
+fn tile_width(it: &It, tile: f32) -> f32 {
+    tile * (1.0 + it.stack_cards.saturating_sub(1) as f32 * STACK_CARD_OFFSET)
+}
+
+fn tile_has_app(it: &It, a: &App) -> bool {
+    if it.kind != Kind::App {
+        return false;
+    }
+    apps::list().get(it.app as usize).is_some_and(|front| front.id == a.id)
+        || (a.pinned && stack_at(it).is_some_and(|stack| stack.members.iter().any(|id| id == a.stack_id())))
+}
+
+/// App mutations from an input handler affect every monitor.
+fn update_all_views() {
+    for v in views() {
+        let _g = UseView::new(v);
+        update_v();
     }
 }
 
@@ -141,7 +238,10 @@ fn atualiza_previa(hv: i32) {
         crate::previa::solta();
         return;
     }
-    let it = st.items[hv as usize];
+    let Some(it) = st.items.get(hv as usize).copied() else {
+        crate::previa::solta();
+        return;
+    };
     if it.kind != Kind::App {
         crate::previa::solta();
         return;
@@ -268,7 +368,11 @@ struct D {
     press: i32,
     dragging: bool,
     drag_out: bool,
-    drag_to: i32,
+    drag_to: Option<(String, bool)>,
+    drag_group: Option<String>,
+    pressed_tile: Option<PressedTile>,
+    stack_scroll: StackScroll,
+    stack_transition: Option<StackTransition>,
     press_pt: POINT,
     glass: bool,
     fullscreen: bool,
@@ -416,7 +520,11 @@ fn new_d() -> D {
         press: -1,
         dragging: false,
         drag_out: false,
-        drag_to: -1,
+        drag_to: None,
+        drag_group: None,
+        pressed_tile: None,
+        stack_scroll: StackScroll::default(),
+        stack_transition: None,
         press_pt: POINT::default(),
         glass: false,
         fullscreen: false,
@@ -501,7 +609,7 @@ fn app_factor(it: &It) -> f32 {
     if it.kind == Kind::Ghost {
         return d().ghosts.get(it.ghost as usize).map(|g| 1.0 - anim::ease(((now - g.t0) / SLOT_MS).min(1.0) as f32)).unwrap_or(0.0);
     }
-    if it.kind != Kind::App {
+    if it.kind != Kind::App || it.stack_anchor >= 0 {
         return 1.0;
     }
     let Some(a) = apps::list().get(it.app as usize) else { return 1.0 };
@@ -700,7 +808,7 @@ fn fit_tile() {
     let w = axis_len() - 16.0;
     let mut units = 0.0;
     for it in &d().items {
-        units += if it.kind == Kind::Sep { sep_w() / d().tile } else { slot() / d().tile };
+        units += if it.kind == Kind::Sep { sep_w() / d().tile } else { tile_width(it, slot()) / d().tile };
     }
     units += 2.0 * pad_x() / d().tile;
     if units > 0.0 && d().tile * units > w {
@@ -709,14 +817,29 @@ fn fit_tile() {
 }
 fn build_items() {
     let st = d();
-    st.items.clear();
+    let previous_items = std::mem::take(&mut st.items);
     let l = apps::list();
-    for (i, a) in l.iter().enumerate() {
-        if !(a.finder && !st.mostra_finder && a.wins.is_empty()) {
-            st.items.push(It::new(Kind::App, i as i32));
+    {
+        let mut model = stacks();
+        if model.reconcile(l.iter().filter(|a| a.pinned && !a.finder).map(App::stack_id)) && !shell::foto() {
+            model.save();
         }
-        if a.finder && !leo() && st.mostra_launchpad {
-            st.items.push(It::new(Kind::Launchpad, -1));
+        let indices: HashMap<_, _> = l.iter().enumerate().filter(|(_, a)| a.pinned && !a.finder)
+            .map(|(i, a)| (a.stack_id(), i as i32)).collect();
+        for (i, a) in l.iter().enumerate() {
+            if let Some(stack) = model.stack_for(a.stack_id()).filter(|_| a.pinned && !a.finder) {
+                if stack.anchor == a.stack_id() {
+                    let mut it = It::new(Kind::App, indices[stack.front.as_str()]);
+                    it.stack_anchor = i as i32;
+                    it.stack_cards = stack.members.len().min(3);
+                    st.items.push(it);
+                }
+            } else if !(a.finder && !st.mostra_finder && a.wins.is_empty()) {
+                st.items.push(It::new(Kind::App, i as i32));
+            }
+            if a.finder && !leo() && st.mostra_launchpad {
+                st.items.push(It::new(Kind::Launchpad, -1));
+            }
         }
     }
     // quem entrou e quem saiu desde a última vez
@@ -841,6 +964,31 @@ fn build_items() {
         keep
     });
     st.items.push(It::new(Kind::Trash, -1));
+    // Keep a press on the same tile across window-list refreshes.
+    st.press = st.pressed_tile.as_ref()
+        .and_then(|pressed| st.items.iter().position(|it| pressed.matches(it)))
+        .map_or(-1, |i| i as i32);
+    if st.press < 0 {
+        st.dragging = false;
+        st.pressed_tile = None;
+    }
+    st.drag_to = None;
+    st.drop_hit = -1;
+    let same_tiles = previous_items.len() == st.items.len() && previous_items.iter().zip(&st.items).all(|(old, new)| {
+        old.kind == new.kind && old.stack_anchor == new.stack_anchor && old.stack_cards == new.stack_cards
+            && (old.stack_anchor >= 0 || old.app == new.app) && old.win == new.win && old.folder == new.folder
+    });
+    if same_tiles {
+        for (old, new) in previous_items.iter().zip(&mut st.items) {
+            new.cx = old.cx;
+            new.size = old.size;
+        }
+    } else {
+        st.hover = -1;
+    }
+    if !same_tiles || !st.dragging {
+        st.drag_group = None;
+    }
     pedir_lixeira();
     fit_tile();
 }
@@ -852,7 +1000,7 @@ fn layout() {
     let mut base = pad_x();
     let mut c0 = Vec::new();
     for it in &st.items {
-        let wd = if it.kind == Kind::Sep { sep_w() } else { slot };
+        let wd = if it.kind == Kind::Sep { sep_w() } else { tile_width(it, slot) };
         c0.push(base + wd / 2.0);
         base += wd;
     }
@@ -891,84 +1039,65 @@ fn layout() {
         st.items[i].size = if kind == Kind::Sep { 0.0 } else { st.tile * s };
         let it = st.items[i];
         let fator = if kind == Kind::MinWin { slot_factor(&it) } else { app_factor(&it) };
-        wv.push(if kind == Kind::Sep { sep_w() * sep_s } else { slot * s * fator });
+        let width = tile_width(&it, slot);
+        wv.push(if kind == Kind::Sep { sep_w() * sep_s } else { width * s * fator });
         total += *wv.last().unwrap();
-        total_cheio += if kind == Kind::Sep { sep_w() * sep_cheio } else { slot * s_cheio * fator };
+        total_cheio += if kind == Kind::Sep { sep_w() * sep_cheio } else { width * s_cheio * fator };
     }
     // arrastando um app fixo: os outros abrem espaço ao vivo onde ele cairia
     let mut order: Vec<usize> = (0..st.items.len()).collect();
-    let l = apps::list();
     // App aberto ou recente (depois da divisória) também: levado para cima dos fixos, abre o espaço e, solto ali, fica
     // fixo nesse lugar (como no Mac). Longe dos fixos ele fica onde está.
-    let drag = if st.dragging && st.press >= 0 && (st.press as usize) < st.items.len() && st.items[st.press as usize].kind == Kind::App && !l[st.items[st.press as usize].app as usize].finder { st.press } else { -1 };
-    let drag_fixo = drag >= 0 && l[st.items[drag as usize].app as usize].pinned;
-    st.drag_to = -1;
+    let source = st.items.get(st.press as usize).and_then(tile_app).filter(|a| !a.finder);
+    let drag = if st.dragging && source.is_some() { st.press } else { -1 };
+    st.drag_to = None;
     if drag >= 0 {
         let du = drag as usize;
+        let drag_fixo = source.is_some_and(|a| a.pinned);
         order.retain(|&x| x != du);
         total -= wv[du];
-        let mut longe = false; // não fixo e o ponteiro fora da área dos fixos: sem espaço aberto
-        if !drag_fixo && !st.drag_out {
-            let mut xx = (w - total - wv[du]) / 2.0 + pad_x();
-            let mut fim_fixos = -1.0f32;
-            for &oi in &order {
-                let it = &st.items[oi];
-                xx += wv[oi];
-                if it.kind == Kind::App && (l[it.app as usize].pinned || l[it.app as usize].finder) {
-                    fim_fixos = xx;
+        let mut xx = (w - total - wv[du]) / 2.0 + pad_x();
+        let mut pin_end = xx;
+        let mut pinned_tiles = Vec::new();
+        for (k, &oi) in order.iter().enumerate() {
+            let it = &st.items[oi];
+            let center = xx + wv[oi] / 2.0;
+            xx += wv[oi];
+            if let Some(a) = tile_app(it).filter(|a| a.pinned || a.finder) {
+                pin_end = xx;
+                if !a.finder {
+                    pinned_tiles.push((k, center, a.stack_id()));
                 }
             }
-            longe = fim_fixos < 0.0 || st.mouse_x > fim_fixos + wv[du] * 0.5;
         }
-        if longe || (st.drag_out && !drag_fixo) {
+        let outside_pins = !drag_fixo && st.mouse_x > pin_end + wv[du] * 0.5;
+        if outside_pins || (st.drag_out && !drag_fixo) {
             order.insert(du.min(order.len()), du);
             total += wv[du];
         } else if !st.drag_out {
-            let mut xx = (w - total - wv[du]) / 2.0 + pad_x();
-            let (mut p, mut first_pinned, mut last_pinned) = (-1i32, -1i32, -1i32);
-            for (k, &oi) in order.iter().enumerate() {
-                let it = &st.items[oi];
-                let pinned = it.kind == Kind::App && l[it.app as usize].pinned && !l[it.app as usize].finder;
-                if pinned {
-                    if first_pinned < 0 {
-                        first_pinned = k as i32;
-                    }
-                    last_pinned = k as i32;
-                }
-                let c = xx + wv[oi] / 2.0;
-                if p < 0 && pinned && st.mouse_x < c {
-                    p = k as i32;
-                }
-                xx += wv[oi];
-            }
-            if first_pinned < 0 {
-                first_pinned = order.len() as i32 - 1;
-                last_pinned = first_pinned;
-            }
-            if p < 0 {
-                p = last_pinned + 1;
-            }
-            p = p.clamp(first_pinned, last_pinned + 1);
-            order.insert(p as usize, du);
-            total += wv[du];
-            let from = st.items[du].app;
-            let pu = p as usize;
-            st.drag_to = if p > first_pinned {
-                let prev = st.items[order[pu - 1]].app;
-                prev + (prev < from) as i32
-            } else if pu + 1 < order.len() && st.items[order[pu + 1]].kind == Kind::App {
-                let nx = st.items[order[pu + 1]].app;
-                nx - (nx > from) as i32
+            let before = pinned_tiles.iter().find(|(_, center, _)| st.mouse_x < *center);
+            let at = if let Some(&(k, _, id)) = before {
+                st.drag_to = Some((id.to_string(), true));
+                k
+            } else if let Some(&(k, _, id)) = pinned_tiles.last() {
+                st.drag_to = Some((id.to_string(), false));
+                k + 1
             } else {
-                from
+                st.drag_to = Some((String::new(), false));
+                order.iter().rposition(|&i| tile_app(&st.items[i]).is_some_and(|a| a.finder))
+                    .map_or(0, |k| k + 1 + usize::from(order.get(k + 1).is_some_and(|&i| st.items[i].kind == Kind::Launchpad)))
             };
+            order.insert(at, du);
+            total += wv[du];
         }
     }
     let mut x = (w - total) / 2.0 + pad_x();
     for &i in &order {
         let target = x + wv[i] / 2.0;
         let it = &mut st.items[i];
-        it.cx = if st.dragging && it.cx > 0.0 { it.cx + (target - it.cx) * 0.35 } else { target };
+        if st.drag_group.is_none() || it.cx <= 0.0 {
+            it.cx = if st.dragging && it.cx > 0.0 { it.cx + (target - it.cx) * 0.35 } else { target };
+        }
         x += wv[i];
     }
     if drag >= 0 && st.drag_out {
@@ -1471,6 +1600,9 @@ fn animating() -> bool {
         return true;
     }
     let nw = anim::now();
+    if d().stack_transition.as_ref().is_some_and(|t| nw - t.start < STACK_SCROLL_MS) {
+        return true;
+    }
     if d().ghosts.iter().any(|g| nw - g.t0 < SLOT_MS + 20.0) || d().app_in.values().any(|t| nw - t < SLOT_MS + 20.0) {
         return true;
     }
@@ -1496,6 +1628,7 @@ fn label(it: &It) -> String {
         }
     };
     match it.kind {
+        Kind::App if it.stack_anchor >= 0 => format!("{} · {}", nome(it.app as usize), tr("Pilha de Apps")),
         Kind::App => nome(it.app as usize),
         Kind::MinWin => {
             let t = shell::window_text(it.win);
@@ -2027,6 +2160,145 @@ fn barra_rect() -> Option<RectF> {
     let (bw, bh) = ((ax / 3.0).max(80.0), 5.0);
     Some(rf((ax - bw) / 2.0, h - 4.0 - bh, (ax + bw) / 2.0, h - 4.0))
 }
+
+unsafe fn paint_running_indicator(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, cx: f32, dark: bool) {
+    if shell::setting("indicadores", "1") != "1" {
+        return;
+    }
+    let st = d();
+    let bg = st.bg;
+    let tile = st.tile;
+    let leo = leo();
+    if leo {
+        // Leopard: a luz azul do app aberto, acesa no tampo junto da borda da frente
+        let lc = pt(cx, bg.bottom - tile * 0.13);
+        let (rx, ry) = ((tile * 0.14).max(3.0), (tile * 0.06).max(1.5));
+        let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: col(1.0, 1.0, 1.0, 1.0) }, D2D1_GRADIENT_STOP { position: 0.32, color: col(0.72, 0.87, 1.0, 0.95) }, D2D1_GRADIENT_STOP { position: 1.0, color: col(0.40, 0.58, 0.92, 0.0) }];
+        if let Ok(gs) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+            if let Ok(rb) = rt.CreateRadialGradientBrush(&D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: lc, gradientOriginOffset: pt(0.0, 0.0), radiusX: rx, radiusY: ry }, None, &gs) {
+                rt.FillEllipse(&ell(lc, rx, ry), &rb);
+            }
+        }
+    } else {
+        let th = tahoe();
+        br.SetColor(&if th {
+            if dark {
+                col(1.0, 1.0, 1.0, 0.85)
+            } else {
+                col(0.05, 0.07, 0.20, 0.85)
+            }
+        } else if dark {
+            col(1.0, 1.0, 1.0, 0.55)
+        } else {
+            col(0.0, 0.0, 0.0, 0.50)
+        });
+        // issue #444: "Grande" (dock_indicador_tamanho) para quem não enxerga o ponto do Mac
+        let grande = if st.indicador_grande { 1.7 } else { 1.0 };
+        let dr = (tile * if th { 0.028 } else { 0.034 }).max(1.25) * grande;
+        let dyy = bg.bottom - tile * if th { 0.088 } else { 0.068 };
+        if st.indicador == 1 {
+            let hw = tile * 0.16;
+            rt.FillRoundedRectangle(&comum::rr(rf(cx - hw, dyy - dr * 0.8, cx + hw, dyy + dr * 0.8), dr * 0.8, dr * 0.8), br);
+        } else {
+            rt.FillEllipse(&ell(pt(cx, dyy), dr, dr), br);
+        }
+    }
+}
+
+unsafe fn paint_app_stack(
+    rt: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    it: &It,
+    apps: &mut [App],
+    stack: &AppStack,
+    size: f32,
+    baseline: f32,
+    base: &Matrix3x2,
+    dock_t: &Matrix3x2,
+    reflect: Option<&dyn Fn(f32, &dyn Fn())>,
+    pressed: bool,
+) {
+    let st = d();
+    let Some(front) = apps.get(it.app as usize) else { return };
+    let Some(front_index) = stack.members.iter().position(|id| id == front.stack_id()) else { return };
+    let count = stack.members.len() as i32;
+    let visible = it.stack_cards as i32;
+    let dragged = reflect.is_none();
+    let bounce = if dragged { 0.0 } else { bounce_offset(front) };
+    let drag_opacity = if dragged && st.drag_out { 0.5 } else { 1.0 };
+    let shift = st.stack_transition.as_ref().filter(|transition| {
+        transition.anchor == stack.anchor && transition.front == stack.front && transition.previous_front != transition.front
+    }).map_or(0.0, |transition| {
+        let progress = ((anim::now() - transition.start) / STACK_SCROLL_MS).clamp(0.0, 1.0) as f32;
+        transition.direction as f32 * (1.0 - progress).powi(2)
+    });
+    let spacing = STACK_CARD_OFFSET * size;
+    let first_cx = it.cx - spacing * (visible - 1) as f32 / 2.0;
+    let cy = baseline - size / 2.0 + bounce;
+    let device = rt.cast::<ID2D1DeviceContext>().ok();
+    for offset in (-1..=visible).rev() {
+        let depth = offset as f32 + shift;
+        let fade_in = (1.0 + depth).clamp(0.0, 1.0);
+        let fade_out = (visible as f32 - depth).clamp(0.0, 1.0);
+        let rear = depth.max(0.0);
+        let opacity = fade_in * fade_out * (1.0 - rear * 0.29) * drag_opacity;
+        if opacity <= 0.0 {
+            continue;
+        }
+        let index = (front_index as i32 + offset).rem_euclid(count) as usize;
+        let Some(app) = apps.iter_mut().find(|app| app.stack_id() == stack.members[index]) else { continue };
+        let bitmap = icon_bitmap(rt, app);
+        let mac = app.mac || st.custom_icon.get(&app.id) == Some(&true);
+        let art = size * (1.0 - 0.10 * rear) * if mac { art_pack() } else { art_win() };
+        let cx = first_cx + depth * spacing;
+        let rect = rf(cx - art / 2.0, cy - art / 2.0, cx + art / 2.0, cy + art / 2.0);
+        if let (Some(reflect), Some(bitmap)) = (reflect, &bitmap) {
+            reflect(baseline + bounce, &|| {
+                rt.DrawBitmap(bitmap, Some(&rect), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            });
+        }
+        let upright = up(rect);
+        rt.SetTransform(base);
+        if let Some(bitmap) = &bitmap {
+            if let Some(dc) = &device {
+                dc.DrawBitmap(bitmap, Some(&upright), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+            } else {
+                rt.DrawBitmap(bitmap, Some(&upright), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            }
+        } else if app.finder && opacity >= 0.95 {
+            ui::draw_folder(rt, upright, 0xE8B7);
+        } else {
+            let radius = art * 0.19;
+            let tile = comum::rr(upright, radius, radius);
+            brush.SetColor(&col(0.35, 0.39, 0.46, opacity));
+            rt.FillRoundedRectangle(&tile, brush);
+            let window = rf(
+                upright.left + art * 0.24, upright.top + art * 0.29,
+                upright.right - art * 0.24, upright.bottom - art * 0.29,
+            );
+            brush.SetColor(&col(1.0, 1.0, 1.0, 0.88 * opacity));
+            rt.DrawRoundedRectangle(&comum::rr(window, art * 0.05, art * 0.05), brush, (art * 0.04).max(0.75), None);
+            let y = window.top + art * 0.11;
+            rt.DrawLine(pt(window.left, y), pt(window.right, y), brush, (art * 0.04).max(0.75), None);
+        }
+        if offset == 0 && opacity >= 0.9 {
+            if bitmap.is_some() && mac && !leo() && is_calendar_app(app) {
+                draw_calendar_date(rt, brush, upright);
+            }
+            let n = badge_count(app);
+            if n > 0 {
+                let margin = if mac { art * 0.10 } else { 0.0 };
+                draw_badge(rt, brush, rf(upright.left + margin, upright.top + margin, upright.right - margin, upright.bottom - margin), n);
+            }
+        }
+        if pressed {
+            brush.SetColor(&col(0.0, 0.0, 0.0, 0.30 * opacity));
+            rt.FillRoundedRectangle(&comum::rr(upright, art * 0.22, art * 0.22), brush);
+        }
+        rt.SetTransform(dock_t);
+    }
+}
+
 #[allow(unused_assignments)]
 unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
     let st = d();
@@ -2161,6 +2433,29 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             continue;
         }
         let dy = if it.kind == Kind::App { bounce_offset(&l[it.app as usize]) } else { 0.0 };
+        let anchor = l.get(it.stack_anchor as usize);
+        let stack = anchor.and_then(|app| stacks().stack_for(app.stack_id()).cloned());
+        let group_target = it.kind == Kind::App && st.drag_group.as_deref().is_some_and(|id| {
+            anchor.unwrap_or(&l[it.app as usize]).stack_id() == id
+        });
+        if group_target {
+            let width = tile_width(&it, s);
+            let target = rf(it.cx - width / 2.0, baseline - s + dy, it.cx + width / 2.0, baseline + dy);
+            let rounded = comum::rr(target, s * 0.24, s * 0.24);
+            let accent = ui::accent();
+            br.SetColor(&col(accent.r, accent.g, accent.b, if dark { 0.34 } else { 0.22 }));
+            rt.FillRoundedRectangle(&rounded, &br);
+            br.SetColor(&col(accent.r, accent.g, accent.b, 0.86));
+            rt.DrawRoundedRectangle(&rounded, &br, (1.5 * px).max(1.0), None);
+        }
+        if let Some(stack) = stack.filter(|_| it.stack_cards > 1) {
+            let pressed = (i as i32 == st.press && !st.dragging && GetKeyState(VK_LBUTTON.0 as i32) < 0) || i as i32 == st.drop_hit;
+            paint_app_stack(rt, &br, &it, l, &stack, s, baseline, &base, &dock_t, Some(&reflect), pressed);
+            if l.iter().any(|app| (app.finder || !app.wins.is_empty()) && stack.members.iter().any(|id| id == app.stack_id())) {
+                paint_running_indicator(rt, &br, it.cx, dark);
+            }
+            continue;
+        }
         let mut b: Option<ID2D1Bitmap> = None;
         let mut mac = false;
         if it.kind == Kind::App {
@@ -2241,42 +2536,8 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             }
             rt.SetTransform(&dock_t);
         }
-        // ponto de app aberto; o Finder, como no Mac, está sempre aberto
-        if it.kind == Kind::App && (!l[it.app as usize].wins.is_empty() || l[it.app as usize].finder) && shell::setting("indicadores", "1") == "1" {
-            if leo {
-                // Leopard: a luz azul do app aberto, acesa no tampo junto da borda da frente
-                let lc = pt(it.cx, bg.bottom - tile * 0.13);
-                let (rx, ry) = ((tile * 0.14).max(3.0), (tile * 0.06).max(1.5));
-                let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: col(1.0, 1.0, 1.0, 1.0) }, D2D1_GRADIENT_STOP { position: 0.32, color: col(0.72, 0.87, 1.0, 0.95) }, D2D1_GRADIENT_STOP { position: 1.0, color: col(0.40, 0.58, 0.92, 0.0) }];
-                if let Ok(gs) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
-                    if let Ok(rb) = rt.CreateRadialGradientBrush(&D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: lc, gradientOriginOffset: pt(0.0, 0.0), radiusX: rx, radiusY: ry }, None, &gs) {
-                        rt.FillEllipse(&ell(lc, rx, ry), &rb);
-                    }
-                }
-            } else {
-                let th = tahoe();
-                br.SetColor(&if th {
-                    if dark {
-                        col(1.0, 1.0, 1.0, 0.85)
-                    } else {
-                        col(0.05, 0.07, 0.20, 0.85)
-                    }
-                } else if dark {
-                    col(1.0, 1.0, 1.0, 0.55)
-                } else {
-                    col(0.0, 0.0, 0.0, 0.50)
-                });
-                // issue #444: "Grande" (dock_indicador_tamanho) para quem não enxerga o ponto do Mac
-                let grande = if st.indicador_grande { 1.7 } else { 1.0 };
-                let dr = (tile * if th { 0.028 } else { 0.034 }).max(1.25) * grande;
-                let dyy = bg.bottom - tile * if th { 0.088 } else { 0.068 };
-                if st.indicador == 1 {
-                    let hw = tile * 0.16;
-                    rt.FillRoundedRectangle(&comum::rr(rf(it.cx - hw, dyy - dr * 0.8, it.cx + hw, dyy + dr * 0.8), dr * 0.8, dr * 0.8), &br);
-                } else {
-                    rt.FillEllipse(&ell(pt(it.cx, dyy), dr, dr), &br);
-                }
-            }
+        if it.kind == Kind::App && (l[it.app as usize].finder || !l[it.app as usize].wins.is_empty()) {
+            paint_running_indicator(rt, &br, it.cx, dark);
         }
     }
     if st.poof.t0 > 0.0 && anim::now() - st.poof.t0 < POOF_MS {
@@ -2341,12 +2602,20 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
         }
     }
     // ícone sendo arrastado
-    if st.dragging && st.press >= 0 && st.items[st.press as usize].kind == Kind::App {
+    if let Some(mut item) = st.items.get(st.press as usize).copied().filter(|item| st.dragging && item.kind == Kind::App) {
         let strip = strip();
-        let a = &mut l[st.items[st.press as usize].app as usize];
         let mut c = POINT::default();
         let _ = GetCursorPos(&mut c);
         let (mx, my) = ((c.x - strip.left) as f32 / k, (c.y - strip.top) as f32 / k);
+        let stack = l.get(item.stack_anchor as usize).and_then(|app| stacks().stack_for(app.stack_id()).cloned());
+        if let Some(stack) = stack {
+            let cursor = to_local(mx, my);
+            item.cx = cursor.x;
+            paint_app_stack(rt, &br, &item, l, &stack, tile, cursor.y + tile / 2.0, &base, &dock_t, None, false);
+            rt.SetTransform(&base);
+            return;
+        }
+        let a = &mut l[item.app as usize];
         let art = tile * if a.mac { art_pack() } else { art_win() };
         let ir = rf(mx - art / 2.0, my - art / 2.0, mx + art / 2.0, my + art / 2.0);
         if a.finder {
@@ -2380,12 +2649,117 @@ fn hit_test(x: f32, y: f32) -> i32 {
         return -1;
     }
     for (i, it) in st.items.iter().enumerate() {
-        let half = if it.kind == Kind::Sep { sep_w() } else { it.size.max(st.tile) } / 2.0;
+        let half = if it.kind == Kind::Sep { sep_w() } else { tile_width(it, it.size.max(st.tile)) } / 2.0;
         if x >= it.cx - half && x < it.cx + half && it.kind != Kind::Sep && it.kind != Kind::Ghost {
             return i as i32;
         }
     }
     -1
+}
+
+fn group_target(x: f32, y: f32) -> Option<String> {
+    let st = d();
+    let source = st.items.get(st.press as usize)?;
+    let source_app = tile_app(source)?;
+    if source.stack_anchor >= 0 || y > st.bg.bottom || y < st.bg.top - st.tile * 0.25 {
+        return None;
+    }
+    st.items.iter().enumerate().find_map(|(i, it)| {
+        let a = tile_app(it)?;
+        (i as i32 != st.press && a.pinned && !a.finder && a.stack_id() != source_app.stack_id() && in_group_zone(it, x))
+            .then(|| a.stack_id().to_string())
+    })
+}
+
+fn in_group_zone(it: &It, x: f32) -> bool {
+    (x - it.cx).abs() < tile_width(it, it.size) * 0.25
+}
+
+fn drag_point(point: Ponto) {
+    let st = d();
+    st.drag_out = point.y < st.bg.top - st.tile * 1.2;
+    st.mouse_x = point.x;
+    st.drag_group = group_target(point.x, point.y);
+}
+
+/// Reorder a whole tile at a pin boundary, preserving the order of its members
+/// and of every other app. An empty target denotes the end of the pinned apps.
+fn move_pinned_tile(members: &[String], target: &str, before: bool) {
+    let targets = stacks().stack_for(target).map(|s| s.members.clone()).unwrap_or_else(|| vec![target.to_string()]);
+    let list = apps::list();
+    let (moving, mut rest): (Vec<_>, Vec<_>) = std::mem::take(list).into_iter()
+        .partition(|a| a.pinned && !a.finder && members.iter().any(|id| id == a.stack_id()));
+    let boundary = |a: &App| a.pinned && targets.iter().any(|id| id == a.stack_id());
+    let at = if before {
+        rest.iter().position(boundary)
+    } else {
+        rest.iter().rposition(boundary).map(|i| i + 1)
+    }.unwrap_or_else(|| rest.iter().position(|a| !a.pinned && !a.finder).unwrap_or(rest.len()));
+    rest.splice(at..at, moving);
+    *list = rest;
+    apps::save();
+}
+
+fn finish_app_drag(it: It, point: Ponto) {
+    let Some(a) = tile_app(&it) else { return };
+    let (id, pin_id, pinned) = (a.id.clone(), a.stack_id().to_string(), a.pinned);
+    let st = d();
+    if st.drag_out {
+        if !pinned || it.stack_anchor >= 0 {
+            return;
+        }
+        st.poof = Poof { x: point.x, y: point.y, t0: anim::now() };
+        apps::set_pinned(&id, false);
+        shell::sound("poof_item_off_dock");
+        return;
+    }
+    if let Some(target) = st.drag_group.clone() {
+        if !pinned {
+            apps::set_pinned(&id, true);
+        }
+        // Put the new member after the target before adding it to the model.
+        // This keeps the original target in its place in the pin order.
+        move_pinned_tile(std::slice::from_ref(&pin_id), &target, false);
+        let mut model = stacks();
+        if model.group(&pin_id, &target) {
+            model.save();
+        }
+    } else if let Some((target, before)) = st.drag_to.clone() {
+        if !pinned {
+            apps::set_pinned(&id, true);
+        }
+        let members = stack_at(&it).map(|stack| stack.members).unwrap_or_else(|| vec![pin_id]);
+        move_pinned_tile(&members, &target, before);
+    }
+}
+
+fn scroll_app_stack(i: usize, delta: i32) -> bool {
+    let st = d();
+    let Some(stack) = st.items.get(i).and_then(stack_at) else {
+        st.stack_scroll = StackScroll::default();
+        return false;
+    };
+    let steps = st.stack_scroll.advance(&stack.anchor, delta);
+    if steps == 0 {
+        return true;
+    }
+    {
+        let mut model = stacks();
+        if !model.cycle(&stack.anchor, steps) {
+            return true;
+        }
+        let Some(next) = model.stack_for(&stack.anchor) else { return true };
+        st.stack_transition = Some(StackTransition {
+            anchor: stack.anchor,
+            front: next.front.clone(),
+            previous_front: stack.front,
+            direction: steps.signum(),
+            start: anim::now(),
+        });
+        model.save();
+    }
+    update_all_views();
+    true
 }
 // ---- menus de botão direito
 fn open_finder(args: &str) {
@@ -2462,8 +2836,64 @@ fn jump_ids(a: &App) -> (String, String) {
     };
     (exe, aumid)
 }
+fn stack_menu(i: usize, manage: bool) {
+    let Some(stack) = d().items.get(i).and_then(stack_at) else { return };
+    const UNGROUP: i32 = 1;
+    let mut menu = Vec::new();
+    for (n, id) in stack.members.iter().enumerate() {
+        let Some(a) = apps::list().iter().find(|a| a.pinned && a.stack_id() == id) else { continue };
+        let name = apps::nome_visivel(&icon_name(a), &icon_exe(a));
+        let select = 2 + n as i32 * 2;
+        if manage {
+            let mut item = mi(&name, 0);
+            item.sub.push(mi(&tr("Trazer para a Frente"), select).disabled(id == &stack.front));
+            item.sub.push(mi(&tr("Remover da Pilha"), select + 1));
+            menu.push(item);
+        } else {
+            menu.push(mi(&name, select));
+        }
+    }
+    if manage {
+        menu.push(MItem::sep());
+        menu.push(mi(&tr("Desagrupar Pilha"), UNGROUP));
+    }
+    let choice = show_menu(i, &menu);
+    if choice <= 0 {
+        return;
+    }
+    let open = choice != UNGROUP && !manage;
+    let member = (choice > UNGROUP).then(|| (choice - 2) as usize / 2).and_then(|n| stack.members.get(n));
+    {
+        let mut model = stacks();
+        let changed = if choice == UNGROUP {
+            model.ungroup(&stack.anchor)
+        } else if let Some(id) = member {
+            if choice % 2 == 1 {
+                model.remove(id)
+            } else {
+                model.select(id)
+            }
+        } else {
+            false
+        };
+        if changed {
+            model.save();
+        }
+    }
+    update_all_views();
+    if let Some(id) = member.filter(|_| open) {
+        if let Some(i) = d().items.iter().position(|it| it.kind == Kind::App && apps::list().get(it.app as usize).is_some_and(|a| a.stack_id() == id)) {
+            left_click(i);
+        }
+    }
+}
+
 fn context_menu(i: usize) {
     let it = d().items[i];
+    if it.stack_anchor >= 0 {
+        stack_menu(i, true);
+        return;
+    }
     match it.kind {
         Kind::Downloads => {
             pilhas::menu(to_screen(it.cx, d().bg.top - 4.0));
@@ -2735,9 +3165,12 @@ fn icon_slot_rect(it: &It) -> RECT {
     to_screen_rect(rf(it.cx - s / 2.0, top, it.cx + s / 2.0, top + s))
 }
 fn refresh_all() {
-    apps::refresh();
-    build_items();
-    paint();
+    if apps::refresh() {
+        update_all_views();
+    } else {
+        build_items();
+        paint();
+    }
 }
 fn left_click(i: usize) {
     let it = d().items[i];
@@ -2929,7 +3362,8 @@ impl IDropTarget_Impl for DockDrop_Impl {
             return Ok(());
         }
         if ef.0 != 0 && self.pin_spot(i) {
-            let mut at = if i >= 0 && d().items[i as usize].kind == Kind::App { d().items[i as usize].app } else { -1 };
+            let mut at = d().items.get(i as usize).filter(|it| it.kind == Kind::App)
+                .map_or(-1, |it| if it.stack_anchor >= 0 { it.stack_anchor } else { it.app });
             let mut any = false;
             for f in files_of(d_) {
                 if apps::pin_path(&f, at) {
@@ -2942,9 +3376,10 @@ impl IDropTarget_Impl for DockDrop_Impl {
             self.programs.set(false);
             if any {
                 apps::refresh();
-                build_items();
+                update_all_views();
+            } else {
+                paint();
             }
-            paint();
             return Ok(());
         }
         self.programs.set(false);
@@ -3021,8 +3456,8 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     static TESTE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let teste = *TESTE.get_or_init(|| RegisterWindowMessageW(w!("ShellDockTesteIcone")));
     if m == teste && teste != 0 {
-        for it in st.items.iter().filter(|it| it.kind == Kind::App && it.app >= 0) {
-            if apps::list().get(it.app as usize).is_some_and(|a| a.wins.iter().any(|x| x.hwnd.0 as usize == w.0)) {
+        if let Some(app) = apps::list().iter().find(|a| a.wins.iter().any(|x| x.hwnd.0 as usize == w.0)) {
+            if let Some(it) = st.items.iter().find(|it| tile_has_app(it, app)) {
                 let p = to_win(it.cx, st.bg.top + pad_top() + st.tile / 2.0);
                 return LRESULT(((p.x * k).round() as i32 & 0xFFFF | ((p.y * k).round() as i32) << 16) as isize);
             }
@@ -3056,15 +3491,14 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             if st.press >= 0 && !st.dragging && w.0 & 1 != 0 {
                 let mut c = POINT::default();
                 let _ = GetCursorPos(&mut c);
-                let it = st.items[st.press as usize];
-                if ((c.x - st.press_pt.x).abs() + (c.y - st.press_pt.y).abs()) as f32 > 6.0 * k && it.kind == Kind::App && !apps::list()[it.app as usize].finder {
+                let can_drag = st.items.get(st.press as usize).and_then(tile_app).is_some_and(|a| !a.finder);
+                if ((c.x - st.press_pt.x).abs() + (c.y - st.press_pt.y).abs()) as f32 > 6.0 * k && can_drag {
                     st.dragging = true;
                     ui::frame_clock(st.icons, WM_DOCKFRAME, true);
                 }
             }
             if st.dragging {
-                st.drag_out = y < st.bg.top - st.tile * 1.2;
-                st.mouse_x = x;
+                drag_point(lp);
                 paint();
                 return LRESULT(0);
             }
@@ -3092,6 +3526,7 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             let hv = hit_test(x, y);
             if hv != st.hover {
+                st.stack_scroll = StackScroll::default();
                 atualiza_previa(hv);
             }
             if hv != st.hover || st.magnify {
@@ -3101,6 +3536,7 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
+            st.stack_scroll = StackScroll::default();
             crate::previa::solta(); // fica aberta se o ponteiro foi para ela
             if !st.dragging {
                 st.mouse_x = -1.0;
@@ -3125,6 +3561,7 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             st.press = hit_test(lp.x, lp.y);
+            st.pressed_tile = st.items.get(st.press as usize).and_then(PressedTile::from_item);
             let _ = GetCursorPos(&mut st.press_pt);
             SetCapture(h);
             paint();
@@ -3139,52 +3576,50 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 paint();
                 return LRESULT(0);
             }
-            let _ = ReleaseCapture();
-            let p = st.press;
-            st.press = -1;
+            let lp = local_of(l);
+            if st.dragging {
+                drag_point(lp);
+                layout();
+            }
+            let p = std::mem::replace(&mut st.press, -1);
+            st.pressed_tile = None;
             if st.dragging {
                 st.dragging = false;
-                if p >= 0 && st.items[p as usize].kind == Kind::App {
-                    let ai = st.items[p as usize].app;
-                    let a = &apps::list()[ai as usize];
-                    if st.drag_out {
-                        if a.pinned {
-                            // o "puf" do Mac
-                            let mut c = POINT::default();
-                            let _ = GetCursorPos(&mut c);
-                            let q = screen_to_local(c);
-                            st.poof = Poof { x: q.x, y: q.y, t0: anim::now() };
-                            let id = a.id.clone();
-                            apps::set_pinned(&id, false);
-                            shell::sound("poof_item_off_dock");
-                            ui::frame_clock(st.icons, WM_DOCKFRAME, true);
-                        }
-                    } else if a.pinned && st.drag_to >= 0 && st.drag_to != ai {
-                        apps::move_app(ai as usize, st.drag_to.clamp(1, apps::list().len() as i32 - 1) as usize);
-                    } else if !a.pinned && st.drag_to >= 0 {
-                        // app aberto/recente solto entre os fixos: fica fixo ali
-                        let id = a.id.clone();
-                        let to = st.drag_to;
-                        apps::set_pinned(&id, true); // vai para o fim dos fixos
-                        let idx = apps::list().iter().position(|x| x.id == id).map(|k| k as i32).unwrap_or(-1);
-                        if idx > 0 && to != idx {
-                            apps::move_app(idx as usize, to.clamp(1, idx) as usize);
-                        }
-                        log!("dock: {id} fixado no Dock pelo arraste (lugar {to})");
-                    }
+                if let Some(it) = st.items.get(p as usize).copied() {
+                    finish_app_drag(it, lp);
                 }
                 st.drag_out = false;
-                build_items();
-                paint();
+                st.drag_group = None;
+                let _ = ReleaseCapture();
+                update_all_views();
                 return LRESULT(0);
             }
-            let lp = local_of(l);
+            let _ = ReleaseCapture();
             let i = hit_test(lp.x, lp.y);
             paint();
             if i >= 0 && i == p {
                 left_click(i as usize);
             }
             return LRESULT(0);
+        }
+        WM_CAPTURECHANGED if st.press >= 0 || st.dragging || st.resizing => {
+            st.press = -1;
+            st.pressed_tile = None;
+            st.dragging = false;
+            st.drag_out = false;
+            st.drag_group = None;
+            st.drag_to = None;
+            st.resizing = false;
+            paint();
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL if !st.dragging && st.press < 0 => {
+            let lp = screen_to_local(POINT { x: get_x_lparam(l), y: get_y_lparam(l) });
+            let i = hit_test(lp.x, lp.y);
+            let delta = (w.0 >> 16) as i16 as i32;
+            if scroll_app_stack(i as usize, if m == WM_MOUSEWHEEL { -delta } else { delta }) {
+                return LRESULT(0);
+            }
         }
         WM_MBUTTONUP => {
             // botão do meio: uma janela nova do app (como na barra do Windows)
@@ -3194,6 +3629,10 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             let it = st.items[i as usize];
+            if it.stack_anchor >= 0 {
+                stack_menu(i as usize, false);
+                return LRESULT(0);
+            }
             match it.kind {
                 Kind::App => {
                     let a = &mut apps::list()[it.app as usize];
@@ -3498,6 +3937,8 @@ fn reload_settings_v() {
             st.dragging = false;
             st.drag_out = false;
             st.press = -1;
+            st.pressed_tile = None;
+            st.drag_group = None;
             unsafe {
                 let _ = ReleaseCapture();
             }
@@ -3698,9 +4139,9 @@ pub fn app_icon_target(h: HWND) -> RECT {
     if h.0.is_null() {
         return RECT::default();
     }
-    let Some(id) = apps::of_window(h).map(|a| a.id.clone()) else { return RECT::default() };
+    let Some(app) = apps::of_window(h) else { return RECT::default() };
     for it in d().items.clone().iter() {
-        if it.kind == Kind::App && apps::list().get(it.app as usize).is_some_and(|a| a.id == id) {
+        if tile_has_app(it, app) {
             return icon_slot_rect(it);
         }
     }
@@ -3708,7 +4149,7 @@ pub fn app_icon_target(h: HWND) -> RECT {
 }
 /// apps mudaram
 pub fn update() {
-    each(update_v); // PR #355: em todos os Docks
+    update_all_views();
 }
 fn update_v() {
     build_items();
@@ -3802,7 +4243,7 @@ pub fn foto(tela: RECT, escala: f32, mouse_no_app: Option<usize>) {
     build_items();
     layout();
     if let Some(n) = mouse_no_app {
-        if let Some(i) = d().items.iter().position(|it| it.kind == Kind::App && it.app as usize == n) {
+        if let Some(i) = apps::list().get(n).and_then(|a| d().items.iter().position(|it| tile_has_app(it, a))) {
             d().hover = i as i32;
             d().mouse_x = d().items[i].cx;
             d().last_mouse_x = d().mouse_x;
@@ -3811,4 +4252,39 @@ pub fn foto(tela: RECT, escala: f32, mouse_no_app: Option<usize>) {
         }
     }
     paint();
+}
+
+#[cfg(test)]
+mod stack_input_tests {
+    use super::*;
+
+    #[test]
+    fn center_groups_and_outer_quarters_reorder() {
+        let mut tile = It::new(Kind::App, 1);
+        tile.cx = 200.0;
+        tile.size = 48.0;
+        assert!(in_group_zone(&tile, 200.0));
+        assert!(in_group_zone(&tile, 211.0));
+        assert!(!in_group_zone(&tile, 188.0));
+        assert!(!in_group_zone(&tile, 218.0));
+
+        tile.stack_cards = 3;
+        assert!(in_group_zone(&tile, 216.0));
+        assert!(!in_group_zone(&tile, 218.0));
+        tile.cx = 248.0;
+        assert!(in_group_zone(&tile, 248.0));
+        assert!(!in_group_zone(&tile, 216.0));
+    }
+
+    #[test]
+    fn wheel_accumulates_signed_partial_deltas_per_stack() {
+        let mut scroll = StackScroll::default();
+        assert_eq!(scroll.advance("one", 45), 0);
+        assert_eq!(scroll.advance("one", 85), 1);
+        assert_eq!(scroll.remainder, 10);
+        assert_eq!(scroll.advance("one", -250), -2);
+        assert_eq!(scroll.advance("one", 60), 0);
+        assert_eq!(scroll.advance("two", 60), 0);
+        assert_eq!(scroll.advance("two", 60), 1);
+    }
 }

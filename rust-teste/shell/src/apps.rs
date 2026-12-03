@@ -41,6 +41,8 @@ unsafe impl Send for AppWin {}
 pub struct App {
     /// "aumid:..." ou caminho do .exe em minúsculas
     pub id: String,
+    /// identidade original do app fixo, preservada se o caminho do .exe mudar
+    stack_id: String,
     /// .lnk, .exe ou shell:AppsFolder\AUMID
     pub launch: String,
     pub name: String,
@@ -65,6 +67,19 @@ pub struct App {
     pub last_active: u32,
 }
 unsafe impl Send for App {}
+
+impl App {
+    pub fn stack_id(&self) -> &str {
+        if self.stack_id.is_empty() { &self.id } else { &self.stack_id }
+    }
+
+    fn update_id(&mut self, id: String) {
+        if self.stack_id.is_empty() && self.id != id {
+            self.stack_id.clone_from(&self.id);
+        }
+        self.id = id;
+    }
+}
 
 struct St {
     list: Vec<App>,
@@ -95,7 +110,7 @@ fn lower(s: &str) -> String {
 fn base_name(p: &str) -> &str {
     p.rsplit(['\\', '/']).next().unwrap_or(p)
 }
-fn data_dir() -> String {
+pub(crate) fn data_dir() -> String {
     let d = crate::menubar::known_folder(&FOLDERID_RoamingAppData) + "\\Shell";
     if !shell::foto() {
         let _ = std::fs::create_dir_all(&d);
@@ -521,7 +536,7 @@ pub fn of_window(h: HWND) -> Option<&'static mut App> {
     list().iter_mut().find(|a| !a.exe.is_empty() && a.exe == exe)
 }
 /// grava atômica (.tmp + troca); nunca no modo foto
-fn gravar_texto(path: &str, s: &str) {
+pub(crate) fn gravar_texto(path: &str, s: &str) {
     if shell::foto() {
         return;
     }
@@ -535,11 +550,20 @@ fn gravar_texto(path: &str, s: &str) {
 pub fn save() {
     let mut s_ = String::new();
     for a in list().iter().filter(|a| a.pinned && !a.finder) {
-        s_ += &format!("{}\t{}\t{}\t{}{}\n", a.id, a.launch, a.name, a.exe, if a.chrome_icon.is_empty() { String::new() } else { format!("\t{}", a.chrome_icon) });
+        s_ += &format!("{}\t{}\t{}\t{}", a.id, a.launch, a.name, a.exe);
+        if !a.chrome_icon.is_empty() || !a.stack_id.is_empty() {
+            s_.push('\t');
+            s_.push_str(&a.chrome_icon);
+        }
+        if !a.stack_id.is_empty() {
+            s_.push('\t');
+            s_.push_str(&a.stack_id);
+        }
+        s_.push('\n');
     }
     gravar_texto(&(data_dir() + "\\dock.txt"), &s_);
 }
-fn ler_texto(path: &str) -> Option<String> {
+pub(crate) fn ler_texto(path: &str) -> Option<String> {
     let b = std::fs::read(path).ok()?;
     let b = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&b);
     Some(String::from_utf8_lossy(b).into_owned())
@@ -556,6 +580,7 @@ pub fn load(finder_exe: &str) {
                 continue;
             }
             let mut x = App { id: p[0].into(), launch: p[1].into(), name: p[2].into(), exe: p.get(3).copied().unwrap_or("").into(), pinned: true, ..Default::default() };
+            x.stack_id = p.get(5).copied().unwrap_or("").into();
             if chrome_exe(&x.exe) {
                 x.chrome_icon = p.get(4).copied().unwrap_or("").into();
             }
@@ -663,7 +688,7 @@ pub fn refresh() -> bool {
                     }
                     a.exe = exe.clone();
                     if id_was_exe {
-                        a.id = exe.clone();
+                        a.update_id(exe.clone());
                     }
                     id = a.id.clone();
                     salvou = true;
@@ -1612,7 +1637,7 @@ fn heal(a: &mut App) -> bool {
     }
     log!("dock: {} atualizou: {} -> {}", a.name, if launch_is_path { &a.launch } else { &a.exe }, if launch_is_path { &launch } else { &exe });
     if !a.id.is_empty() && a.id == lower(&a.exe) {
-        a.id = lower(&exe);
+        a.update_id(lower(&exe));
     }
     a.exe = lower(&exe);
     a.launch = launch;
@@ -1709,7 +1734,7 @@ fn launch_now(mut a: App, args: &str) {
             let (id, exe, launch) = (a.id.clone(), a.exe.clone(), a.launch.clone());
             shell::na_interface(Box::new(move || {
                 if let Some(x) = list().iter_mut().find(|x| x.id == id0) {
-                    x.id = id;
+                    x.update_id(id);
                     x.exe = exe;
                     x.launch = launch;
                     save();

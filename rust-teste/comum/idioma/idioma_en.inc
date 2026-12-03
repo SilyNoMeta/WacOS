@@ -484,3 +484,7 @@
 { L"Esc cancela", L"Esc cancels" },
 { L"Clique num atalho e aperte as teclas novas (Esc cancela). O atalho escolhido vale antes dos atalhos fixos do WacOS e dos apps.", L"Click a shortcut and press the new keys (Esc cancels). The chosen shortcut takes priority over the built-in WacOS shortcuts and the apps." },
 { L"Mostrar barra quando o Dock estiver oculto", L"Show bar when the Dock is hidden" },
+{ L"Pilha de Apps", L"App Stack" },
+{ L"Trazer para a Frente", L"Bring to Front" },
+{ L"Remover da Pilha", L"Remove from Stack" },
+{ L"Desagrupar Pilha", L"Ungroup Stack" },

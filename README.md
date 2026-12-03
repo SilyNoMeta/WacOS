@@ -117,6 +117,8 @@ themes).
 - **Dock** with magnification, running indicators, stacks (Downloads), minimized windows and the Trash. Put it on
   the **bottom, left or right**, hide it always or only when a window touches it (**smart hide**), and customize
   spacing, distance from the edge, corner rounding, glass color and opacity, labels, indicators and the divider.
+  Drop an app onto the center of a pinned app or app stack to group it. Scroll over the stack to change the front
+  app, click to open it, or middle-click to see all apps in the stack.
 - **Change Icon…**: right-click an app in the Dock or Launchpad to use your own PNG/ICO (and restore the original).
 - **Genie** minimize animation drawn by the compositor, with smooth edges all the way into the Dock.
 - **Finder** (file manager), **Spotlight**, **Control Center**, **Notification Center**, **Mission Control**,

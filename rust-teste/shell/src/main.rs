@@ -16,6 +16,7 @@ mod dashboard;
 mod dica;
 mod dialogs;
 mod dock;
+mod dock_stacks;
 mod encaixe;
 mod espacos;
 mod foto;
