@@ -10,7 +10,11 @@
 mod history;
 mod capture_preferences;
 mod hotkey_ui;
+mod capture_chrome;
+#[cfg(test)]
+mod capture_visual_test;
 mod hotkeys;
+mod hdr_capture;
 mod pinned_image;
 mod pointer_trace;
 mod recording;
@@ -270,9 +274,6 @@ fn snap(s: &mut Shot) -> bool {
         if let Ok(bm) = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
             let old = SelectObject(mdc, bm);
             ok = BitBlt(mdc, 0, 0, w_, h, sdc, s.vr.left, s.vr.top, SRCCOPY | CAPTUREBLT).is_ok();
-            if let Some(v) = vidro {
-                let _ = SendMessageTimeoutW(v, vis, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 300, None);
-            }
             let _ = GdiFlush();
             if ok {
                 let mut px = std::slice::from_raw_parts(bits as *const u8, (w_ * h * 4) as usize).to_vec();
@@ -280,12 +281,16 @@ fn snap(s: &mut Shot) -> bool {
                     px[i] = 255;
                 }
                 s.img = Img { w: w_, h, px, alpha: false };
+                hdr_capture::patch_snapshot(s.vr, &mut s.img.px);
             }
             SelectObject(mdc, old);
             let _ = DeleteObject(bm);
         }
         let _ = DeleteDC(mdc);
         ReleaseDC(None, sdc);
+        if let Some(v) = vidro {
+            let _ = SendMessageTimeoutW(v, vis, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 300, None);
+        }
         let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
         s.cur = if GetCursorInfo(&mut ci).is_ok() && ci.flags == CURSOR_SHOWING { ci.hCursor } else { HCURSOR::default() };
         let _ = GetCursorPos(&mut s.cur_pt);
@@ -598,6 +603,8 @@ fn capture_pool(device: &IDirect3DDevice, format: DirectXPixelFormat, buffers: i
 
 fn wgc_capture(h: HWND, efb: RECT, mon: Option<HMONITOR>) -> Option<Img> {
     let (hh, mm) = (h.0 as isize, mon.map(|m| m.0 as isize));
+    let active_monitor = mon.unwrap_or_else(|| hdr_capture::window_monitor(h));
+    let white = hdr_capture::displays().into_iter().find(|display| display.handle == active_monitor).and_then(|display| display.white);
     std::thread::spawn(move || -> Option<Img> {
         unsafe {
             RoInitialize(RO_INIT_MULTITHREADED).ok()?;
@@ -611,7 +618,8 @@ fn wgc_capture(h: HWND, efb: RECT, mon: Option<HMONITOR>) -> Option<Img> {
                     Some(m) => interop.CreateForMonitor(HMONITOR(m as *mut c_void))?,
                     None => interop.CreateForWindow(HWND(hh as *mut c_void))?,
                 };
-                let pool = capture_pool(&wdev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, item.Size()?)?;
+                let format = if white.is_some() { hdr_capture::FP16 } else { hdr_capture::BGRA8 };
+                let pool = capture_pool(&wdev, format, 1, item.Size()?)?;
                 let ses = pool.CreateCaptureSession(&item)?;
                 let _ = ses.SetIsCursorCaptureEnabled(false);
                 let _ = ses.SetIsBorderRequired(false);
@@ -642,9 +650,16 @@ fn wgc_capture(h: HWND, efb: RECT, mon: Option<HMONITOR>) -> Option<Img> {
                         s = offset(s, efb.left - wr.left, efb.top - wr.top);
                     }
                     s = RECT { left: s.left.clamp(0, fw), right: s.right.clamp(0, fw), top: s.top.clamp(0, fh), bottom: s.bottom.clamp(0, fh) };
-                    let sd = D3D11_TEXTURE2D_DESC { Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, MiscFlags: 0, MipLevels: 1, ArraySize: 1, ..d };
-                    let mut stg = None;
-                    if s.right - s.left >= 4 && s.bottom - s.top >= 4 && dev.CreateTexture2D(&sd, None, Some(&mut stg)).is_ok() {
+                    if let Some(white) = white.filter(|_| s.right - s.left >= 4 && s.bottom - s.top >= 4) {
+                        let (w, h) = (s.right - s.left, s.bottom - s.top);
+                        let mut pixels = Vec::new();
+                        let mut mapper = hdr_capture::ToneMapper::new(&dev, &ctx)?;
+                        mapper.convert(&tex, s, white, (w as u32, h as u32), mm.is_none(), false, &mut pixels)?;
+                        out = Some(Img { w, h, px: pixels, alpha: mm.is_none() });
+                    } else if s.right - s.left >= 4 && s.bottom - s.top >= 4 {
+                        let sd = D3D11_TEXTURE2D_DESC { Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, MiscFlags: 0, MipLevels: 1, ArraySize: 1, ..d };
+                        let mut stg = None;
+                        dev.CreateTexture2D(&sd, None, Some(&mut stg))?;
                         let stg = stg.unwrap();
                         ctx.CopyResource(&stg, &tex);
                         let mut m = D3D11_MAPPED_SUBRESOURCE::default();
@@ -1328,6 +1343,10 @@ struct Thumb {
     duration: f64,
     close_button: bool,
     close_down: bool,
+    action_down: Option<i32>,
+    inset: f32,
+    card_width: f32,
+    footer: f32,
 }
 
 struct App {
@@ -3109,7 +3128,11 @@ fn thumb_menu(h: HWND) {
         let _ = GetCursorPos(&mut p);
     }
     let id = ctxmenu::show_items(h, p, &items);
-    let Some((path, retake)) = a().thumb.as_ref().map(|t| (t.path.clone(), t.retake)) else { return };
+    thumb_action(h, id);
+}
+
+fn thumb_action(h: HWND, id: i32) {
+    let Some((path, retake, video)) = a().thumb.as_ref().map(|t| (t.path.clone(), t.retake, t.video)) else { return };
     match id {
         1 => {
             open_preview(&path, video);
@@ -3298,6 +3321,11 @@ extern "system" fn thumb_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT
                     SetCapture(h);
                     return LRESULT(0);
                 }
+                t.action_down = thumb_action_at(t, l);
+                if t.action_down.is_some() {
+                    SetCapture(h);
+                    return LRESULT(0);
+                }
                 t.down = true;
                 t.decided = false;
                 t.swipe = false;
@@ -3312,6 +3340,16 @@ extern "system" fn thumb_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT
                     }
                     if hit {
                         thumb_out();
+                    }
+                    return LRESULT(0);
+                }
+                if let Some(action) = t.action_down.take() {
+                    let hit = thumb_action_at(t, l) == Some(action);
+                    if GetCapture() == h {
+                        let _ = ReleaseCapture();
+                    }
+                    if hit {
+                        thumb_action(h, action);
                     }
                     return LRESULT(0);
                 }
@@ -3338,6 +3376,7 @@ extern "system" fn thumb_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_RBUTTONUP => thumb_menu(h),
             WM_CAPTURECHANGED => {
+                t.action_down = None;
                 if t.down && !t.dragging {
                     t.down = false;
                     if t.swipe {
@@ -3351,8 +3390,26 @@ extern "system" fn thumb_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT
         LRESULT(0)
     }
 }
+fn thumb_actions(thumb: &Thumb) -> &'static [(i32, &'static str)] {
+    if thumb.video || thumb.path.to_ascii_lowercase().ends_with(".gif") {
+        &[(1, "\u{e8a7}"), (5, "\u{e74d}")]
+    } else {
+        &[(1, "\u{e8a7}"), (4, "\u{e8c8}"), (5, "\u{e74d}")]
+    }
+}
+
+fn thumb_action_at(thumb: &Thumb, point: LPARAM) -> Option<i32> {
+    let x = get_x_lparam(point) as f32 - thumb.margin;
+    let y = get_y_lparam(point) as f32 - thumb.margin - thumb.img_h - 2.0 * thumb.inset;
+    if !(0.0..thumb.card_width).contains(&x) || !(0.0..thumb.footer).contains(&y) {
+        return None;
+    }
+    let actions = thumb_actions(thumb);
+    actions.get((x / (thumb.card_width / actions.len() as f32)) as usize).map(|(id, _)| *id)
+}
+
 fn thumb_close_hit(thumb: &Thumb, point: LPARAM) -> bool {
-    let c = thumb.margin + thumb.img_w;
+    let c = thumb.margin + thumb.card_width;
     let radius = 11.0 * thumb.sc;
     (get_x_lparam(point) as f32 - c).powi(2) + (get_y_lparam(point) as f32 - thumb.margin).powi(2) <= radius * radius
 }
@@ -3365,9 +3422,13 @@ fn show_preview(im: &Img, path: &str, m: &Mon, retake: i32) {
     let k = (box_w / im.w as f32).min(box_h / im.h as f32).min(1.0);
     let (img_w, img_h) = ((im.w as f32 * k).round().max(24.0 * sc), (im.h as f32 * k).round().max(24.0 * sc));
     let margin = (18.0 * sc).round();
-    let (ww, hh) = ((img_w + 2.0 * margin) as i32, (img_h + 2.0 * margin) as i32);
+    let inset = (4.0 * sc).round();
+    let footer = (34.0 * sc).round();
+    let card_width = (img_w + 2.0 * inset).max((136.0 * sc).round());
+    let card_height = img_h + 2.0 * inset + footer;
+    let (ww, hh) = ((card_width + 2.0 * margin) as i32, (card_height + 2.0 * margin) as i32);
     let video = path.to_ascii_lowercase().ends_with(".mp4");
-    let mut t = Box::new(Thumb { path: path.to_string(), video, retake, sc, img_w, img_h, margin,
+    let mut t = Box::new(Thumb { path: path.to_string(), video, retake, sc, img_w, img_h, margin, inset, card_width, footer,
         duration: preferences.duration(), close_button: preferences.close_button, ..Default::default() });
     if !t.l.create(w!("SequoiaCapturaMiniatura"), Some(thumb_proc), ww, hh, WS_EX_NOACTIVATE) {
         t.l.destroy();
@@ -3385,22 +3446,23 @@ fn show_preview(im: &Img, path: &str, m: &Mon, retake: i32) {
             rt.CreateBitmapFromWicBitmap(&scl, None).ok()
         })();
         let bits = std::slice::from_raw_parts_mut(t.l.bits as *mut u8, (ww * hh * 4) as usize);
-        if !im.alpha {
-            // sombra própria da miniatura (a foto de janela já traz a dela)
-            let sig = 7.0 * sc;
-            let (ax, ay) = (profile(ww, margin, margin + img_w, sig), profile(hh, margin + 3.0 * sc, margin + img_h + 3.0 * sc, sig));
-            for y in 0..hh as usize {
-                for x in 0..ww as usize {
-                    bits[(y * ww as usize + x) * 4 + 3] = (255.0 * 0.38 * ax[x] * ay[y]).round() as u8;
-                }
+        let sig = 7.0 * sc;
+        let (ax, ay) = (profile(ww, margin, margin + card_width, sig), profile(hh, margin + 3.0 * sc, margin + card_height + 3.0 * sc, sig));
+        for y in 0..hh as usize {
+            for x in 0..ww as usize {
+                bits[(y * ww as usize + x) * 4 + 3] = (255.0 * 0.39 * ax[x] * ay[y]).round() as u8;
             }
-        } else {
-            bits.fill(0);
         }
         let Ok(br) = rt.CreateSolidColorBrush(&col(1.0, 1.0, 1.0, 1.0), None) else { return };
         rt.BeginDraw();
-        let r = rf(margin, margin, margin + img_w, margin + img_h);
-        let rad = if im.alpha { 0.0 } else { 5.0 * sc };
+        let dark = app2d::dark();
+        let card = rf(margin, margin, margin + card_width, margin + card_height);
+        br.SetColor(&if dark { rgb(41, 42, 48, 1.0) } else { rgb(247, 248, 252, 1.0) });
+        rt.FillRoundedRectangle(&rr(card, 13.0 * sc, 13.0 * sc), &br);
+        let left = margin + (card_width - img_w) / 2.0;
+        let top = margin + inset;
+        let r = rf(left, top, left + img_w, top + img_h);
+        let rad = 8.0 * sc;
         if let Some(b) = bmp {
             if let Ok(bb) = rt.CreateBitmapBrush(&b, None, None) {
                 bb.SetTransform(&mat::trans(r.left, r.top));
@@ -3423,8 +3485,27 @@ fn show_preview(im: &Img, path: &str, m: &Mon, retake: i32) {
                 text(&draw, &br, "▶", &caption, rf(c.x - 19.0 * sc, c.y - 20.0 * sc, c.x + 23.0 * sc, c.y + 20.0 * sc), col(1.0, 1.0, 1.0, 0.98), DWRITE_TEXT_ALIGNMENT_CENTER);
             }
         }
+        let foot_top = margin + 2.0 * inset + img_h;
+        let line = if dark { rgb(78, 80, 90, 1.0) } else { rgb(216, 218, 227, 1.0) };
+        let ink = if dark { rgb(237, 239, 249, 1.0) } else { rgb(40, 43, 52, 1.0) };
+        br.SetColor(&line);
+        rt.DrawLine(pt(card.left + inset, foot_top), pt(card.right - inset, foot_top), &br, 1.0 * sc, None);
+        if let Ok(draw) = rt.cast::<ID2D1RenderTarget>() {
+            let icons = app2d::fmt_full(17.0 * sc, DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_CENTER, false, Some("Segoe MDL2 Assets"));
+            let actions = thumb_actions(&t);
+            let section = card_width / actions.len() as f32;
+            for (index, (_, glyph)) in actions.iter().enumerate() {
+                let x = card.left + section * index as f32;
+                if index > 0 {
+                    br.SetColor(&line);
+                    rt.DrawLine(pt(x, foot_top + 8.0 * sc), pt(x, card.bottom - 8.0 * sc), &br, 1.0 * sc, None);
+                }
+                text(&draw, &br, glyph, &icons, rf(x, foot_top, x + section, card.bottom), ink, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+        }
         if t.close_button {
-            let center = pt(r.right, r.top);
+            let center = pt(card.right, card.top);
             let radius = 10.0 * sc;
             br.SetColor(&col(0.10, 0.10, 0.11, 0.90));
             rt.FillEllipse(&ell(center, radius, radius), &br);
@@ -3436,7 +3517,7 @@ fn show_preview(im: &Img, path: &str, m: &Mon, retake: i32) {
         let _ = rt.EndDraw(None, None);
     }
     let gap = (14.0 * sc).round() as i32;
-    (t.home, t.side) = preferences.thumbnail_origin(m.work, gap, margin as i32, img_w as i32, img_h as i32);
+    (t.home, t.side) = preferences.thumbnail_origin(m.work, gap, margin as i32, card_width as i32, card_height as i32);
     t.phase = 0;
     t.t0 = now_ms();
     t.off = 70.0 * sc * t.side;
@@ -3708,6 +3789,7 @@ fn main() {
         video_studio::close();
         hotkeys::shutdown();
         destroy_overlays();
+        comum::capture_paint::release_resources();
         OleUninitialize();
     }
 }

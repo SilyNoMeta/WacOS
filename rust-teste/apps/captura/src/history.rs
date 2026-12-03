@@ -1,7 +1,8 @@
 use super::*;
 use comum::windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+use comum::windows::Win32::System::SystemInformation::GetLocalTime;
 use comum::windows::Win32::System::Time::FileTimeToSystemTime;
-use comum::windows::Win32::UI::Controls::SetScrollInfo;
+use comum::windows::Win32::UI::Controls::{SetScrollInfo, SetWindowTheme};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -13,24 +14,37 @@ use std::time::SystemTime;
 const WINDOW: PCWSTR = w!("WacOSCaptureHistory");
 const TIMER: usize = 1;
 const PAD: f32 = 18.0;
-const HEADER: f32 = 58.0;
-const GAP: f32 = 12.0;
-const ROW: f32 = 162.0;
-const CARD: f32 = ROW - GAP;
+const HEADER: f32 = 88.0;
+const GAP: f32 = 16.0;
+const GRID_ROW: f32 = 200.0;
+const LIST_ROW: f32 = 72.0;
 
 struct Capture {
     path: PathBuf,
     video: bool,
     modified: SystemTime,
     timestamp: String,
+    duration: Option<String>,
     thumb: ThumbState,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Filter { All, Images, Videos, Gifs, Removed }
+enum Filter {
+    All,
+    Images,
+    Videos,
+    Gifs,
+    Removed,
+}
 
 impl Filter {
-    const ALL: [Self; 5] = [Self::All, Self::Images, Self::Videos, Self::Gifs, Self::Removed];
+    const ALL: [Self; 5] = [
+        Self::All,
+        Self::Images,
+        Self::Videos,
+        Self::Gifs,
+        Self::Removed,
+    ];
 
     fn label(self) -> String {
         match self {
@@ -38,7 +52,11 @@ impl Filter {
             Self::Images => localized("Imagens", "Images", "Images"),
             Self::Videos => localized("Vídeos MP4", "MP4 Videos", "Vidéos MP4"),
             Self::Gifs => localized("GIFs animados", "Animated GIFs", "GIF animés"),
-            Self::Removed => localized("Capturas removidas", "Removed Captures", "Captures retirées"),
+            Self::Removed => localized(
+                "Capturas removidas",
+                "Removed Captures",
+                "Captures retirées",
+            ),
         }
     }
 
@@ -61,13 +79,13 @@ enum ThumbState {
 }
 
 type Pixels = (u32, u32, Vec<u8>);
-type Thumbnails = (usize, Option<Pixels>);
+type Thumbnails = (usize, Option<Pixels>, Option<String>);
 
 struct History {
     hwnd: HWND,
     entries: Vec<Capture>,
     list: Option<Receiver<Vec<Capture>>>,
-    jobs: SyncSender<(usize, PathBuf)>,
+    jobs: SyncSender<(usize, PathBuf, bool)>,
     images: Receiver<Thumbnails>,
     target: Option<ID2D1HwndRenderTarget>,
     scroll: i32,
@@ -77,6 +95,9 @@ struct History {
     refresh_requested: bool,
     dark: bool,
     filter: Filter,
+    grid: bool,
+    #[cfg(test)]
+    fixture_scale: Option<f32>,
 }
 
 thread_local! {
@@ -92,24 +113,37 @@ fn removed_path() -> Option<PathBuf> {
 }
 
 fn removed_entries() -> BTreeMap<String, bool> {
-    removed_path().and_then(|path| fs::read_to_string(path).ok()).map(|records| {
-        records.lines().filter_map(|line| {
-            let (flag, filename) = line.split_once('\t')?;
-            Some((filename.to_lowercase(), flag == "1"))
-        }).collect()
-    }).unwrap_or_default()
+    removed_path()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .map(|records| {
+            records
+                .lines()
+                .filter_map(|line| {
+                    let (flag, filename) = line.split_once('\t')?;
+                    Some((filename.to_lowercase(), flag == "1"))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn set_removed(path: &Path, removed: bool) -> std::io::Result<()> {
-    let target = removed_path().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-    let filename = path.to_str().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let target =
+        removed_path().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    let filename = path
+        .to_str()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     fs::create_dir_all(target.parent().unwrap())?;
-    OpenOptions::new().create(true).append(true).open(target)?
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(target)?
         .write_all(format!("{}\t{}\n", u8::from(removed), filename).as_bytes())
 }
 
 fn gif(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
 }
 
 pub(super) fn remember(path: &Path) {
@@ -154,8 +188,13 @@ fn capture_extension(path: &Path, video: bool) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
-            if video { extension.eq_ignore_ascii_case("mp4") }
-            else { ["png", "jpg", "jpeg"].iter().any(|expected| extension.eq_ignore_ascii_case(expected)) }
+            if video {
+                extension.eq_ignore_ascii_case("mp4")
+            } else {
+                ["png", "jpg", "jpeg"]
+                    .iter()
+                    .any(|expected| extension.eq_ignore_ascii_case(expected))
+            }
         })
 }
 
@@ -221,10 +260,17 @@ fn local_timestamp(ticks: u64) -> String {
             return String::new();
         }
     }
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
-    )
+    let now = unsafe { GetLocalTime() };
+    if (time.wYear, time.wMonth, time.wDay) == (now.wYear, now.wMonth, now.wDay) {
+        let clock = format!("{:02}:{:02}", time.wHour, time.wMinute);
+        localized("Hoje às {hora}", "Today at {hora}", "Aujourd’hui à {hora}")
+            .replace("{hora}", &clock)
+    } else {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute
+        )
+    }
 }
 
 fn collect_captures(filter: Filter) -> Vec<Capture> {
@@ -255,7 +301,15 @@ fn collect_captures(filter: Filter) -> Vec<Capture> {
     }
     let removed = removed_entries();
     let mut entries = collect_from(index_path().as_deref(), folders);
-    entries.retain(|entry| filter.includes(entry, removed.get(&entry.path.to_string_lossy().to_lowercase()).copied().unwrap_or(false)));
+    entries.retain(|entry| {
+        filter.includes(
+            entry,
+            removed
+                .get(&entry.path.to_string_lossy().to_lowercase())
+                .copied()
+                .unwrap_or(false),
+        )
+    });
     entries
 }
 
@@ -288,6 +342,7 @@ fn collect_from(index: Option<&Path>, folders: Vec<(PathBuf, bool, bool)>) -> Ve
             video,
             modified,
             timestamp: local_timestamp(metadata.creation_time()),
+            duration: None,
             thumb: ThumbState::New,
         });
     };
@@ -329,11 +384,11 @@ fn start_worker(
     load: impl FnOnce() -> Vec<Capture> + Send + 'static,
 ) -> (
     Receiver<Vec<Capture>>,
-    SyncSender<(usize, PathBuf)>,
+    SyncSender<(usize, PathBuf, bool)>,
     Receiver<Thumbnails>,
 ) {
     let (list_tx, list_rx) = mpsc::channel();
-    let (jobs_tx, jobs_rx) = mpsc::sync_channel::<(usize, PathBuf)>(12);
+    let (jobs_tx, jobs_rx) = mpsc::sync_channel::<(usize, PathBuf, bool)>(12);
     let (img_tx, img_rx) = mpsc::channel();
     std::thread::spawn(move || {
         if list_tx.send(load()).is_err() {
@@ -341,7 +396,7 @@ fn start_worker(
         }
         // The Shell's thumbnail provider returns decoded PNGs and real video frames.
         let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
-        while let Ok((index, path)) = jobs_rx.recv() {
+        while let Ok((index, path, video)) = jobs_rx.recv() {
             let pixels = initialized
                 .then(|| {
                     shell_thumbnail(
@@ -351,7 +406,11 @@ fn start_worker(
                     )
                 })
                 .flatten();
-            if img_tx.send((index, pixels)).is_err() {
+            let duration = (initialized && video)
+                .then(|| video_export::media_duration(&path))
+                .flatten()
+                .map(|seconds| format!("{}:{:02}", seconds / 60, seconds % 60));
+            if img_tx.send((index, pixels, duration)).is_err() {
                 break;
             }
         }
@@ -371,6 +430,10 @@ pub(super) fn close() {
 }
 
 pub(super) fn show() {
+    show_with(app2d::dark(), || collect_captures(Filter::All));
+}
+
+fn show_with(dark: bool, load: impl FnOnce() -> Vec<Capture> + Send + 'static) {
     if HISTORY.with(|state| state.borrow().is_some()) {
         close();
         return;
@@ -380,6 +443,7 @@ pub(super) fn show() {
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_proc),
+            style: CS_DBLCLKS,
             hInstance: instance,
             lpszClassName: WINDOW,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -396,8 +460,8 @@ pub(super) fn show() {
             return;
         };
         let work = monitor.work;
-        let width = ((746.0 * monitor.sc) as i32).min(work.right - work.left);
-        let height = ((430.0 * monitor.sc) as i32).min(work.bottom - work.top);
+        let width = ((630.0 * monitor.sc) as i32).min(work.right - work.left);
+        let height = ((590.0 * monitor.sc) as i32).min(work.bottom - work.top);
         let title = wz(&localized(
             "Histórico de capturas",
             "Capture History",
@@ -407,7 +471,7 @@ pub(super) fn show() {
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             WINDOW,
             pc(&title),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VSCROLL,
+            WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_CLIPCHILDREN,
             work.left + (work.right - work.left - width) / 2,
             work.top + ((22.0 * monitor.sc) as i32).min(work.bottom - work.top - height),
             width,
@@ -419,9 +483,31 @@ pub(super) fn show() {
         ) else {
             return;
         };
-        let dark: i32 = i32::from(app2d::dark());
-        let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(20), &dark as *const _ as _, 4);
-        let (list, jobs, images) = start_worker(|| collect_captures(Filter::All));
+        let color = app2d::colorref;
+        let (caption, ink, border) = if dark {
+            (color(36, 37, 41), color(244, 244, 248), color(77, 79, 88))
+        } else {
+            (
+                color(242, 243, 248),
+                color(30, 34, 43),
+                color(194, 198, 208),
+            )
+        };
+        let theme = if dark {
+            w!("DarkMode_Explorer")
+        } else {
+            w!("Explorer")
+        };
+        let _ = SetWindowTheme(hwnd, theme, PCWSTR::null());
+        for (attr, value) in [
+            (DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(dark)),
+            (DWMWA_CAPTION_COLOR, caption.0),
+            (DWMWA_TEXT_COLOR, ink.0),
+            (DWMWA_BORDER_COLOR, border.0),
+        ] {
+            let _ = DwmSetWindowAttribute(hwnd, attr, (&value as *const u32).cast(), 4);
+        }
+        let (list, jobs, images) = start_worker(load);
         HISTORY.with(|state| {
             *state.borrow_mut() = Some(History {
                 hwnd,
@@ -435,10 +521,23 @@ pub(super) fn show() {
                 selected: None,
                 cached: 0..0,
                 refresh_requested: false,
-                dark: dark != 0,
+                dark,
                 filter: Filter::All,
+                grid: true,
+                #[cfg(test)]
+                fixture_scale: None,
             })
         });
+        capture_chrome::create(hwnd, instance, monitor.sc);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
         let _ = SetTimer(hwnd, TIMER, 45, None);
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(hwnd);
@@ -446,15 +545,35 @@ pub(super) fn show() {
 }
 
 impl History {
+    fn row_height(&self) -> f32 {
+        if self.grid {
+            GRID_ROW
+        } else {
+            LIST_ROW
+        }
+    }
+
+    fn set_grid(&mut self, grid: bool) {
+        if self.grid != grid {
+            self.grid = grid;
+            self.set_scroll(0);
+            if let Some(selected) = self.selected {
+                self.select(selected);
+            }
+        }
+    }
+
     fn layout(&self) -> (f32, f32, f32, usize, f32) {
         let scale = (unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0).max(1.0);
+        #[cfg(test)]
+        let scale = self.fixture_scale.unwrap_or(scale);
         let mut client = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut client);
         }
         let width = client.right as f32 / scale;
         let height = client.bottom as f32 / scale;
-        let columns = ((width - 2.0 * PAD + GAP) / 190.0).floor().clamp(1.0, 3.0) as usize;
+        let columns = if self.grid && width >= 440.0 { 2 } else { 1 };
         let card_width =
             ((width - 2.0 * PAD - (columns - 1) as f32 * GAP) / columns as f32).max(1.0);
         (scale, width, height, columns, card_width)
@@ -462,7 +581,7 @@ impl History {
 
     fn set_scroll(&mut self, scroll: i32) {
         let (_, _, height, columns, _) = self.layout();
-        let content = self.entries.len().div_ceil(columns) as f32 * ROW + PAD;
+        let content = self.entries.len().div_ceil(columns) as f32 * self.row_height() + PAD;
         let page = (height - HEADER).max(1.0) as i32;
         self.scroll = scroll.clamp(0, (content as i32 - page).max(0));
         let info = SCROLLINFO {
@@ -484,18 +603,29 @@ impl History {
         let x = x as f32 / scale - PAD;
         let client_y = y as f32 / scale;
         let y = client_y - HEADER + self.scroll as f32;
-        if x < 0.0 || client_y < HEADER || x % (card_width + GAP) >= card_width || y % ROW >= CARD {
+        if x < 0.0
+            || client_y < HEADER
+            || x % (card_width + GAP) >= card_width
+            || y % self.row_height() >= self.row_height() - GAP
+        {
             return None;
         }
         let col = (x / (card_width + GAP)) as usize;
-        let index = (y / ROW) as usize * columns + col;
+        let index = (y / self.row_height()) as usize * columns + col;
         (col < columns && index < self.entries.len()).then_some(index)
     }
 
     fn filter_hit(&self, x: i32, y: i32) -> bool {
         let (scale, width, _, _, _) = self.layout();
         let (x, y) = (x as f32 / scale, y as f32 / scale);
-        x >= width - PAD - 174.0 && x < width - PAD && (15.0..42.0).contains(&y)
+        x >= width - PAD - 174.0 && x < width - PAD && (9.0..37.0).contains(&y)
+    }
+
+    fn view_button(&self, x: i32, y: i32) -> Option<bool> {
+        let (scale, width, _, _, _) = self.layout();
+        let (x, y) = (x as f32 / scale, y as f32 / scale);
+        let start = width - PAD - 252.0;
+        ((start..start + 64.0).contains(&x) && (9.0..37.0).contains(&y)).then_some(x < start + 32.0)
     }
 
     fn select(&mut self, index: usize) {
@@ -505,8 +635,11 @@ impl History {
         let (_, _, height, cols, _) = self.layout();
         let index = index.min(self.entries.len() - 1);
         self.selected = Some(index);
-        let top = (index / cols) as f32 * ROW;
-        let scroll = (self.scroll as f32).clamp((top + CARD - (height - HEADER)).min(top), top);
+        let top = (index / cols) as f32 * self.row_height();
+        let scroll = (self.scroll as f32).clamp(
+            (top + self.row_height() - GAP - (height - HEADER)).min(top),
+            top,
+        );
         self.set_scroll(scroll as i32);
     }
 
@@ -526,6 +659,9 @@ impl History {
                     self.selected = selected
                         .and_then(|path| entries.iter().position(|entry| &entry.path == path));
                     self.entries = entries;
+                    if self.selected.is_none() && !self.entries.is_empty() {
+                        self.selected = Some(0);
+                    }
                     self.list = None;
                     self.cached = 0..0;
                     self.set_scroll(self.scroll);
@@ -538,12 +674,15 @@ impl History {
             }
         }
         let (_, _, height, cols, _) = self.layout();
-        let first = (self.scroll as f32 / ROW) as usize * cols;
-        let last = (first + ((height - HEADER).max(0.0) / ROW).ceil() as usize * cols + cols)
+        let first = (self.scroll as f32 / self.row_height()) as usize * cols;
+        let last = (first
+            + ((height - HEADER).max(0.0) / self.row_height()).ceil() as usize * cols
+            + cols)
             .min(self.entries.len());
         let nearby = first.saturating_sub(3 * cols)..(last + 3 * cols).min(self.entries.len());
         let mut dirty = false;
-        while let Ok((index, data)) = self.images.try_recv() {
+        while let Ok((index, data, duration)) = self.images.try_recv() {
+            self.entries[index].duration = duration;
             self.entries[index].thumb = match data {
                 Some(pixels) if nearby.contains(&index) => ThumbState::Ready(pixels, None),
                 Some(_) => ThumbState::New,
@@ -562,7 +701,10 @@ impl History {
         for index in first..last {
             let entry = &mut self.entries[index];
             if matches!(entry.thumb, ThumbState::New)
-                && self.jobs.try_send((index, entry.path.clone())).is_ok()
+                && self
+                    .jobs
+                    .try_send((index, entry.path.clone(), entry.video))
+                    .is_ok()
             {
                 entry.thumb = ThumbState::Pending;
             }
@@ -632,26 +774,86 @@ impl History {
         let Ok(brush) = rt.CreateSolidColorBrush(&ink, None) else {
             return;
         };
-        let head = fmt(20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-        let label = fmt(11.0, DWRITE_FONT_WEIGHT_NORMAL);
-        let regular = fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL);
-        let play = fmt(18.0, DWRITE_FONT_WEIGHT_MEDIUM);
+        let head = app2d::fmt_w(20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        let label = app2d::fmt(11.0);
+        let regular = app2d::fmt(13.0);
+        let play = app2d::fmt_w(18.0, DWRITE_FONT_WEIGHT_MEDIUM);
         rt.BeginDraw();
         rt.Clear(Some(&base));
-        let title = localized("Recentes", "Recent captures", "Captures récentes");
+        let title = localized("Histórico", "History", "Historique");
         text(
             &rt,
             &brush,
             &title,
             &head,
-            rf(PAD, 7.0, width - PAD - 192.0, HEADER - 4.0),
+            rf(
+                88.0,
+                1.0,
+                (width - PAD - 257.0).max(89.0),
+                capture_chrome::HEIGHT,
+            ),
             ink,
             LEAD,
         );
-        let filter = rf(width - PAD - 174.0, 15.0, width - PAD, 42.0);
+        let filter = rf(width - PAD - 174.0, 9.0, width - PAD, 37.0);
         brush.SetColor(&card);
         rt.FillRoundedRectangle(&rr(filter, 8.0, 8.0), &brush);
-        text(&rt, &brush, &format!("{}  ▾", self.filter.label()), &regular, filter, ink, DWRITE_TEXT_ALIGNMENT_CENTER);
+        text(
+            &rt,
+            &brush,
+            &format!("{}  ▾", self.filter.label()),
+            &regular,
+            filter,
+            ink,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        );
+        brush.SetColor(&if self.dark {
+            rgb(61, 62, 70, 1.0)
+        } else {
+            rgb(219, 221, 229, 1.0)
+        });
+        rt.DrawLine(
+            pt(0.0, capture_chrome::HEIGHT),
+            pt(width, capture_chrome::HEIGHT),
+            &brush,
+            1.0,
+            None,
+        );
+        let tab_x = width - PAD - 252.0;
+        for (index, (icon, grid)) in [("⊞", true), ("☰", false)].into_iter().enumerate() {
+            let x = tab_x + index as f32 * 32.0;
+            let area = rf(x, 9.0, x + 32.0, 37.0);
+            brush.SetColor(&if self.grid == grid {
+                rgb(29, 111, 234, 1.0)
+            } else {
+                card
+            });
+            rt.FillRoundedRectangle(&rr(area, 7.0, 7.0), &brush);
+            let ink = if self.grid == grid {
+                rgb(255, 255, 255, 1.0)
+            } else {
+                ink
+            };
+            text(
+                &rt,
+                &brush,
+                icon,
+                &play,
+                area,
+                ink,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
+        }
+        let section = localized("Recentes", "Recent captures", "Captures récentes");
+        text(
+            &rt,
+            &brush,
+            &section,
+            &regular,
+            rf(PAD, 49.0, width - PAD, HEADER - 7.0),
+            muted,
+            LEAD,
+        );
         if self.entries.is_empty() {
             let message = if self.list.is_some() {
                 localized("Carregando…", "Loading…", "Chargement…")
@@ -673,17 +875,25 @@ impl History {
             );
         }
         rt.PushAxisAlignedClip(&rf(0.0, HEADER, width, height), D2D1_ANTIALIAS_MODE_ALIASED);
-        let first = (self.scroll as f32 / ROW) as usize * cols;
+        let first = (self.scroll as f32 / self.row_height()) as usize * cols;
+        let row_height = self.row_height();
+        let grid = self.grid;
         for (index, entry) in self.entries.iter_mut().enumerate().skip(first) {
             let x = PAD + (index % cols) as f32 * (card_width + GAP);
-            let y = HEADER + (index / cols) as f32 * ROW - self.scroll as f32;
+            let y = HEADER + (index / cols) as f32 * row_height - self.scroll as f32;
             if y >= height {
                 break;
             }
-            let area = rf(x, y, x + card_width, y + CARD);
-            brush.SetColor(&card);
-            rt.FillRoundedRectangle(&rr(area, 10.0, 10.0), &brush);
-            let frame = rf(x + 5.0, y + 5.0, x + card_width - 5.0, y + 116.0);
+            let area = rf(x, y, x + card_width, y + row_height - GAP);
+            let frame = if grid {
+                rf(x, y, x + card_width, y + 145.0)
+            } else {
+                rf(x, y, x + 88.0, area.bottom)
+            };
+            if !grid && self.selected == Some(index) {
+                brush.SetColor(&card);
+                rt.FillRoundedRectangle(&rr(area, 7.0, 7.0), &brush);
+            }
             brush.SetColor(&preview);
             rt.FillRoundedRectangle(&rr(frame, 6.0, 6.0), &brush);
             if let ThumbState::Ready((w, h, px), bmp) = &mut entry.thumb {
@@ -716,72 +926,92 @@ impl History {
                         (frame.left + frame.right) / 2.0,
                         (frame.top + frame.bottom) / 2.0,
                     );
-                    rt.DrawBitmap(
-                        bitmap,
-                        Some(&rf(mx - hw, my - hh, mx + hw, my + hh)),
-                        1.0,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        None,
-                    );
+                    if let Ok(brush) = rt.CreateBitmapBrush(bitmap, None, None) {
+                        let destination = rf(mx - hw, my - hh, mx + hw, my + hh);
+                        brush.SetTransform(&mat::mul(
+                            &mat::scale(fit, fit, 0.0, 0.0),
+                            &mat::trans(destination.left, destination.top),
+                        ));
+                        brush.SetInterpolationMode(D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                        rt.FillRoundedRectangle(&rr(destination, 6.0, 6.0), &brush);
+                    }
                 }
             }
             if entry.video {
-                let (mx, my) = (
-                    (frame.left + frame.right) / 2.0,
-                    (frame.top + frame.bottom) / 2.0,
+                let badge_w = entry
+                    .duration
+                    .as_ref()
+                    .map_or(26.0, |time| text_w(time, &label) + 35.0);
+                let badge = rf(
+                    frame.right - badge_w - 6.0,
+                    frame.bottom - 30.0,
+                    frame.right - 6.0,
+                    frame.bottom - 6.0,
                 );
-                brush.SetColor(&col(0.0, 0.0, 0.0, 0.63));
-                rt.FillEllipse(&ell(pt(mx, my), 16.0, 16.0), &brush);
+                brush.SetColor(&col(0.0, 0.0, 0.0, 0.74));
+                rt.FillRoundedRectangle(&rr(badge, 6.0, 6.0), &brush);
+                let caption = entry
+                    .duration
+                    .as_ref()
+                    .map_or_else(|| "▶".to_owned(), |time| format!("▶  {time}"));
                 text(
                     &rt,
                     &brush,
-                    "▶",
-                    &play,
-                    rf(mx - 14.0, my - 16.0, mx + 17.0, my + 16.0),
-                    col(1.0, 1.0, 1.0, 1.0),
+                    &caption,
+                    &label,
+                    badge,
+                    rgb(255, 255, 255, 1.0),
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                 );
             } else if matches!(entry.thumb, ThumbState::Failed) {
                 text(
                     &rt,
                     &brush,
-                    if gif(&entry.path) { "GIF" } else if entry.path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("png")) { "PNG" } else { "JPEG" },
+                    if gif(&entry.path) {
+                        "GIF"
+                    } else if entry
+                        .path
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+                    {
+                        "PNG"
+                    } else {
+                        "JPEG"
+                    },
                     &regular,
                     frame,
                     muted,
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                 );
             }
-            let kind = if entry.video {
-                localized("Vídeo", "Video", "Vidéo")
-            } else if gif(&entry.path) {
-                "GIF".into()
+            let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
+            let (left, top) = if grid {
+                (x + 2.0, frame.bottom + 5.0)
             } else {
-                localized("Imagem", "Image", "Image")
+                (frame.right + 12.0, y + 4.0)
             };
-            let name = if entry.timestamp.is_empty() {
-                entry
-                    .path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            } else {
-                format!("{kind}  ·  {}", entry.timestamp)
-            };
-            let caption = rf(x + 8.0, y + 116.0, x + card_width - 8.0, y + CARD);
             text(
                 &rt,
                 &brush,
                 &name,
-                &label,
-                caption,
+                &regular,
+                rf(left, top, area.right - 4.0, top + 18.0),
                 ink,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
+                LEAD,
+            );
+            text(
+                &rt,
+                &brush,
+                &entry.timestamp,
+                &label,
+                rf(left, top + 18.0, area.right - 4.0, top + 35.0),
+                muted,
+                LEAD,
             );
             if self.selected == Some(index) {
+                let outline = if grid { frame } else { area };
                 brush.SetColor(&rgb(45, 133, 255, 1.0));
-                rt.DrawRoundedRectangle(&rr(inflate(area, -1.0), 9.0, 9.0), &brush, 2.0, None);
+                rt.DrawRoundedRectangle(&rr(inflate(outline, -1.0), 7.0, 7.0), &brush, 2.0, None);
             }
         }
         rt.PopAxisAlignedClip();
@@ -806,11 +1036,19 @@ impl History {
 }
 
 unsafe fn filters_menu(hwnd: HWND, point: POINT) {
-    let Some(filter) = HISTORY.with_borrow(|slot| slot.as_ref().map(|view| view.filter)) else { return };
-    let items = Filter::ALL.into_iter().enumerate().map(|(index, item)| {
-        ctxmenu::Item::new(item.label(), index as i32 + 1).checked(item == filter)
-    }).collect::<Vec<_>>();
-    if let Some(&next) = Filter::ALL.get(ctxmenu::show_items(hwnd, point, &items).wrapping_sub(1) as usize) {
+    let Some(filter) = HISTORY.with_borrow(|slot| slot.as_ref().map(|view| view.filter)) else {
+        return;
+    };
+    let items = Filter::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| {
+            ctxmenu::Item::new(item.label(), index as i32 + 1).checked(item == filter)
+        })
+        .collect::<Vec<_>>();
+    if let Some(&next) =
+        Filter::ALL.get(ctxmenu::show_items(hwnd, point, &items).wrapping_sub(1) as usize)
+    {
         HISTORY.with_borrow_mut(|slot| {
             if let Some(view) = slot.as_mut().filter(|view| view.filter != next) {
                 view.filter = next;
@@ -828,26 +1066,78 @@ unsafe fn entry_menu(hwnd: HWND, point: POINT, row: Option<usize>) {
         let index = row.or(view.selected)?;
         view.select(index);
         let entry = view.entries.get(index)?;
-        Some((entry.path.clone(), entry.video, view.filter == Filter::Removed))
-    }) else { return };
+        Some((
+            entry.path.clone(),
+            entry.video,
+            view.filter == Filter::Removed,
+        ))
+    }) else {
+        return;
+    };
     let animated = gif(&path);
     let remove = if removed {
-        localized("Repor no histórico", "Restore to History", "Rétablir dans l’historique")
+        localized(
+            "Repor no histórico",
+            "Restore to History",
+            "Rétablir dans l’historique",
+        )
     } else {
-        localized("Retirar do histórico", "Remove from History", "Retirer de l’historique")
+        localized(
+            "Retirar do histórico",
+            "Remove from History",
+            "Retirer de l’historique",
+        )
     };
     let items = [
-        ctxmenu::Item::new(if animated { localized("Reproduzir GIF", "Play GIF", "Lire le GIF") } else { tr("Abrir") }, 1),
-        ctxmenu::Item::new(localized("Mostrar miniatura novamente", "Show Floating Thumbnail Again", "Afficher de nouveau la miniature"), 2),
-        ctxmenu::Item::new(localized("Fixar imagem na tela", "Pin Image on Screen", "Épingler l’image à l’écran"), 3).disabled(video || animated),
-        ctxmenu::Item::new(localized("Informações do arquivo", "File Information", "Informations sur le fichier"), 5),
+        ctxmenu::Item::new(
+            if animated {
+                localized("Reproduzir GIF", "Play GIF", "Lire le GIF")
+            } else {
+                tr("Abrir")
+            },
+            1,
+        ),
+        ctxmenu::Item::new(
+            localized(
+                "Mostrar miniatura novamente",
+                "Show Floating Thumbnail Again",
+                "Afficher de nouveau la miniature",
+            ),
+            2,
+        ),
+        ctxmenu::Item::new(
+            localized(
+                "Fixar imagem na tela",
+                "Pin Image on Screen",
+                "Épingler l’image à l’écran",
+            ),
+            3,
+        )
+        .disabled(video || animated),
+        ctxmenu::Item::new(
+            localized(
+                "Informações do arquivo",
+                "File Information",
+                "Informations sur le fichier",
+            ),
+            5,
+        ),
         ctxmenu::Item::sep(),
         ctxmenu::Item::new(remove, 4),
     ];
     match ctxmenu::show_items(hwnd, point, &items) {
-        1 => { close(); open_preview(&path.to_string_lossy(), video); }
-        2 => { close(); restore_preview(&path, video); }
-        3 => { close(); pinned_image::show(&path); }
+        1 => {
+            close();
+            open_preview(&path.to_string_lossy(), video);
+        }
+        2 => {
+            close();
+            restore_preview(&path, video);
+        }
+        3 => {
+            close();
+            pinned_image::show(&path);
+        }
         5 => capture_properties(hwnd, &path),
         4 => match set_removed(&path, !removed) {
             Ok(()) => HISTORY.with_borrow_mut(|slot| {
@@ -868,16 +1158,35 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if matches!(message, WM_LBUTTONUP | WM_CONTEXTMENU | WM_KEYDOWN) {
-        let mut point = POINT { x: get_x_lparam(lparam), y: get_y_lparam(lparam) };
-        let filter_click = message == WM_LBUTTONUP && HISTORY.with_borrow(|slot| {
-            slot.as_ref().is_some_and(|view| view.filter_hit(point.x, point.y))
-        });
+        let mut point = POINT {
+            x: get_x_lparam(lparam),
+            y: get_y_lparam(lparam),
+        };
+        if message == WM_LBUTTONUP {
+            let changed = HISTORY.with_borrow_mut(|state| {
+                let view = state.as_mut()?;
+                let grid = view.view_button(point.x, point.y)?;
+                view.set_grid(grid);
+                Some(())
+            });
+            if changed.is_some() {
+                return LRESULT(0);
+            }
+        }
+        let filter_click = message == WM_LBUTTONUP
+            && HISTORY.with_borrow(|slot| {
+                slot.as_ref()
+                    .is_some_and(|view| view.filter_hit(point.x, point.y))
+            });
         if filter_click || message == WM_KEYDOWN && wparam.0 == b'F' as usize {
             if !filter_click {
                 let mut client = RECT::default();
                 let _ = GetClientRect(hwnd, &mut client);
                 let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-                point = POINT { x: client.right - 192 * dpi / 96, y: 42 * dpi / 96 };
+                point = POINT {
+                    x: client.right - 192 * dpi / 96,
+                    y: 42 * dpi / 96,
+                };
             }
             let _ = ClientToScreen(hwnd, &mut point);
             filters_menu(hwnd, point);
@@ -887,11 +1196,20 @@ unsafe extern "system" fn window_proc(
             if lparam.0 == -1 {
                 let mut bounds = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut bounds);
-                entry_menu(hwnd, POINT { x: bounds.left + 42, y: bounds.top + 84 }, None);
+                entry_menu(
+                    hwnd,
+                    POINT {
+                        x: bounds.left + 42,
+                        y: bounds.top + 84,
+                    },
+                    None,
+                );
             } else {
                 let mut client = point;
                 let _ = ScreenToClient(hwnd, &mut client);
-                if let Some(row) = HISTORY.with_borrow(|slot| slot.as_ref().and_then(|view| view.hit(client.x, client.y))) {
+                if let Some(row) = HISTORY
+                    .with_borrow(|slot| slot.as_ref().and_then(|view| view.hit(client.x, client.y)))
+                {
                     entry_menu(hwnd, point, Some(row));
                 }
             }
@@ -899,6 +1217,30 @@ unsafe extern "system" fn window_proc(
         }
     }
     match message {
+        WM_NCCALCSIZE => return capture_chrome::nccalc(hwnd, wparam, lparam),
+        WM_NCHITTEST => {
+            if let Some((scale, width, _, _, _)) =
+                HISTORY.with_borrow(|slot| slot.as_ref().map(History::layout))
+            {
+                return capture_chrome::hit(hwnd, wparam, lparam, scale, width - PAD - 256.0);
+            }
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        }
+        WM_COMMAND if capture_chrome::command(hwnd, wparam) => {}
+        WM_DRAWITEM => {
+            let dark = HISTORY.with_borrow(|slot| slot.as_ref().is_some_and(|view| view.dark));
+            let base = if dark {
+                app2d::colorref(27, 28, 31)
+            } else {
+                app2d::colorref(245, 246, 249)
+            };
+            if capture_chrome::draw(
+                &*(lparam.0 as *const comum::windows::Win32::UI::Controls::DRAWITEMSTRUCT),
+                base,
+            ) {
+                return LRESULT(1);
+            }
+        }
         WM_CLOSE => {
             let _ = DestroyWindow(hwnd);
         }
@@ -945,27 +1287,31 @@ unsafe extern "system" fn window_proc(
             }
             return DefWindowProcW(hwnd, message, wparam, lparam);
         }
-        WM_TIMER | WM_SIZE | WM_MOUSEWHEEL | WM_VSCROLL | WM_KEYDOWN | WM_LBUTTONUP => {
+        WM_TIMER | WM_SIZE | WM_MOUSEWHEEL | WM_VSCROLL | WM_KEYDOWN | WM_LBUTTONUP
+        | WM_LBUTTONDBLCLK => {
             let open = HISTORY.with(|state| {
                 let mut state = state.borrow_mut();
                 let view = state.as_mut()?;
                 match message {
                     WM_TIMER => view.tick(),
-                    WM_SIZE => view.set_scroll(view.scroll),
+                    WM_SIZE => {
+                        capture_chrome::place(hwnd, view.layout().0);
+                        view.set_scroll(view.scroll);
+                    }
                     WM_MOUSEWHEEL => {
                         view.wheel += (wparam.0 >> 16) as i16 as i32;
                         let steps = view.wheel / 120;
                         view.wheel %= 120;
                         if steps != 0 {
-                            view.set_scroll(view.scroll - steps * (ROW as i32 / 2));
+                            view.set_scroll(view.scroll - steps * (view.row_height() as i32 / 2));
                         }
                     }
                     WM_VSCROLL => {
                         let (_, _, height, _, _) = view.layout();
                         let page = (height - HEADER) as i32;
                         let new_pos = match SCROLLBAR_COMMAND((wparam.0 & 0xFFFF) as i32) {
-                            SB_LINEUP => view.scroll - ROW as i32 / 3,
-                            SB_LINEDOWN => view.scroll + ROW as i32 / 3,
+                            SB_LINEUP => view.scroll - view.row_height() as i32 / 3,
+                            SB_LINEDOWN => view.scroll + view.row_height() as i32 / 3,
                             SB_PAGEUP => view.scroll - page,
                             SB_PAGEDOWN => view.scroll + page,
                             SB_TOP => 0,
@@ -986,6 +1332,10 @@ unsafe extern "system" fn window_proc(
                     WM_KEYDOWN => {
                         let (_, _, _, cols, _) = view.layout();
                         let index = view.selected.unwrap_or(0);
+                        if wparam.0 == b'G' as usize {
+                            view.set_grid(!view.grid);
+                            return None;
+                        }
                         match VIRTUAL_KEY(wparam.0 as u16) {
                             VK_ESCAPE => return Some((PathBuf::new(), false)),
                             VK_RETURN => {
@@ -1008,10 +1358,14 @@ unsafe extern "system" fn window_proc(
                             _ => {}
                         }
                     }
-                    WM_LBUTTONUP => {
-                        let x = lparam.0 as i16 as i32;
-                        let y = (lparam.0 >> 16) as i16 as i32;
-                        return view.hit(x, y).and_then(|index| view.open(index));
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                        let point = (get_x_lparam(lparam), get_y_lparam(lparam));
+                        if let Some(index) = view.hit(point.0, point.1) {
+                            if message == WM_LBUTTONDBLCLK {
+                                return view.open(index);
+                            }
+                            view.select(index);
+                        }
                     }
                     _ => {}
                 }
@@ -1118,21 +1472,65 @@ mod tests {
         let unique = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let folder = std::env::temp_dir().join(format!("wacos-studio-history-test-{unique}"));
         fs::create_dir(&folder).unwrap();
-        let exported = [folder.join("Walkthrough.gif"), folder.join("Demonstration.mp4")];
+        let exported = [
+            folder.join("Walkthrough.gif"),
+            folder.join("Demonstration.mp4"),
+        ];
         let unindexed = folder.join("Personal animation.gif");
         let index = folder.join("test-index.txt");
         for path in exported.iter().chain([&unindexed]) {
             fs::write(path, b"non-empty media fixture").unwrap();
         }
-        fs::write(&index, format!("{}\n{}\n", exported[0].display(), exported[1].display())).unwrap();
+        fs::write(
+            &index,
+            format!("{}\n{}\n", exported[0].display(), exported[1].display()),
+        )
+        .unwrap();
         let entries = collect_from(Some(&index), vec![(folder.clone(), false, false)]);
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries.iter().filter(|entry| Filter::Gifs.includes(entry, false)).count(), 1);
-        assert_eq!(entries.iter().filter(|entry| Filter::Videos.includes(entry, false)).count(), 1);
-        assert!(entries.iter().all(|entry| !Filter::All.includes(entry, true) && Filter::Removed.includes(entry, true)));
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| Filter::Gifs.includes(entry, false))
+                .count(),
+            1
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| Filter::Videos.includes(entry, false))
+                .count(),
+            1
+        );
+        assert!(entries.iter().all(
+            |entry| !Filter::All.includes(entry, true) && Filter::Removed.includes(entry, true)
+        ));
         for path in exported.iter().chain([&unindexed, &index]) {
             fs::remove_file(path).unwrap();
         }
         fs::remove_dir(folder).unwrap();
     }
+}
+
+#[cfg(test)]
+pub(super) fn show_fixture(dark: bool, path: PathBuf, scale: f32) -> HWND {
+    show_with(dark, move || {
+        collect_from(None, vec![(path.clone(), false, true), (path, true, true)])
+    });
+    HISTORY.with_borrow_mut(|state| {
+        let view = state.as_mut().unwrap();
+        view.fixture_scale = Some(scale);
+        view.hwnd
+    })
+}
+#[cfg(test)]
+pub(super) fn fixture_ready() -> bool {
+    HISTORY.with_borrow(|slot| {
+        let view = slot.as_ref().unwrap();
+        !view.entries.is_empty()
+            && view
+                .entries
+                .iter()
+                .all(|entry| matches!(entry.thumb, ThumbState::Ready(..)))
+    })
 }

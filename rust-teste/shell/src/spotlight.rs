@@ -22,7 +22,7 @@ use comum::windows::Win32::Graphics::Direct2D::Common::*;
 use comum::windows::Win32::Graphics::Direct2D::*;
 use comum::windows::Win32::Graphics::DirectWrite::*;
 use comum::windows::Win32::Graphics::Dwm::*;
-use comum::windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT};
+use comum::windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, ScreenToClient};
 use comum::windows::Win32::Networking::WinHttp::*;
 use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::DataExchange::*;
@@ -32,6 +32,7 @@ use comum::windows::Win32::System::Registry::*;
 use comum::windows::Win32::System::SystemInformation::{GetTickCount, GetTickCount64};
 use comum::windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use comum::windows::Win32::System::Threading::*;
+use comum::windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use comum::windows::Win32::UI::Input::Ime::ISC_SHOWUICOMPOSITIONWINDOW;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
 use comum::windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -58,6 +59,12 @@ const MAX_LIST_H: f32 = 470.0;
 const ACTION_FOOTER: f32 = 34.0;
 const CHIPS_H: f32 = 42.0;
 const GG_BAR_W: f32 = 520.0;
+const LAUNCHPAD_WIDTH: f32 = 845.0;
+const LAUNCHPAD_HEIGHT: f32 = 578.0;
+const LAUNCHPAD_HEADER: f32 = 56.0;
+const LAUNCHPAD_CHIPS: f32 = 46.0;
+const LAUNCHPAD_INSET: f32 = 19.0;
+const LAUNCHPAD_RADIUS: f32 = 27.0;
 const LEO_ROW: f32 = 20.0;
 const LEO_COL: f32 = 112.0;
 const APP_CELL_H: f32 = 92.0;
@@ -370,6 +377,9 @@ struct S {
     list_in: f64,
     apps_list: bool,
     chip_r: Vec<RectF>,
+    chip_offset: f32,
+    chip_max_offset: f32,
+    chip_reveal: bool,
     more_r: RectF,
     mic_r: RectF,
     edit: bool,
@@ -450,6 +460,9 @@ fn s() -> &'static mut S {
         list_in: 0.0,
         apps_list: false,
         chip_r: Vec::new(),
+        chip_offset: 0.0,
+        chip_max_offset: 0.0,
+        chip_reveal: false,
         more_r: rf(0.0, 0.0, 0.0, 0.0),
         mic_r: rf(0.0, 0.0, 0.0, 0.0),
         edit: false,
@@ -494,6 +507,32 @@ const TF_CHIP: usize = 6;
 fn tf(i: usize) -> IDWriteTextFormat {
     s().tf.as_ref().unwrap()[i].clone()
 }
+fn golden_launchpad() -> bool {
+    liquid::on() && liquid::golden() && s().mode == 1
+}
+
+fn launchpad_monitor() -> Option<(RECT, f32)> {
+    unsafe {
+        let mut mouse = POINT::default();
+        GetCursorPos(&mut mouse).ok()?;
+        let monitor = MonitorFromPoint(mouse, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() { return None; }
+        let (mut dpi_x, mut dpi_y) = (96, 96);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        Some((info.rcWork, dpi_x as f32 / 96.0))
+    }
+}
+
+fn app_icon(st: &S) -> (f32, f32) {
+    if golden_launchpad() {
+        let cell = (st.w - 2.0 * LAUNCHPAD_INSET) / APP_COLS;
+        ((cell - 18.0).clamp(35.0, 62.0), 9.0)
+    } else {
+        (APP_ICON, APP_ICON_TOP)
+    }
+}
+
 fn metricas() {
     let st = s();
     let t = liquid::on();
@@ -522,6 +561,16 @@ fn metricas() {
         st.card_h = 20.0;
     }
     st.win_h = st.field_h + 1.0 + st.gg_gap + MAX_LIST_H;
+    if golden_launchpad() {
+        let available = if st.foto.is_none() { launchpad_monitor().map(|(work, scale)| {
+            ((work.right - work.left) as f32 / scale - 28.0, (work.bottom - work.top) as f32 / scale - 26.0)
+        }) } else { None };
+        let (width, height) = available.unwrap_or((LAUNCHPAD_WIDTH, LAUNCHPAD_HEIGHT));
+        st.w = width.clamp(370.0, LAUNCHPAD_WIDTH);
+        st.win_h = height.clamp(250.0, LAUNCHPAD_HEIGHT);
+        st.field_h = LAUNCHPAD_HEADER;
+        st.gg_gap = 0.0;
+    }
 }
 // ---- texto
 /// sem acentos, para "configuracoes" achar "Configurações"
@@ -895,6 +944,7 @@ const OWN: &[(&str, &str, &str)] = &[
     (nomes::EXE_WEATHER, "Clima", "weather tempo previsao temperatura chuva"),
     (nomes::EXE_CONTACTS, "Contatos", "contacts agenda telefones pessoas vcard"),
     (nomes::EXE_PHOTOS, "Fotos", "photos imagens galeria fotografias"),
+    (nomes::EXE_GAMES, "Jogos", "jogos jeux games steam gog epic bibliothèque gaming"),
     (nomes::EXE_QUICKTIME, "QuickTime Player", "quicktime video filme player assistir mp4 mov"),
     (nomes::EXE_MUSIC, "Música", "music musicas player mp3 album artista tocar"),
     (nomes::EXE_TIMEMACHINE, "Time Machine", "backup historico de arquivos copia de seguranca restaurar"),
@@ -1592,6 +1642,7 @@ fn list_top() -> f32 {
     if liquid::leopard() {
         return st.field_h + 1.0;
     }
+    if golden_launchpad() { return st.field_h + if has_chips() { LAUNCHPAD_CHIPS } else { 0.0 }; }
     if liquid::golden() && has_chips() {
         st.field_h + st.gg_gap + 52.0
     } else {
@@ -1626,7 +1677,7 @@ fn mode_changed() {
     st.list_in = anim::now();
     let w0 = st.w;
     metricas(); // entrar/sair do Apps muda a largura do painel
-    if st.w != w0 && st.visible {
+    if (st.w != w0 || golden_launchpad()) && st.visible {
         st.pill = st.w;
         place();
     }
@@ -1790,13 +1841,16 @@ fn build_mode() {
         1 => {
             let mut v: Vec<Res> = with_dados(|d| d.apps.iter().filter(|a| chip_allows(Kind::App, &a.name) && !launchpad::escondido(&a.name, &a.parsing)).map(|a| res(Kind::App, &a.name, &a.parsing, "", a.usage)).collect());
             v.sort_by_key(|a| a.name.to_lowercase());
+            if golden_launchpad() && st.chip > 0 && !v.is_empty() {
+                st.rows.push(row(&launchpad::category_name(st.chip), -1, RowType::Head));
+            }
             let ord = split_bar(&shell::setting("apps_ordem", ""));
             if !ord.is_empty() {
                 let rank: HashMap<&String, usize> = ord.iter().enumerate().map(|(k, n)| (n, k)).collect();
                 v.sort_by_key(|r| rank.get(&r.name).copied().unwrap_or(1 << 30));
             }
             // macOS 27 (Apps.png): a primeira fileira são os 7 mais usados, separada por uma linha fina
-            if liquid::golden() && !st.apps_list && st.chip == 0 && v.len() > 14 {
+            if golden_launchpad() && !st.apps_list && st.chip == 0 && v.len() > 7 {
                 let mut top = v.clone();
                 top.sort_by(|a, b| b.score.cmp(&a.score));
                 for r in top.into_iter().take(7) {
@@ -2077,8 +2131,8 @@ fn layout() -> f32 {
     }
     let gg = liquid::golden();
     let mut y = if gg {
-        if st.mode == 1 {
-            17.5
+        if golden_launchpad() {
+            7.0
         } else if has_chips() {
             7.5
         } else {
@@ -2090,9 +2144,9 @@ fn layout() -> f32 {
     let mut x = PAD;
     let mut in_tiles = false;
     // macOS 27 (Apps.png): 7 colunas de 115 a 18,5 da borda, fileiras de 102
-    let gpad = if gg { 18.5 } else { PAD };
-    let cell_w = if gg { 115.0 } else { (w_ - 2.0 * PAD) / APP_COLS };
-    let cell_h = if gg { 102.0 } else { APP_CELL_H };
+    let gpad = if golden_launchpad() { LAUNCHPAD_INSET } else { PAD };
+    let cell_w = (w_ - 2.0 * gpad) / APP_COLS;
+    let cell_h = if golden_launchpad() { 102.0 } else { APP_CELL_H };
     let mut col = 0;
     let card_h = st.card_h;
     for r in st.rows.iter_mut() {
@@ -2102,7 +2156,7 @@ fn layout() -> f32 {
                 y += cell_h;
             }
             if r.sect == 8 {
-                y += 15.0;
+                y += if golden_launchpad() { 10.0 } else { 15.0 };
             }
             if col == APP_COLS as i32 {
                 col = 0;
@@ -2158,6 +2212,9 @@ fn panel_h() -> f32 {
     }
     let lt = list_top();
     let footer = footer_height(st);
+    if golden_launchpad() {
+        return (lt + layout() + footer).min(st.win_h);
+    }
     lt + (MAX_LIST_H - footer - (lt - st.field_h - 1.0)).min(layout()) + footer
 }
 
@@ -2173,6 +2230,7 @@ fn selected_result(st: &S) -> Option<&Res> {
 }
 
 fn footer_height(st: &S) -> f32 {
+    if golden_launchpad() && !st.apps_list && st.query.is_empty() { return 0.0; }
     if st.res.iter().any(action_result) { ACTION_FOOTER } else { 0.0 }
 }
 
@@ -2228,6 +2286,13 @@ struct Pal {
 }
 fn colors() -> Pal {
     let p = |a: [Cor; 8]| Pal { tint: a[0], text: a[1], text2: a[2], sep: a[3], sel: a[4], hi: a[5], card: a[6], place: a[7] };
+    if golden_launchpad() {
+        return if ui::dark() {
+            p([col(0.13, 0.15, 0.19, 0.82), col(0.97, 0.97, 1.0, 1.0), col(0.80, 0.82, 0.87, 1.0), col(0.86, 0.89, 0.95, 0.16), col(0.23, 0.54, 0.97, 1.0), col(0.62, 0.77, 1.0, 0.18), col(0.65, 0.71, 0.83, 0.12), col(0.82, 0.84, 0.91, 1.0)])
+        } else {
+            p([col(0.90, 0.93, 0.98, 0.79), col(0.12, 0.15, 0.23, 1.0), col(0.21, 0.26, 0.37, 1.0), col(0.16, 0.23, 0.39, 0.17), col(0.13, 0.40, 0.83, 1.0), col(0.40, 0.57, 0.88, 0.23), col(0.52, 0.64, 0.86, 0.13), col(0.28, 0.34, 0.46, 1.0)])
+        };
+    }
     // macOS 27: sempre escuro e esfumado, com texto branco, também no modo claro
     if liquid::golden() {
         return p([col(0.09, 0.07, 0.06, 0.42), col(1.0, 1.0, 1.0, 0.95), col(1.0, 1.0, 1.0, 0.55), col(1.0, 1.0, 1.0, 0.10), col(0.04, 0.45, 0.96, 1.0), col(1.0, 1.0, 1.0, 0.14), col(1.0, 1.0, 1.0, 0.08), col(1.0, 1.0, 1.0, 0.50)]);
@@ -2455,6 +2520,7 @@ fn mode_symbol(m: i32) -> &'static str {
 }
 /// Tahoe: o campo sozinho é uma cápsula; com resultados, o vidro cresce com cantos grandes (28 → 26)
 fn spot_r(h: f32) -> f32 {
+    if golden_launchpad() { return LAUNCHPAD_RADIUS; }
     if !liquid::on() {
         return RADIUS;
     }
@@ -2612,6 +2678,7 @@ fn tinta_gg() -> Cor {
     col(0.09, 0.07, 0.06, a)
 }
 fn tahoe_tint() -> Cor {
+    if golden_launchpad() { return colors().tint; }
     let gg = liquid::golden();
     if gg {
         tinta_gg()
@@ -2667,7 +2734,7 @@ pub fn paint() {
     let h = st.h;
     let tint = tahoe_tint();
     let pw = if liquid::on() { pill_w().max(st.w.min(st.pill)) } else { st.w };
-    let compact_ = liquid::on() && morph_t() < 0.995;
+    let compact_ = !golden_launchpad() && liquid::on() && morph_t() < 0.995;
     let real = backdrop::real();
     if compact_ && real {
         let cw = cap_end(pw);
@@ -2685,6 +2752,10 @@ pub fn paint() {
             pcs.push(backdrop::Piece { r: rf(0.0, 0.0, cw * k, h * k), radius: spot_r(h).min(h / 2.0) * k, ..Default::default() });
         }
         backdrop::set_pieces(st.back, st.w * k, h * k, &pcs, tint, 10.0);
+    } else if golden_launchpad() {
+        let pieces = [backdrop::Piece { r: rf(0.0, 0.0, st.w * k, h * k), radius: LAUNCHPAD_RADIUS * k, ..Default::default() }];
+        if real { backdrop::set_pieces(st.back, st.w * k, h * k, &pieces, tint, 10.0); }
+        else { backdrop::set(st.back, st.w * k, h * k, LAUNCHPAD_RADIUS * k, tint); }
     } else if liquid::golden() && real {
         let fpw = st.w.min(GG_BAR_W);
         let fx = (st.w - fpw) / 2.0;
@@ -2701,6 +2772,75 @@ pub fn paint() {
     let _ = pieces;
     backdrop::fade(st.back, fade, scale, st.w * k / 2.0, st.field_h * k / 2.0);
 }
+fn launchpad_chip_arrows(st: &S) -> (RectF, RectF) {
+    let y = st.field_h + LAUNCHPAD_CHIPS / 2.0;
+    (rf(15.0, y - 14.0, 37.0, y + 14.0), rf(st.w - 39.0, y - 14.0, st.w - 17.0, y + 14.0))
+}
+
+fn scroll_launchpad_chips(delta: f32) {
+    let st = s();
+    st.chip_offset = (st.chip_offset + delta).clamp(0.0, st.chip_max_offset);
+    paint();
+}
+
+unsafe fn paint_launchpad_chips(dc: &ID2D1DeviceContext, rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, p: &Pal, dark: bool) {
+    let st = s();
+    let names = chips();
+    let format = tf(TF_CHIP);
+    let mut widths: Vec<_> = names.iter().map(|name| ui::text_width(&format, name) + 18.0).collect();
+    let total_width = widths.iter().sum::<f32>() + (widths.len().saturating_sub(1)) as f32 * 7.0;
+    let (left_arrow, right_arrow) = launchpad_chip_arrows(st);
+    let scrollable = total_width > st.w - 2.0 * LAUNCHPAD_INSET;
+    let (left, right) = if scrollable { (left_arrow.right + 4.0, right_arrow.left - 4.0) }
+        else { (LAUNCHPAD_INSET, st.w - LAUNCHPAD_INSET) };
+    if !scrollable && !widths.is_empty() {
+        let extra = (right - left - total_width) / widths.len() as f32;
+        widths.iter_mut().for_each(|width| *width += extra);
+    }
+    st.chip_max_offset = (total_width - (right - left)).max(0.0);
+    st.chip_offset = st.chip_offset.min(st.chip_max_offset);
+    if std::mem::take(&mut st.chip_reveal) && st.chip > 0 {
+        let index = st.chip as usize - 1;
+        if let Some(width) = widths.get(index) {
+            let from = widths[..index].iter().sum::<f32>() + index as f32 * 7.0;
+            let to = from + width;
+            st.chip_offset = st.chip_offset.max(to - (right - left)).min(from).min(st.chip_max_offset);
+        }
+    }
+    let middle = st.field_h + LAUNCHPAD_CHIPS / 2.0;
+    let mut x = left - st.chip_offset;
+    st.chip_r.clear();
+    dc.PushAxisAlignedClip(&rf(left, middle - 15.0, right, middle + 15.0), D2D1_ANTIALIAS_MODE_ALIASED);
+    for (index, (name, width)) in names.iter().zip(widths).enumerate() {
+        let chip = rf(x, middle - 13.0, x + width, middle + 13.0);
+        let hit = rf(chip.left.max(left), chip.top, chip.right.min(right), chip.bottom);
+        if hit.left < hit.right {
+            let selected = st.chip == index as i32 + 1;
+            let hover = inside(&hit, st.sp_hover);
+            br.SetColor(&if selected { p.sel } else if hover { p.hi } else { p.card });
+            dc.FillRoundedRectangle(&comum::rr(chip, 8.0, 8.0), br);
+            let ink = if selected { if dark { col(0.06, 0.13, 0.25, 1.0) } else { col(1.0, 1.0, 1.0, 1.0) } } else { p.text };
+            text(rt, name, &format, chip, br, ink);
+        }
+        st.chip_r.push(hit);
+        x = chip.right + 7.0;
+    }
+    dc.PopAxisAlignedClip();
+    if scrollable {
+        for (area, direction, enabled) in [(left_arrow, -1.0, st.chip_offset > 0.5), (right_arrow, 1.0, st.chip_offset < st.chip_max_offset - 0.5)] {
+            if !enabled { continue; }
+            let center = (area.left + area.right) / 2.0;
+            if inside(&area, st.sp_hover) {
+                br.SetColor(&p.hi);
+                dc.FillRoundedRectangle(&comum::rr(area, 7.0, 7.0), br);
+            }
+            br.SetColor(&p.text2);
+            dc.DrawLine(pt(center - 2.5 * direction, middle - 4.5), pt(center + 2.0 * direction, middle), br, 1.5, None);
+            dc.DrawLine(pt(center + 2.0 * direction, middle), pt(center - 2.5 * direction, middle + 4.5), br, 1.5, None);
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f32, _k: f32, _pieces: &mut Vec<backdrop::Piece>) {
     let st = s();
@@ -2710,6 +2850,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
     let (w_, fh) = (st.w, st.field_h);
     let h = st.h;
     let gg = liquid::golden();
+    let launchpad = golden_launchpad();
     let tint = tahoe_tint();
     let mut base = Matrix3x2::default();
     dc.GetTransform(&mut base);
@@ -2719,7 +2860,9 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
     }
     // na foto, o vidro da janela de baixo
     if st.foto.is_some() {
-        if gg {
+        if launchpad {
+            backdrop::foto_vidro(dc, rf(0.0, 0.0, w_, h), LAUNCHPAD_RADIUS, tint);
+        } else if gg {
             let fpw = w_.min(GG_BAR_W);
             let fx = (w_ - fpw) / 2.0;
             backdrop::foto_vidro(dc, rf(fx, 0.0, fx + fpw, fh), fh / 2.0, tint);
@@ -2734,7 +2877,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
     let r_ = spot_r(h);
     let mt = morph_t();
     let pw = if liquid::on() { pill_w().max(w_.min(st.pill)) } else { w_ };
-    let compact_ = liquid::on() && mt < 0.995;
+    let compact_ = !launchpad && liquid::on() && mt < 0.995;
     let (ca, cdx) = (1.0 - mt, pw - pill_w());
     let dark = ui::dark();
     if compact_ {
@@ -2793,6 +2936,20 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
             }
             dc.PopLayer();
         }
+    } else if launchpad {
+        let panel = rf(0.5, 0.5, w_ - 0.5, h - 0.5);
+        let alpha = if st.glass || st.foto.is_some() { 0.19 } else { 0.93 };
+        let (top, bottom) = if dark {
+            (col(0.22, 0.24, 0.29, alpha), col(0.11, 0.14, 0.20, alpha))
+        } else {
+            (col(0.99, 0.95, 0.94, alpha), col(0.88, 0.93, 1.0, alpha))
+        };
+        if let Some(material) = grad(&rt, pt(0.0, 0.0), pt(w_ * 0.76, h), &[(0.0, top), (1.0, bottom)]) {
+            dc.FillRoundedRectangle(&comum::rr(panel, LAUNCHPAD_RADIUS, LAUNCHPAD_RADIUS), &material);
+        }
+        let rim = if dark { col(0.78, 0.83, 0.93, 0.37) } else { col(1.0, 1.0, 1.0, 0.84) };
+        br.SetColor(&rim);
+        dc.DrawRoundedRectangle(&comum::rr(panel, LAUNCHPAD_RADIUS, LAUNCHPAD_RADIUS), &br, 0.9, None);
     } else if liquid::on() {
         if (!backdrop::liquid() || backdrop::real()) && !gg {
             liquid::rim0(&rt, rf(0.0, 0.0, w_, h), r_, dark);
@@ -2802,12 +2959,12 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
         dc.DrawRoundedRectangle(&comum::rr(rf(0.5, 0.5, w_ - 0.5, h - 0.5), r_ - 0.5, r_ - 0.5), &br, 1.0, None);
     }
     // Golden Gate: a barra é uma cápsula escura e esfumada, com texto branco, centrada quando o painel é mais largo
-    let fpw = if gg { w_.min(GG_BAR_W) } else { pw };
-    let fx0 = if gg { (w_ - fpw) / 2.0 } else { 0.0 };
+    let fpw = if launchpad { w_ } else if gg { w_.min(GG_BAR_W) } else { pw };
+    let fx0 = if gg && !launchpad { (w_ - fpw) / 2.0 } else { 0.0 };
     let mut pf = p;
     let mut field_old = Matrix3x2::default();
     dc.GetTransform(&mut field_old);
-    if gg {
+    if gg && !launchpad {
         pf.text = col(1.0, 1.0, 1.0, 0.96);
         pf.text2 = col(1.0, 1.0, 1.0, 0.62);
         pf.place = col(1.0, 1.0, 1.0, 0.50);
@@ -2823,18 +2980,27 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
     }
     // campo
     br.SetColor(&pf.text2);
-    if !gg {
+    if launchpad {
+        let y = fh / 2.0;
+        for (x1, y1, x2, y2) in [(23.5, 8.5, 34.0, -9.0), (28.5, -8.0, 39.5, 8.5), (21.5, 3.8, 41.5, 3.8)] {
+            let from = pt(x1, y + y1);
+            let to = pt(x2, y + y2);
+            dc.DrawLine(from, to, &br, 2.35, None);
+            dc.FillEllipse(&ell(from, 1.175, 1.175), &br);
+            dc.FillEllipse(&ell(to, 1.175, 1.175), &br);
+        }
+    } else if !gg {
         sym(&rt, mode_symbol(st.mode), rf(20.0, fh / 2.0 - 12.0, 44.0, fh / 2.0 + 12.0), &br);
     } else if st.query.is_empty() && st.mode != 0 {
         sym(&rt, mode_symbol(st.mode), rf(13.5, fh / 2.0 - 12.0, 37.5, fh / 2.0 + 12.0), &br);
     }
-    let field = if gg { rf(if st.query.is_empty() && st.mode != 0 { 58.0 } else { 20.0 }, 0.0, fpw - 38.0, fh) } else { rf(56.0, 0.0, fpw - 20.0, fh) };
+    let field = if launchpad { rf(57.0, 0.0, fpw - 67.0, fh) } else if gg { rf(if st.query.is_empty() && st.mode != 0 { 58.0 } else { 20.0 }, 0.0, fpw - 38.0, fh) } else { rf(56.0, 0.0, fpw - 20.0, fh) };
     thread_local!(static TF_GG: IDWriteTextFormat = {
         let f = ui::fmt(22.0, DWRITE_FONT_WEIGHT_NORMAL);
         unsafe { let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
         f
     });
-    let tf_f = if gg { TF_GG.with(|t| t.clone()) } else { tf(TF_FIELD) };
+    let tf_f = if launchpad { tf(TF_FIELD) } else if gg { TF_GG.with(|t| t.clone()) } else { tf(TF_FIELD) };
     st.mic_r = rf(0.0, 0.0, 0.0, 0.0);
     let ouvindo = voz::ouvindo();
     if (st.query.is_empty() && st.mode == 0) || ouvindo {
@@ -2863,6 +3029,10 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
     }
     if st.query.is_empty() {
         text(&rt, &mode_name(st.mode), &tf_f, field, &br, pf.place);
+        if launchpad && st.caret_on {
+            br.SetColor(&p.sel);
+            dc.FillRectangle(&rf(field.left - 3.0, fh / 2.0 - 13.0, field.left - 1.8, fh / 2.0 + 13.0), &br);
+        }
         if (1..=3).contains(&st.mode) && !gg {
             thread_local!(static TF_KEY: IDWriteTextFormat = {
                 let f = ui::format(13.0, DWRITE_FONT_WEIGHT_MEDIUM, false, DWRITE_TEXT_ALIGNMENT_TRAILING);
@@ -2899,7 +3069,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
     }
     if mode_panel() && st.query.is_empty() && st.mode == 1 {
         // botão ⋯ (grade ou lista)
-        let mr = if gg { fpw - 48.0 } else { w_ - 20.0 };
+        let mr = if launchpad { w_ - 20.0 } else if gg { fpw - 48.0 } else { w_ - 20.0 };
         st.more_r = rf(mr - 30.0, fh / 2.0 - 15.0, mr, fh / 2.0 + 15.0);
         let cx = (st.more_r.left + st.more_r.right) / 2.0;
         br.SetColor(&pf.text2);
@@ -2909,7 +3079,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
         for kk in -1..=1 {
             dc.FillEllipse(&ell(pt(cx + kk as f32 * 5.0, fh / 2.0), 1.5, 1.5), &br);
         }
-        if gg {
+        if gg && !launchpad {
             st.more_r.left += fx0 + 18.0;
             st.more_r.right += fx0 + 18.0;
         }
@@ -2919,7 +3089,13 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
     dc.SetTransform(&field_old);
     if h > fh + 1.5 {
         br.SetColor(&p.sep);
-        if gg {
+        if launchpad {
+            dc.FillRectangle(&rf(LAUNCHPAD_INSET, fh, w_ - LAUNCHPAD_INSET, fh + 0.8), &br);
+            if has_chips() {
+                let bottom = fh + LAUNCHPAD_CHIPS;
+                dc.FillRectangle(&rf(LAUNCHPAD_INSET, bottom - 0.8, w_ - LAUNCHPAD_INSET, bottom), &br);
+            }
+        } else if gg {
         } else if liquid::on() {
             dc.FillRectangle(&rf(20.0, fh, w_ - 20.0, fh + 1.0), &br);
         } else {
@@ -2936,7 +3112,9 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
             dc.SetTransform(&mat::mul(&mat::trans(0.0, if gg { 0.0 } else { (1.0 - lin) * 10.0 }), &list_old));
             push_op(dc, (if gg { 1.0 } else { lin }) * gg_in, None);
         }
-        if has_chips() {
+        if launchpad && has_chips() {
+            paint_launchpad_chips(dc, &rt, &br, &p, dark);
+        } else if has_chips() {
             // Tahoe: fileira de filtros (categorias / tipos), pílulas de vidro fracas
             let ch_names = chips();
             st.chip_r.clear();
@@ -2972,10 +3150,17 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
                 x = c.right + 8.0;
             }
         }
+        let rounded = if launchpad {
+            if let Ok(mask) = ui::d2d().CreateRoundedRectangleGeometry(&comum::rr(rf(0.0, 0.0, w_, h), LAUNCHPAD_RADIUS, LAUNCHPAD_RADIUS)) {
+                let lp = D2D1_LAYER_PARAMETERS1 { contentBounds: rf(0.0, lt, w_, h), geometricMask: std::mem::ManuallyDrop::new(mask.cast().ok()), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: mat::ident(), opacity: 1.0, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS1_NONE };
+                dc.PushLayer(&lp, None);
+                true
+            } else { false }
+        } else { false };
         dc.PushAxisAlignedClip(&rf(0.0, lt, w_, (h - footer_height(st) - 1.0).max(lt)), D2D1_ANTIALIAS_MODE_ALIASED);
         // macOS 27: o que rola some esmaecendo nos 26 de cima da lista
         let mut edge = false;
-        if gg && st.scroll_now > 0.5 {
+        if gg && !launchpad && st.scroll_now > 0.5 {
             if let Some(m) = grad(&rt, pt(0.0, lt), pt(0.0, lt + 26.0), &[(0.0, col(0.0, 0.0, 0.0, 0.0)), (1.0, col(0.0, 0.0, 0.0, 1.0))]) {
                 push_op(dc, 1.0, Some(&m.cast().unwrap()));
                 edge = true;
@@ -3042,23 +3227,26 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
             }
             let rs = st.res[rw.res as usize].clone();
             if rw.ty == RowType::App {
-                if gg && rw.sect == 8 {
-                    br.SetColor(&col(1.0, 1.0, 1.0, 0.24));
-                    dc.FillRectangle(&rf(18.5, r.top - 8.0, w_ - 18.5, r.top - 7.0), &br);
+                if launchpad && rw.sect == 8 {
+                    br.SetColor(&p.sep);
+                    dc.FillRectangle(&rf(LAUNCHPAD_INSET, r.top - 1.0, w_ - LAUNCHPAD_INSET, r.top - 0.25), &br);
                 }
                 if st.dragging && i as i32 == st.press {
                     continue;
                 }
-                if let Some(at) = st.cell_at.get(&rs.target) {
-                    r = rf(at.x, at.y + oy, at.x + (rw.r.right - rw.r.left), at.y + oy + (rw.r.bottom - rw.r.top));
+                if rw.sect != 7 {
+                    if let Some(at) = st.cell_at.get(&rs.target) {
+                        r = rf(at.x, at.y + oy, at.x + (rw.r.right - rw.r.left), at.y + oy + (rw.r.bottom - rw.r.top));
+                    }
                 }
-                let edit = st.edit && can_arrange();
+                let edit = st.edit && can_arrange() && rw.sect != 7;
                 if sel && !edit && (!gg || st.key_nav) {
                     br.SetColor(&p.hi);
                     dc.FillRoundedRectangle(&comum::rr(rf(r.left + 6.0, r.top + 4.0, r.right - 6.0, r.bottom - 4.0), 16.0, 16.0), &br);
                 }
                 let cx = (r.left + r.right) / 2.0;
-                let ir = rf(cx - APP_ICON / 2.0, r.top + APP_ICON_TOP, cx + APP_ICON / 2.0, r.top + APP_ICON_TOP + APP_ICON);
+                let (size, top) = app_icon(st);
+                let ir = rf(cx - size / 2.0, r.top + top, cx + size / 2.0, r.top + top + size);
                 let mut b0 = Matrix3x2::default();
                 dc.GetTransform(&mut b0);
                 if edit {
@@ -3090,7 +3278,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
                     }
                     f
                 });
-                let nt = if gg { 78.0 } else { APP_NAME_TOP };
+                let nt = if launchpad { top + size + 8.0 } else { APP_NAME_TOP };
                 let tfc = if gg { TF_CELL_GG.with(|t| t.clone()) } else { tf(TF_CELL) };
                 text(&rt, &rs.name, &tfc, rf(r.left + 2.0, r.top + nt, r.right - 2.0, r.top + nt + 18.0), &br, p.text);
                 if edit {
@@ -3193,7 +3381,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
             }
         }
         if st.dragging && st.press >= 0 && (st.press as usize) < st.rows.len() && st.rows[st.press as usize].res >= 0 {
-            let kk = APP_ICON * 1.12;
+            let kk = app_icon(st).0 * 1.12;
             let rs = st.res[st.rows[st.press as usize].res as usize].clone();
             draw_icon(&rt, &br, &rs, rf(st.drag_pt.x - kk / 2.0, st.drag_pt.y - kk / 2.0, st.drag_pt.x + kk / 2.0, st.drag_pt.y + kk / 2.0), &p);
         }
@@ -3201,6 +3389,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
             dc.PopLayer();
         }
         dc.PopAxisAlignedClip();
+        if rounded { dc.PopLayer(); }
         if list_anim {
             dc.PopLayer();
             dc.SetTransform(&list_old);
@@ -3218,6 +3407,17 @@ fn inside(r: &RectF, p: Ponto) -> bool {
 /// as janelas ficam sempre do tamanho máximo; o que cresce e encolhe é o recorte do vidro e o desenho
 fn place_rect() -> RECT {
     let st = s();
+    if golden_launchpad() {
+        if let Some((work, scale)) = launchpad_monitor() {
+            let width = (st.w * scale).round() as i32;
+            let height = (st.win_h * scale).round() as i32;
+            let x = work.left + (work.right - work.left - width) / 2;
+            let margin = (12.0 * scale).round() as i32;
+            let y = (work.top + ((work.bottom - work.top) as f32 * 0.20).round() as i32)
+                .min((work.bottom - height - margin).max(work.top));
+            return RECT { left: x, top: y, right: x + width, bottom: y + height };
+        }
+    }
     let k = sc();
     let (wpx, hpx) = ((st.w * k).round() as i32, (st.win_h * k).round() as i32);
     unsafe {
@@ -3310,7 +3510,7 @@ fn step() -> bool {
     }
     layout();
     if st.edit || !st.cell_at.is_empty() {
-        for rw in st.rows.clone().iter().filter(|r| r.ty == RowType::App && r.res >= 0) {
+        for rw in st.rows.clone().iter().filter(|r| r.ty == RowType::App && r.res >= 0 && r.sect != 7) {
             let t = st.res[rw.res as usize].target.clone();
             match st.cell_at.get_mut(&t) {
                 None => {
@@ -3811,7 +4011,8 @@ fn row_at(p: Ponto) -> i32 {
     if p.y <= list_top() || p.y >= st.h - footer_height(st) {
         return -1;
     }
-    let y = p.y - list_top() + st.scroll;
+    let scroll = if golden_launchpad() { st.scroll_now } else { st.scroll };
+    let y = p.y - list_top() + scroll;
     st.rows.iter().position(|r| r.res >= 0 && p.x >= r.r.left && p.x < r.r.right && y >= r.r.top && y < r.r.bottom).map(|x| x as i32).unwrap_or(-1)
 }
 fn start_edit() {
@@ -3917,6 +4118,7 @@ fn set_mode(m: i32) {
     let st = s();
     st.mode = m;
     st.chip = 0;
+    st.chip_offset = 0.0;
     st.scroll = 0.0;
     mode_changed();
     refresh();
@@ -4189,14 +4391,21 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                         st.sel_all = false;
                         query_changed();
                     } else if st.mode != 0 {
-                        st.mode = 0;
-                        st.chip = 0;
-                        refresh();
+                        set_mode(0);
                     } else {
                         close(true);
                     }
                 }
                 VK_RETURN => open_row(st.sel, ctrl),
+                VK_PRIOR | VK_NEXT if ctrl && golden_launchpad() && has_chips() => {
+                    let step = if VIRTUAL_KEY(vk) == VK_PRIOR { -1 } else { 1 };
+                    st.chip = (st.chip + step).rem_euclid(launchpad::category_count());
+                    if st.chip == 0 { st.chip_offset = 0.0; }
+                    st.chip_reveal = true;
+                    st.scroll = 0.0;
+                    st.scroll_now = 0.0;
+                    refresh();
+                }
                 VK_UP | VK_DOWN => {
                     st.key_nav = true;
                     let dir = if VIRTUAL_KEY(vk) == VK_UP { -1 } else { 1 };
@@ -4326,9 +4535,17 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                 return LRESULT(0);
             }
             if has_chips() && p.y > st.field_h && p.y < list_top() {
+                if golden_launchpad() && st.chip_max_offset > 0.0 {
+                    let (left, right) = launchpad_chip_arrows(st);
+                    if inside(&left, p) || inside(&right, p) {
+                        scroll_launchpad_chips(if inside(&left, p) { -155.0 } else { 155.0 });
+                        return LRESULT(0);
+                    }
+                }
                 if let Some(c) = st.chip_r.iter().position(|r| inside(r, p)) {
                     st.chip = if st.chip == c as i32 + 1 { 0 } else { c as i32 + 1 };
                     st.scroll = 0.0;
+                    if golden_launchpad() { st.scroll_now = 0.0; }
                     mode_changed();
                     refresh();
                 }
@@ -4367,7 +4584,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                 return LRESULT(0);
             }
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
-            if st.rows[i as usize].ty == RowType::App && can_arrange() {
+            if st.rows[i as usize].ty == RowType::App && st.rows[i as usize].sect != 7 && can_arrange() {
                 st.press = i;
                 st.dragging = false;
                 st.down_pt = p;
@@ -4417,7 +4634,17 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
             if liquid::on() && st.open {
                 let was = st.sp_hover.y >= 0.0 && st.sp_hover.y < st.field_h;
                 let now = p.y < st.field_h;
+                let chip_hover_changed = golden_launchpad() && has_chips() && {
+                    let hover = |point| {
+                        let (left, right) = launchpad_chip_arrows(st);
+                        if inside(&left, point) { Some(usize::MAX - 1) }
+                        else if inside(&right, point) { Some(usize::MAX) }
+                        else { st.chip_r.iter().position(|chip| inside(chip, point)) }
+                    };
+                    hover(st.sp_hover) != hover(p)
+                };
                 st.sp_hover = p;
+                if chip_hover_changed { paint(); }
                 if (was || now) && st.reveal && !goo_animating() {
                     animate();
                 }
@@ -4468,7 +4695,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                 .rows
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.ty == RowType::App)
+                .filter(|(_, r)| r.ty == RowType::App && r.sect != 7)
                 .min_by(|a, b| {
                     let da = (p.x - (a.1.r.left + a.1.r.right) / 2.0).powi(2) + (y - (a.1.r.top + a.1.r.bottom) / 2.0).powi(2);
                     let db = (p.x - (b.1.r.left + b.1.r.right) / 2.0).powi(2) + (y - (b.1.r.top + b.1.r.bottom) / 2.0).powi(2);
@@ -4521,7 +4748,8 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                 if (i as usize) < st.rows.len() && st.rows[i as usize].res >= 0 {
                     let rr = st.rows[i as usize].r;
                     let cx = (rr.left + rr.right) / 2.0;
-                    let (xx, xy, y) = (cx - APP_ICON / 2.0 + 7.0, rr.top + APP_ICON_TOP + 7.0, p.y - list_top() + st.scroll);
+                    let (size, top) = app_icon(st);
+                    let (xx, xy, y) = (cx - size / 2.0 + 7.0, rr.top + top + 7.0, p.y - list_top() + st.scroll);
                     if (p.x - xx).powi(2) + (y - xy).powi(2) <= 196.0 {
                         hide_app(i);
                     }
@@ -4545,7 +4773,29 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
             return LRESULT(0);
         }
         WM_CONTEXTMENU => return LRESULT(0),
+        WM_DPICHANGED if golden_launchpad() => {
+            metricas();
+            place();
+            animate();
+            paint();
+            return LRESULT(0);
+        }
+        WM_MOUSEHWHEEL if golden_launchpad() && has_chips() => {
+            let steps = ((w.0 >> 16) as i16) as f32 / 120.0;
+            scroll_launchpad_chips(steps * 80.0);
+            return LRESULT(0);
+        }
         WM_MOUSEWHEEL => {
+            if golden_launchpad() && has_chips() && st.chip_max_offset > 0.0 {
+                let mut mouse = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
+                let _ = ScreenToClient(h, &mut mouse);
+                let y = mouse.y as f32 / sc();
+                if (st.field_h..list_top()).contains(&y) || GetKeyState(VK_SHIFT.0 as i32) < 0 {
+                    let steps = ((w.0 >> 16) as i16) as f32 / 120.0;
+                    scroll_launchpad_chips(-steps * 80.0);
+                    return LRESULT(0);
+                }
+            }
             let list_h = panel_h() - list_top() - footer_height(st);
             let dz = ((w.0 >> 16) as u16 as i16) as f32 / 120.0;
             st.scroll = (st.scroll - dz * ROW_H * 2.0).clamp(0.0, (layout() - list_h).max(0.0));
@@ -4811,6 +5061,7 @@ fn open_with(mode: i32) {
         metricas();
     }
     st.scroll = 0.0;
+    st.chip_offset = 0.0;
     st.index_waiting = false;
     st.files_done = false;
     st.process_results = None;
@@ -4825,7 +5076,7 @@ fn open_with(mode: i32) {
         st.h = st.field_h;
         st.scroll_now = 0.0;
     }
-    if !st.visible && liquid::golden() && st.foto.is_none() {
+    if !st.visible && liquid::golden() && !golden_launchpad() && st.foto.is_none() {
         mede_fundo();
         log!("spotlight: fundo atrás do painel {:.2} (tinta {:.0} %)", st.fundo_lum, tinta_gg().a * 100.0);
     }
@@ -4872,13 +5123,15 @@ fn open_with(mode: i32) {
 }
 /// modo foto: o Spotlight aberto (Tahoe: `circulos` mostra a cápsula já com os quatro círculos), `busca` digitada, ou
 /// um modo (1 Aplicativos, 2 Arquivos, 3 Ações)
-pub fn foto(tela_w: f32, tela_h: f32, busca: &str, modo: i32, circulos: bool) {
+pub fn foto(tela_w: f32, tela_h: f32, busca: &str, modo: i32, circulos: bool, categoria: i32) {
     let st = s();
     formats();
     let k = ui::foto_scale();
     st.foto = Some((0.0, 0.0));
     scan_apps();
     st.query = busca.into();
+    st.chip = if modo == 1 { categoria.clamp(0, launchpad::category_count() - 1) } else { 0 };
+    st.chip_reveal = st.chip > 0;
     let command = processes::query(busca);
     st.library = library::load();
     if command.is_none() && library::query(busca, &st.library).is_none() && busca.chars().count() >= 2 {
@@ -4904,7 +5157,9 @@ pub fn foto(tela_w: f32, tela_h: f32, busca: &str, modo: i32, circulos: bool) {
         st.sel_bot = st.rows[st.sel as usize].r.bottom;
     }
     st.caret_on = true;
-    let (mut x, mut y) = ((tela_w - st.w) / 2.0, tela_h * if liquid::on() { 0.30 } else { 0.22 });
+    let mut x = (tela_w - st.w) / 2.0;
+    let mut y = if golden_launchpad() { (tela_h * 0.20).min((tela_h - st.h - 12.0).max(0.0)) }
+        else { tela_h * if liquid::on() { 0.30 } else { 0.22 } };
     if liquid::leopard() {
         x = tela_w - st.w - 2.0;
         y = menubar::bar_pt();

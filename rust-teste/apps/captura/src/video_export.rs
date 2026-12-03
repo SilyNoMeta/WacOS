@@ -93,6 +93,19 @@ fn duration(reader: &IMFSourceReader) -> Result<i64> {
     Ok(u64::try_from(&value)? as i64)
 }
 
+pub(super) fn media_duration(path: &Path) -> Option<u64> {
+    unsafe {
+        MFStartup(MF_VERSION, MFSTARTUP_LITE).ok()?;
+    }
+    let duration = reader(path).ok().and_then(|reader| duration(&reader).ok());
+    unsafe {
+        let _ = MFShutdown();
+    }
+    duration
+        .filter(|ticks| *ticks >= 0)
+        .map(|ticks| (ticks as u64 + TICKS as u64 / 2) / TICKS as u64)
+}
+
 fn seek(reader: &IMFSourceReader, at: i64) -> Result<()> {
     unsafe { reader.SetCurrentPosition(&Default::default(), &PROPVARIANT::from(at))? };
     Ok(())
@@ -196,6 +209,97 @@ pub(super) struct Poster {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<u8>,
+}
+
+pub(super) enum TimelineMedia {
+    Filmstrip(Vec<Poster>),
+    Waveform(Vec<f32>),
+}
+
+pub(super) fn timeline_media(
+    path: &Path,
+    result: Sender<TimelineMedia>,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let _mf = MediaFoundation::start()?;
+    let mut video = VideoFrames::open(path)?;
+    let length = duration(&video.reader)?;
+    if length <= 0 {
+        return Ok(());
+    }
+
+    let mut thumbnails = Vec::new();
+    const FRAMES: i64 = 10;
+    for frame in 0..FRAMES {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let time = (length / (2 * FRAMES)) * (2 * frame + 1);
+        let Some((sample, layout)) = video.at(time)? else {
+            break;
+        };
+        let width = 112;
+        let height = (width * layout.height / layout.width).clamp(1, 84);
+        let signed = sample.stride.unwrap_or(layout.stride);
+        let stride = signed.unsigned_abs() as usize;
+        if stride < layout.width * 4 || sample.bytes.len() < stride * layout.height {
+            return Err("Invalid decoded video frame".into());
+        }
+        let mut pixels = vec![0; width * height * 4];
+        for y in 0..height {
+            let from_y = y * layout.height / height;
+            for x in 0..width {
+                let from_x = x * layout.width / width;
+                let source_y = if signed < 0 {
+                    layout.height - 1 - from_y
+                } else {
+                    from_y
+                };
+                let source = source_y * stride + from_x * 4;
+                let target = ((height - 1 - y) * width + x) * 4;
+                pixels[target..target + 4].copy_from_slice(&sample.bytes[source..source + 4]);
+            }
+        }
+        thumbnails.push(Poster {
+            width,
+            height,
+            pixels,
+        });
+    }
+    drop(video);
+    if result.send(TimelineMedia::Filmstrip(thumbnails)).is_err() {
+        return Ok(());
+    }
+
+    let Some(audio) = AudioTrack::open(path, 0)? else {
+        return Ok(());
+    };
+    let mut peaks = vec![0.0f32; 640];
+    while !cancelled.load(Ordering::Acquire) {
+        let Some(sample) = next_sample(&audio.reader, AUDIO, None)? else {
+            break;
+        };
+        if sample.time >= length {
+            break;
+        }
+        // Keep the peak of each small PCM block before grouping it by media time.
+        for (block, bytes) in sample.bytes.chunks(AUDIO_FRAME_BYTES * 64).enumerate() {
+            let time = (sample.time + (block as i64 * 64 * TICKS / i64::from(AUDIO_RATE))).max(0);
+            let bin = ((time as f64 / length as f64) * peaks.len() as f64) as usize;
+            if let Some(peak) = peaks.get_mut(bin) {
+                for sample in bytes.chunks_exact(2) {
+                    let amplitude = i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs();
+                    *peak = peak.max(f32::from(amplitude) / 32768.0);
+                }
+            }
+        }
+    }
+    if !cancelled.load(Ordering::Acquire) {
+        let _ = result.send(TimelineMedia::Waveform(peaks));
+    }
+    Ok(())
 }
 
 struct VideoFrames {

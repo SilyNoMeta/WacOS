@@ -176,8 +176,10 @@ pub fn rodar(out: &str, args: &[String]) -> Result<()> {
                 "acoes" => 3,
                 _ => 0,
             };
-            let busca = if modo > 0 || extra == "circulos" { "" } else { extra };
-            crate::spotlight::foto(w, h, busca, modo, extra == "circulos");
+            let busca = if modo == 1 { val(args, "--apps-busca=").unwrap_or("") }
+                else if modo > 0 || extra == "circulos" { "" } else { extra };
+            let categoria = val(args, "--apps-categoria=").and_then(|v| v.parse().ok()).unwrap_or(0);
+            crate::spotlight::foto(w, h, busca, modo, extra == "circulos", categoria);
         }
     }
     // a barra por último: o item do painel aberto fica aceso

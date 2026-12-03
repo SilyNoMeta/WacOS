@@ -340,13 +340,13 @@ fn loader() {
     // Launchpad. Os que faltam entram pelo exe da pasta do Shell.
     {
         let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default();
-        const NOSSOS: [(&str, &str); 18] = [
+        const NOSSOS: [(&str, &str); 19] = [
             ("WacOSFinder", "Finder"), ("WacOSSettings", "System Settings"), ("WacOSActivityMonitor", "Activity Monitor"),
             ("WacOSTerminal", "Terminal"), ("WacOSCalculator", "Calculator"), ("WacOSNotes", "Notes"),
             ("WacOSScreenshot", "Screenshot"), ("WacOSPreview", "Preview"), ("WacOSReminders", "Reminders"),
             ("WacOSCalendar", "Calendar"), ("WacOSTextEdit", "TextEdit"), ("WacOSClock", "Clock"),
             ("WacOSWeather", "Weather"), ("WacOSContacts", "Contacts"), ("WacOSPhotos", "Photos"),
-            ("WacOSTimeMachine", "Time Machine"), ("WacOSMusic", "Music"), ("WacOSQuickTime", "QuickTime Player"),
+            ("WacOSGames", "Games"), ("WacOSTimeMachine", "Time Machine"), ("WacOSMusic", "Music"), ("WacOSQuickTime", "QuickTime Player"),
         ];
         for (exe, nome) in NOSSOS {
             let caminho = dir.join(format!("{exe}.exe"));
@@ -355,7 +355,8 @@ fn loader() {
             }
             let low = format!("{exe}.exe").to_lowercase();
             if !found.iter().any(|a| a.parsing.to_lowercase().ends_with(&low)) {
-                found.push(LApp { name: nome.to_string(), parsing: caminho.to_string_lossy().into_owned(), proprio: true, ..Default::default() });
+                let label = if exe == "WacOSGames" { crate::apps::our_name(nomes::EXE_GAMES) } else { nome.to_string() };
+                found.push(LApp { name: label, parsing: caminho.to_string_lossy().into_owned(), proprio: true, ..Default::default() });
             }
         }
     }

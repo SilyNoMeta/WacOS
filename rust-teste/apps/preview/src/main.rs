@@ -5,6 +5,7 @@
 #![windows_subsystem = "windows"]
 
 mod canvas;
+mod capture_editor;
 mod effects;
 mod extras;
 mod form;
@@ -192,6 +193,7 @@ struct App {
     drag_sy: f32,
     hover_btn: i32,
     hover_tool: Option<i32>,
+    capture_stroke: u32,
     btns: Vec<Btn>,
     side: bool,
     thumb_total: f32,
@@ -385,7 +387,7 @@ fn file_name(p: &str) -> String {
     p.rsplit(['\\', '/']).next().unwrap_or(p).to_string()
 }
 fn set_title() {
-    let n = if a().path.is_empty() { tr("Pré-Visualização") } else { file_name(&a().path) };
+    let n = if capture_edit() { capture_editor::title() } else if a().path.is_empty() { tr("Pré-Visualização") } else { file_name(&a().path) };
     let t = wz(&n);
     unsafe {
         let _ = SetWindowTextW(a().hwnd, pc(&t));
@@ -488,6 +490,7 @@ fn open(path: &str) {
     a.editor.history = revision::History::default();
     a.editor.moving = None;
     a.dirty = false;
+    a.tb = if a.markup && !capture_edit() { TOOLH + MB } else { TOOLH };
     set_title();
     a.img_px = Arc::default();
     a.img_w = 0;
@@ -570,11 +573,13 @@ fn neighbor(dir: i32) {
     open(&p);
 }
 
-fn markup_tools(anchor: RectF) {
+fn markup_tools(anchor: RectF, full: bool) {
     let owner = a().hwnd;
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        for tool in [extras::TRANSLATE, T_LINE, T_FILL, T_COUNTER, T_SPOTLIGHT, T_MASK, T_PIXELATE, T_BLUR] {
+        let primary = [T_PEN, T_ARROW, T_RECT, T_OVAL, T_TEXT, T_HILITE, T_SIGN, T_CROP];
+        let advanced = [extras::TRANSLATE, T_LINE, T_FILL, T_COUNTER, T_SPOTLIGHT, T_MASK, T_PIXELATE, T_BLUR];
+        for tool in primary.into_iter().filter(|_| full).chain(advanced) {
             let mut flags = if a().tool == tool { MF_CHECKED } else { MF_UNCHECKED };
             if a().pdf && matches!(tool, T_PIXELATE | T_BLUR) {
                 flags |= MF_GRAYED;
@@ -583,6 +588,18 @@ fn markup_tools(anchor: RectF) {
         }
         styles::append_tool_choices(menu);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        if full {
+            for (id, label) in [
+                (8, capture_text("Girar", "Rotate", "Pivoter")),
+                (9, capture_text("Exportar uma cópia…", "Export a copy…", "Exporter une copie…")),
+                (10, capture_text("Imprimir…", "Print…", "Imprimer…")),
+                (11, capture_text("Arrastar imagem", "Drag image", "Glisser l’image")),
+                (12, capture_text("Cor do traço…", "Stroke color…", "Couleur du trait…")),
+                (13, capture_text("Espessura do traço…", "Stroke width…", "Épaisseur du trait…")),
+            ] {
+                app2d::append_menu(menu, MF_STRING, id, &label);
+            }
+        }
         app2d::append_menu(menu, MF_STRING, extras::PALETTE as usize, &capture_text("Paleta personalizada…", "Custom colors…", "Couleurs personnalisées…"));
         app2d::append_menu(menu, MF_STRING, 6, &capture_text("Copiar imagem", "Copy image", "Copier l’image"));
         app2d::append_menu(menu, MF_STRING, 7, &capture_text("Capturar cor da tela…", "Pick a screen color…", "Prélever une couleur à l’écran…"));
@@ -614,13 +631,24 @@ fn markup_tools(anchor: RectF) {
             a().editor.sampling_screen = true;
             SetCapture(owner);
             SetCursor(LoadCursorW(None, IDC_CROSS).unwrap_or_default());
+        } else if choice == 8 {
+            action(B_ROT);
+        } else if choice == 9 {
+            action(B_EXPORT);
+        } else if choice == 10 {
+            action(B_PRINT);
+        } else if choice == 11 {
+            sharing::drag_image();
+        } else if choice == 12 {
+            capture_editor::color_menu(anchor);
+        } else if choice == 13 {
+            capture_editor::stroke_menu(anchor);
         } else if choice == extras::PICK_COLOR {
             a().editor.selected = None;
             a().tool = extras::SAMPLE;
         } else if (100..=150).contains(&choice) {
-            end_sign_capture();
-            a().editor.selected = None;
-            a().tool = choice - 100;
+            if full { set_markup(true); }
+            capture_editor::choose_tool(choice - 100);
         } else if choice != 0 {
             extras::image_command(choice);
         }
@@ -638,7 +666,8 @@ fn side_w() -> f32 {
 fn view_size() -> (f32, f32) {
     let (w_, h) = client_px();
     let s = sc();
-    (w_ as f32 / s - side_w(), h as f32 / s - a().tb)
+    let footer = if capture_edit() { capture_editor::FOOTER } else { 0.0 };
+    (w_ as f32 / s - side_w(), (h as f32 / s - a().tb - footer).max(0.0))
 }
 fn swapped() -> bool {
     !a().pdf && (a().rot & 1) == 1
@@ -717,7 +746,8 @@ fn set_zoom(z: f32, anchor: Option<POINT>) {
 }
 fn page_rect_of(p: &(RectF, usize), tw: f32, vw: f32) -> RectF {
     let off_x = if tw < vw { (vw - tw) / 2.0 } else { -a().sx } + side_w();
-    let off_y = a().tb - a().sy;
+    let centered = if capture_edit() { ((view_size().1 - p.0.bottom - MARGIN) / 2.0).max(0.0) } else { 0.0 };
+    let off_y = a().tb - a().sy + centered;
     let pw = p.0.right - p.0.left;
     let l = off_x + MARGIN + (tw - 2.0 * MARGIN - pw) / 2.0;
     rf(l, off_y + p.0.top, l + pw, off_y + p.0.bottom)
@@ -810,7 +840,11 @@ fn draw_ann(rt: &ID2D1RenderTarget, an: &Ann, r: RectF, z: f32, draft: bool) {
         } else if an.tool == T_SIGN {
             2.2
         } else {
-            3.0
+            an.text.strip_prefix("stroke:")
+                .and_then(|width| width.parse::<u32>().ok())
+                .filter(|width| capture_editor::STROKE_WIDTHS.contains(width))
+                .map(|width| width as f32 * (96.0 / 72.0))
+                .unwrap_or(3.0)
         }) * z;
         if matches!(an.tool, T_PEN | T_HILITE | T_SIGN) {
             if let Ok(g) = d2d().CreatePathGeometry() {
@@ -1456,7 +1490,7 @@ fn set_markup(on: bool) {
     if !on {
         a().editor.selected = None;
     }
-    a().tb = if on { TOOLH + MB } else { TOOLH };
+    a().tb = if on && !capture_edit() { TOOLH + MB } else { TOOLH };
     if on {
         bake_rotation();
         load_sign();
@@ -1733,6 +1767,9 @@ fn paint() {
                 sub += &capture_text("   ·   Alterações não salvas", "   ·   Unsaved changes", "   ·   Modifications non enregistrées");
             }
         }
+        if capture_edit() {
+            capture_editor::paint_header(&rt, &br, dark, wd, &sub);
+        } else {
         // botões à direita
         let empty = a().pages.is_empty();
         let pdf = a().pdf;
@@ -1809,6 +1846,7 @@ fn paint() {
         txt(&rt, &br, &name, &a().tf_title, rf(tx, 8.0, bx - 10.0, 28.0), true);
         br.SetColor(&c2(dark, col(1.0, 1.0, 1.0, 0.5), col(0.0, 0.0, 0.0, 0.5)));
         txt(&rt, &br, &sub, &a().tf_sub, rf(tx, 28.0, bx - 10.0, 46.0), true);
+        }
         if a().unified && a().foto.is_some() {
             // no --foto não há a WacOSWindow.dll: os três botões vão desenhados aqui, onde ela os poria
             for (k, c) in semaforo::pick([col(1.0, 0.373, 0.345, 1.0), col(0.996, 0.737, 0.180, 1.0), col(0.157, 0.784, 0.251, 1.0)], semaforo::Kind::Fill).iter().enumerate() {
@@ -1817,7 +1855,11 @@ fn paint() {
                 rt.FillEllipse(&ell(ce, 7.0, 7.0), &br);
             }
         }
-        paint_markup_bar(&rt, &br, dark, wd);
+        if capture_edit() {
+            capture_editor::paint_controls(&rt, &br, dark, wd, tb + vh);
+        } else {
+            paint_markup_bar(&rt, &br, dark, wd);
+        }
         if let Err(e) = rt.EndDraw(None, None) {
             if e.code() == D2DERR_RECREATE_TARGET {
                 drop_res();
@@ -1857,6 +1899,9 @@ fn action(id: i32) {
         return;
     }
     if a().pages.is_empty() {
+        return;
+    }
+    if capture_edit() && capture_editor::action(id) {
         return;
     }
     match id {
@@ -2086,6 +2131,7 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_GETMINMAXINFO if a().capture.is_some() => {
                 let info = &mut *(l.0 as *mut MINMAXINFO);
                 info.ptMinTrackSize.x = (620.0 * sc()).round() as i32;
+                info.ptMinTrackSize.y = (365.0 * sc()).round() as i32;
                 return LRESULT(0);
             }
             WM_SIZE => {
@@ -2173,23 +2219,23 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 if let Some((kind, arg, bounds)) = a().mbtns.iter().rev().find(|b| hit(&b.r, x, y)).map(|b| (b.kind, b.arg, b.r)) {
                     commit_text();
                     match kind {
-                        0 => {
-                            if a().tool == T_SIGN && arg != T_SIGN {
-                                end_sign_capture();
-                            }
-                            a().tool = arg;
-                            a().editor.selected = None;
-                            a().editor.selected_layer = None;
-                        }
+                        0 => capture_editor::choose_tool(arg),
                         1 => extras::color_selected(arg as usize),
                         2 => revision::change(arg != 0),
-                        4 => markup_tools(bounds),
+                        4 => markup_tools(bounds, capture_edit()),
                         5 => sharing::drag_image(),
+                        6 => sharing::copy_image(),
+                        7 => capture_editor::color_menu(bounds),
+                        8 => {},
+                        9 => capture_editor::stroke_menu(bounds),
                         _ if capture_edit() => save_capture(),
                         _ if a().editor.project.is_some() => extras::save_project(false),
                         _ => set_markup(false),
                     }
                     invalidate();
+                    return LRESULT(0);
+                }
+                if capture_edit() && y > a().tb + view_size().1 {
                     return LRESULT(0);
                 }
                 if a().markup && y > a().tb {
@@ -2258,7 +2304,11 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     }
                     let text = if tool == T_HILITE && !a().pdf {
                         effects::highlight_width(&a().img_px, a().img_w, a().img_h, at.x as i32, at.y as i32).to_string()
-                    } else { String::new() };
+                    } else if capture_edit() && (matches!(tool, T_PEN | T_RECT | T_OVAL | T_LINE) || styles::is_arrow(tool)) {
+                        format!("stroke:{}", a().capture_stroke)
+                    } else {
+                        String::new()
+                    };
                     a().cur = Ann { page: pg, tool, col: c, pts, text };
                     a().drawing = true;
                     SetCapture(h);
@@ -2483,6 +2533,10 @@ extern "system" fn wnd_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                     invalidate();
                     return LRESULT(0);
                 }
+                if capture_edit() && k == VK_F10.0 && app2d::key_down(VK_SHIFT.0) {
+                    action(capture_editor::B_MORE);
+                    return LRESULT(0);
+                }
                 if k == VK_DELETE.0 {
                     if let Some(index) = a().editor.selected.take().filter(|&index| index < a().anns.len()) {
                         revision::checkpoint(a());
@@ -2666,6 +2720,7 @@ fn init_app(foto: Option<String>) {
         drag_sy: 0.0,
         hover_btn: -1,
         hover_tool: None,
+        capture_stroke: 4,
         btns: Vec::new(),
         side: true,
         thumb_total: 0.0,
@@ -2782,6 +2837,7 @@ fn main() {
             Some(p) => {
                 if tem_arg("--captura") && matches!(ext_of(&p).as_str(), "png" | "jpg" | "jpeg") {
                     a().capture = Some(CaptureFile { path: p.clone(), version: None });
+                    a().color = 1;
                 }
                 open(&p);
             }

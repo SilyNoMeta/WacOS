@@ -153,40 +153,11 @@ impl Chord {
     }
 
     pub(super) fn label(self) -> String {
-        let mut parts = Vec::new();
-        for (flag, name) in [
-            (MOD_CONTROL, "Ctrl"),
-            (MOD_ALT, "Alt"),
-            (MOD_SHIFT, "Shift"),
-            (MOD_WIN, "Win"),
-        ] {
-            if self.modifiers.0 & flag.0 != 0 {
-                parts.push(if flag == MOD_SHIFT {
-                    localized("Shift", "Shift", "Maj")
-                } else {
-                    name.to_owned()
-                });
-            }
-        }
-        let key = self.key.0;
-        let name = match key {
-            0x30..=0x39 | 0x41..=0x5a => (key as u8 as char).to_string(),
-            0x60..=0x69 => format!("{} {}", localized("Num", "Num", "Pavé"), key - 0x60),
-            0x70..=0x87 => format!("F{}", key - 0x6f),
-            _ => unsafe {
-                let scan = MapVirtualKeyW(key as u32, MAPVK_VK_TO_VSC_EX);
-                let mut buffer = [0; 64];
-                let key_name_code = (((scan & 0xff) << 16) | (u32::from(scan > 0xff) << 24)) as i32;
-                let len = GetKeyNameTextW(key_name_code, &mut buffer);
-                if len > 0 {
-                    String::from_utf16_lossy(&buffer[..len as usize])
-                } else {
-                    format!("0x{key:02X}")
-                }
-            },
-        };
-        parts.push(name);
-        parts.join(" + ")
+        self.keycaps().join(" + ")
+    }
+
+    pub(super) fn keycaps(self) -> Vec<String> {
+        comum::capture_shortcuts::labels(self.modifiers, self.key)
     }
 
     fn from_setting(text: &str) -> Option<Self> {
@@ -432,7 +403,7 @@ thread_local! {
 
 pub(super) fn init(hwnd: HWND) {
     shutdown();
-    let path = ajustes::caminho_padrao().map(|path| path.with_file_name("captura-atalhos.txt"));
+    let path = comum::capture_shortcuts::settings_path();
     let mut hotkeys = Hotkeys::new(hwnd, path);
     hotkeys.register_configured();
     STATE.with(|state| *state.borrow_mut() = Some(hotkeys));
@@ -687,4 +658,13 @@ mod tests {
             DestroyWindow(hwnd).unwrap();
         }
     }
+}
+
+
+#[cfg(test)]
+pub(super) fn visual_fixture() {
+    let configured = defaults();
+    STATE.with_borrow_mut(|state| *state = Some(Hotkeys {
+        hwnd: HWND::default(), path: None, configured, registered: configured, before_pause: None,
+    }));
 }

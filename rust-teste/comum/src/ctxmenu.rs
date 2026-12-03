@@ -210,6 +210,9 @@ pub fn plain_next() {
 pub fn above_next() {
     *ABOVE_NEXT.get() = true;
 }
+pub fn clear_above_next() {
+    *ABOVE_NEXT.get() = false;
+}
 /// o próximo `show` ganha estes itens do app logo após o primeiro grupo; escolhido um deles, `show` devolve
 /// chosen = true e extra = id, sem executar nada
 pub fn extra_next(items: Vec<Item>) {
@@ -963,6 +966,9 @@ struct Session {
     /// início do show (medição)
     t_show: u32,
     draggable: bool,
+    drag_move: Option<fn(i32, POINT)>,
+    keep_open_on_press: Option<fn(HWND, POINT) -> bool>,
+    drop_target: bool,
     press: Option<PointerPress>,
     pointer_result: Option<PointerSelection>,
 }
@@ -987,6 +993,18 @@ pub enum PointerSelection {
     Activate(i32, POINT),
     Context(i32, POINT),
     Drop(i32, POINT),
+}
+pub fn draggable_panel_rect() -> Option<RECT> {
+    let s = ses().filter(|s| s.draggable && !s.done)?;
+    s.levels.first().map(menu_rect)
+}
+pub fn highlight_draggable_panel(on: bool) {
+    if let Some(s) = ses().filter(|s| s.draggable && s.drop_target != on) {
+        s.drop_target = on;
+        if let Some(level) = s.levels.first() {
+            invalidate(level);
+        }
+    }
 }
 static SES: Global<Option<Session>> = Global::new(None);
 fn ses() -> Option<&'static mut Session> {
@@ -1932,6 +1950,7 @@ unsafe fn paint_body(rt: &ID2D1RenderTarget, l: &Level, dk: bool, begin: bool, c
 fn draw_level(li: usize) {
     let Some(s) = ses() else { return };
     let dk = s.dark;
+    let drop_target = li == 0 && s.drop_target;
     let l = &mut s.levels[li];
     unsafe {
         let mut rc = RECT::default();
@@ -1967,6 +1986,13 @@ fn draw_level(li: usize) {
             rt = dcrt.cast().unwrap();
         }
         paint_body(&rt, l, dk, !l.comp, true);
+        if drop_target {
+            if let Ok(accent) = rt.CreateSolidColorBrush(&col(0.12, 0.50, 1.0, 1.0), None) {
+                let inset = 2.0 * l.scale;
+                let radio = (card_r() * l.scale - inset).max(0.0);
+                rt.DrawRoundedRectangle(&rr(rf(inset, inset, l.mw - inset, l.mh - inset), radio, radio), &accent, inset, None);
+            }
+        }
         if let Some(si) = csi {
             rt.PopAxisAlignedClip();
             let _ = si.EndDraw();
@@ -2127,6 +2153,9 @@ unsafe extern "system" fn popup_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> 
                 press.update(point());
                 if press.dragging {
                     SetCursor(LoadCursorW(None, IDC_SIZEALL).unwrap_or_default());
+                    if let Some(move_) = s.drag_move {
+                        move_(press.id, point());
+                    }
                 }
                 return LRESULT(0);
             }
@@ -2232,14 +2261,20 @@ fn is_dark_mode() -> bool {
 }
 /// mostra o menu e devolve o item escolhido (ou None). Laço modal próprio, como o TrackPopupMenu.
 fn run_menu(owner: HWND, items: &mut Vec<MItem>, p: POINT, t_show: u32) -> Option<MItem> {
-    run_menu_with_pointer(owner, items, p, t_show, false).0
+    run_menu_with_pointer(owner, items, p, t_show, None).0
 }
-fn run_menu_with_pointer(owner: HWND, items: &mut Vec<MItem>, p: POINT, t_show: u32, draggable: bool) -> (Option<MItem>, Option<PointerSelection>) {
+pub struct DrawerDrag {
+    pub moved: fn(i32, POINT),
+    pub keep_open_on_press: fn(HWND, POINT) -> bool,
+}
+fn run_menu_with_pointer(owner: HWND, items: &mut Vec<MItem>, p: POINT, t_show: u32, drag: Option<DrawerDrag>) -> (Option<MItem>, Option<PointerSelection>) {
     ensure_init();
     if ses().is_some() {
         return (None, None); // já há um menu aberto
     }
-    *SES.get() = Some(Session { owner, dark: is_dark_mode() && !leopard(), pend_level: -1, pend_item: -1, result: std::ptr::null_mut(), t_show, draggable, ..Default::default() });
+    let draggable = drag.is_some();
+    let (drag_move, keep_open_on_press) = drag.map(|d| (Some(d.moved), Some(d.keep_open_on_press))).unwrap_or_default();
+    *SES.get() = Some(Session { owner, dark: is_dark_mode() && !leopard(), pend_level: -1, pend_item: -1, result: std::ptr::null_mut(), t_show, draggable, drag_move, keep_open_on_press, ..Default::default() });
     *PLAIN.get() = std::mem::take(PLAIN_NEXT.get());
     *ABOVE.get() = std::mem::take(ABOVE_NEXT.get());
     unsafe {
@@ -2290,6 +2325,12 @@ fn run_menu_with_pointer(owner: HWND, items: &mut Vec<MItem>, p: POINT, t_show: 
                 }
                 WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN => {
                     if !on_popup {
+                        if msg.message == WM_LBUTTONDOWN
+                            && ses().unwrap().keep_open_on_press.is_some_and(|accepts| accepts(msg.hwnd, msg.pt))
+                        {
+                            DispatchMessageW(&msg);
+                            continue;
+                        }
                         // clique na barra de menus (outro título, relógio...): fecha este e o clique segue para a barra
                         let mut c = [0u16; 64];
                         let n = GetClassNameW(msg.hwnd, &mut c);
@@ -2365,10 +2406,10 @@ pub fn show_items(owner: HWND, p: POINT, items: &[Item]) -> i32 {
     run_menu(owner, &mut m, p, t).map(|r| r.cmd as i32).unwrap_or(0)
 }
 /// Menu de itens que podem ser arrastados. Coordenadas de seleção e de soltura em pixels da tela.
-pub fn show_draggable_items(owner: HWND, p: POINT, items: &[Item]) -> Option<PointerSelection> {
+pub fn show_draggable_items(owner: HWND, p: POINT, items: &[Item], drag: DrawerDrag) -> Option<PointerSelection> {
     let t = unsafe { GetTickCount() };
     let mut m = to_mitems(items);
-    let (selected, pointer) = run_menu_with_pointer(owner, &mut m, p, t, true);
+    let (selected, pointer) = run_menu_with_pointer(owner, &mut m, p, t, Some(drag));
     pointer.or_else(|| selected.map(|r| PointerSelection::Activate(r.cmd as i32, p)))
 }
 unsafe fn invoke_cmd(owner: HWND, cm: &IContextMenu, cmd: u32, p: POINT, folder: &str) -> HRESULT {

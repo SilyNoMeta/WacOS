@@ -363,8 +363,27 @@ pub fn resolve(t: &TrayIcon, px: u32, dark: bool, for_menu: bool) -> Vec<u8> {
 fn load_order() -> Vec<String> {
     shell::setting("barra_icones_ordem", "").split('|').filter(|s| !s.is_empty()).map(String::from).collect()
 }
-pub fn save_order(order: &[String]) {
-    shell::set_setting("barra_icones_ordem", &order.iter().filter(|k| !k.is_empty()).cloned().collect::<Vec<_>>().join("|"));
+fn order_keys(icons: &[TrayIcon]) -> Vec<(String, String)> {
+    let apps: Vec<_> = icons.iter().map(file_key).collect();
+    let mut counts = HashMap::new();
+    for app in &apps {
+        *counts.entry(app.as_str()).or_insert(0) += 1;
+    }
+    icons.iter().zip(&apps).map(|(icon, app)| {
+        let chave = if icon.guid != GUID::zeroed() {
+            format!("{app}#{:?}", icon.guid)
+        } else if counts[app.as_str()] > 1 {
+            format!("{app}#{}", icon.uid)
+        } else {
+            app.clone()
+        };
+        (app.clone(), chave)
+    }).collect()
+}
+pub fn save_order(icons: &[TrayIcon], order: &[usize]) {
+    let keys = order_keys(icons);
+    let ordem: Vec<_> = order.iter().filter_map(|&i| keys.get(i)).map(|(_, k)| k.as_str()).filter(|k| !k.is_empty()).collect();
+    shell::set_setting("barra_icones_ordem", &ordem.join("|"));
 }
 /// os índices dos ícones visíveis na ordem escolhida (os que não estão na lista vêm depois, na ordem de chegada)
 pub fn ordered_visible(icons: &[TrayIcon]) -> Vec<usize> {
@@ -380,9 +399,11 @@ pub fn ordered_visible(icons: &[TrayIcon]) -> Vec<usize> {
     }
     let mut used = vec![false; vis.len()];
     let mut out = Vec::new();
+    let keys = order_keys(icons);
     for sk in &saved {
         for (j, &i) in vis.iter().enumerate() {
-            if !used[j] && file_key(&icons[i]).eq_ignore_ascii_case(sk) {
+            let (app, icon) = &keys[i];
+            if !used[j] && (icon.eq_ignore_ascii_case(sk) || app.eq_ignore_ascii_case(sk)) {
                 out.push(i);
                 used[j] = true;
             }

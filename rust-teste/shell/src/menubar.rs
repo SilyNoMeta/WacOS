@@ -126,6 +126,7 @@ struct Hit {
 struct BarState {
     s: ui::Surface,
     hits: Vec<Hit>,
+    tray_ids: HashMap<usize, TrayIdentity>,
 }
 /// o estado (globais g_* do C++), só da thread da interface
 struct St {
@@ -279,32 +280,57 @@ fn tray_id(t: &TrayIcon) -> String {
     }
     format!("@{p}")
 }
+fn tray_exact_id(t: &TrayIcon, id: &str) -> String {
+    if t.guid == GUID::zeroed() && !id.is_empty() {
+        format!("{id}#uid={}", t.uid)
+    } else {
+        id.to_string()
+    }
+}
 pub fn is_shown(t: &TrayIcon) -> bool {
-    shell::setting("barra_icones_todos", "0") == "1" || is_pinned(t)
+    let legenda = tray_key(t);
+    let id = tray_id(t);
+    let exato = tray_exact_id(t, &id);
+    let ocultos = shell::setting("barra_icones_ocultos", "");
+    let excluido = |k: &str| !k.is_empty() && ocultos.split('|').any(|a| a.eq_ignore_ascii_case(k));
+    !excluido(&exato) && (is_pinned(t) || (
+        shell::setting("barra_icones_todos", "0") == "1" && !excluido(&legenda) && !excluido(&id)
+    ))
 }
 fn is_pinned(t: &TrayIcon) -> bool {
     let k = tray_key(t).to_lowercase();
     let id = tray_id(t).to_lowercase();
+    let exato = tray_exact_id(t, &id);
     shown().iter().any(|s| {
         let s = s.to_lowercase();
-        s == k || (!id.is_empty() && s == id)
+        s == k || (!id.is_empty() && (s == id || s == exato))
     })
 }
 fn set_shown(t: &TrayIcon, on: bool) {
-    let k = tray_key(t).to_lowercase();
+    let legenda = tray_key(t);
     let id = tray_id(t);
-    let idl = id.to_lowercase();
-    let mut v: Vec<String> = shown()
-        .into_iter()
-        .filter(|x| {
-            let x = x.to_lowercase();
-            x != k && (idl.is_empty() || x != idl)
-        })
-        .collect();
+    let exato = tray_exact_id(t, &id);
+    // Ícones sem GUID do mesmo programa compartilham os registros antigos.
+    // Uma nova escolha para um deles precisa distinguir o UID.
+    let compartilhado = t.guid == GUID::zeroed() && !id.is_empty() && tray::icons().iter()
+        .any(|outro| TrayIdentity::of(t) != TrayIdentity::of(outro) && tray_id(outro) == id);
+    let chave = if compartilhado { &exato } else if id.is_empty() { &legenda } else { &id };
+    let corresponde = |x: &str| x.eq_ignore_ascii_case(&exato)
+        || (!compartilhado && (x.eq_ignore_ascii_case(&id) || x.eq_ignore_ascii_case(&legenda)));
+    let mut fixados: Vec<_> = shown().into_iter().filter(|x| !corresponde(x)).collect();
     if on {
-        v.push(if id.is_empty() { tray_key(t) } else { id });
+        fixados.push(chave.clone());
     }
-    shell::set_setting("barra_icones", &v.join("|"));
+    shell::set_setting("barra_icones", &fixados.join("|"));
+    let ocultos = shell::setting("barra_icones_ocultos", "");
+    let mut excecoes: Vec<_> = ocultos.split('|').filter(|x| !x.is_empty() && !corresponde(x)).collect();
+    if !on && (shell::setting("barra_icones_todos", "0") == "1" || is_pinned(t)) {
+        excecoes.push(chave);
+    }
+    let novo = excecoes.join("|");
+    if novo != ocultos {
+        shell::set_setting("barra_icones_ocultos", &novo);
+    }
 }
 /// tira os & e separa o atalho depois do Tab
 fn clean(s: &str) -> (String, String) {
@@ -617,6 +643,7 @@ struct Status {
     disk: i32,
     rede: Option<TaxasRede>,
     energia: Option<f64>,
+    historico_uso: [[Option<f32>; AMOSTRAS_USO]; INDICADORES.len()],
     gravando: bool,
 }
 /// o Wi-Fi está conectado? (o nome da rede só sai com a permissão de localização; issue #40)
@@ -654,6 +681,7 @@ fn wifi_name() -> Option<String> {
 }
 const USO_REDE: i32 = 16;
 const USO_ENERGIA: i32 = 32;
+const AMOSTRAS_USO: usize = 24;
 const INDICADORES: [(i32, &str, &str, MonitorTab); 6] = [
     (1, "barra_cpu", "CPU", MonitorTab::Cpu),
     (2, "barra_gpu", "GPU", MonitorTab::Gpu),
@@ -662,6 +690,37 @@ const INDICADORES: [(i32, &str, &str, MonitorTab); 6] = [
     (USO_REDE, "barra_rede", "Rede", MonitorTab::Network),
     (USO_ENERGIA, "barra_energia", "Energia", MonitorTab::Energy),
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModoIndicador {
+    Valor,
+    Curva,
+    Ambos,
+}
+
+impl ModoIndicador {
+    const OPCOES: [(Self, &'static str, &'static str); 3] = [
+        (Self::Valor, "valor", "Valor do indicador"),
+        (Self::Curva, "curva", "Curva do indicador"),
+        (Self::Ambos, "ambos", "Valor e curva do indicador"),
+    ];
+
+    fn ler(chave: &str) -> Self {
+        match shell::setting(&format!("{chave}_modo"), "ambos").as_str() {
+            "valor" => Self::Valor,
+            "curva" => Self::Curva,
+            _ => Self::Ambos,
+        }
+    }
+
+    fn mostra_valor(self) -> bool {
+        self != Self::Curva
+    }
+
+    fn mostra_curva(self) -> bool {
+        self != Self::Valor
+    }
+}
 
 static USO_QUER: AtomicI32 = AtomicI32::new(0);
 #[derive(Default)]
@@ -821,21 +880,128 @@ fn ler_uso(st: &mut Status, u: &mut Uso) {
             u.disco_at = 0;
         }
     }
+    let percentual = |v| (v >= 0).then_some(v as f32);
+    let amostras = [
+        percentual(st.cpu),
+        percentual(st.gpu),
+        percentual(st.ram),
+        percentual(st.disk),
+        st.rede.as_ref().map(|rede| (rede.download + rede.upload) as f32),
+        st.energia.map(|v| v as f32),
+    ];
+    for (i, (bit, _, _, _)) in INDICADORES.iter().enumerate() {
+        let historico = &mut st.historico_uso[i];
+        if q & bit == 0 {
+            historico.fill(None);
+        } else {
+            historico.rotate_left(1);
+            historico[AMOSTRAS_USO - 1] = amostras[i];
+        }
+    }
 }
 
 fn taxa_rede(valor: Option<f64>, seta: &str) -> String {
     let Some(mut taxa) = valor else { return format!("{seta} —") };
     for unidade in ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"] {
         if taxa < 999.5 || unidade == "TB/s" {
-            return if unidade != "B/s" && taxa < 9.95 {
+            let texto = if unidade != "B/s" && taxa < 9.95 {
                 format!("{seta} {taxa:.1} {unidade}")
             } else {
                 format!("{seta} {taxa:.0} {unidade}")
             };
+            return if idioma::decimal_comma() { texto.replace('.', ",") } else { texto };
         }
         taxa /= 1000.0;
     }
     unreachable!()
+}
+
+unsafe fn desenha_icone_uso(
+    rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, aba: MonitorTab, cx: f32, cy: f32,
+) {
+    let linha = |x1, y1, x2, y2| rt.DrawLine(pt(cx + x1, cy + y1), pt(cx + x2, cy + y2), br, 1.1, None);
+    let caixa = |x1, y1, x2, y2, raio| {
+        rt.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT { rect: rf(cx + x1, cy + y1, cx + x2, cy + y2), radiusX: raio, radiusY: raio },
+            br, 1.15, None,
+        );
+    };
+    match aba {
+        MonitorTab::Cpu => {
+            caixa(-4.6, -4.6, 4.6, 4.6, 0.9);
+            caixa(-2.3, -2.3, 2.3, 2.3, 0.45);
+            for d in [-2.7, 0.0, 2.7] {
+                linha(d, -6.4, d, -4.7);
+                linha(d, 4.7, d, 6.4);
+                linha(-6.4, d, -4.7, d);
+                linha(4.7, d, 6.4, d);
+            }
+        }
+        MonitorTab::Gpu => {
+            caixa(-6.4, -4.2, 6.4, 3.8, 1.1);
+            linha(-7.3, -5.3, -7.3, 4.8);
+            linha(-3.7, 5.2, 4.1, 5.2);
+            for x in [-2.9, 2.7] {
+                rt.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx + x, cy - 0.2), radiusX: 1.45, radiusY: 1.45 }, br, 1.1, None);
+            }
+        }
+        MonitorTab::Memory => {
+            caixa(-6.8, -3.2, 6.8, 3.1, 0.8);
+            for x in [-5.0, -2.5, 0.0, 2.5, 5.0] {
+                linha(x, -1.7, x, 0.0);
+                linha(x, 1.6, x, 3.1);
+            }
+        }
+        MonitorTab::Disk => {
+            caixa(-6.3, -4.5, 6.3, 4.5, 1.4);
+            linha(-6.0, 0.9, 6.0, 0.9);
+            linha(2.5, 2.8, 4.4, 2.8);
+        }
+        MonitorTab::Network => {
+            linha(-3.2, 4.8, -3.2, -4.8);
+            linha(-6.0, -2.0, -3.2, -4.8);
+            linha(-0.4, -2.0, -3.2, -4.8);
+            linha(3.2, -4.8, 3.2, 4.8);
+            linha(0.4, 2.0, 3.2, 4.8);
+            linha(6.0, 2.0, 3.2, 4.8);
+        }
+        MonitorTab::Energy => {
+            linha(1.0, -6.0, -3.7, 0.7);
+            linha(-3.7, 0.7, -0.3, 0.7);
+            linha(-0.3, 0.7, -1.0, 6.0);
+            linha(-1.0, 6.0, 3.7, -0.7);
+            linha(3.7, -0.7, 0.3, -0.7);
+            linha(0.3, -0.7, 1.0, -6.0);
+        }
+    }
+}
+
+unsafe fn desenha_curva_uso(
+    rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, historico: &[Option<f32>; AMOSTRAS_USO],
+    aba: MonitorTab, caixa: RectF,
+) {
+    let teto = match aba {
+        MonitorTab::Network => 1_000.0f32,
+        MonitorTab::Energy => 10.0f32,
+        _ => 100.0f32,
+    };
+    let teto = historico.iter().flatten().copied().fold(teto, f32::max);
+    let passo = (caixa.right - caixa.left) / (AMOSTRAS_USO - 1) as f32;
+    let mut anterior = None;
+    for (i, amostra) in historico.iter().enumerate() {
+        let atual = amostra.map(|valor| {
+            let y = caixa.bottom - (caixa.bottom - caixa.top) * (valor / teto).clamp(0.0, 1.0);
+            pt(caixa.left + passo * i as f32, y)
+        });
+        if let Some(b) = atual {
+            if let Some(a) = anterior {
+                rt.DrawLine(a, b, br, 1.1, None);
+            } else if historico.get(i + 1).is_none_or(Option::is_none) {
+                rt.FillEllipse(&D2D1_ELLIPSE { point: b, radiusX: 0.7, radiusY: 0.7 }, br);
+            }
+        }
+        anterior = atual;
+    }
 }
 
 static AUDIO_STALE: AtomicBool = AtomicBool::new(false);
@@ -1486,6 +1652,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         rt.FillRectangle(&rf(0.0, hh - 1.0 / sc, ww, hh), &br);
     }
     bs().hits.clear();
+    bs().tray_ids.clear();
     // embaixo, o meio da linha é do Dock: a esquerda acaba em lim_e e a direita começa em lim_d
     let (mut lim_e, mut lim_d) = (ww, 0.0f32);
     if s().vao_d > s().vao_e && bar == s().bar {
@@ -1845,54 +2012,101 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     if baterias.is_empty() && show_bt {
         draw_bluetooth(&mut r);
     }
-    // Cada indicador abre a aba correspondente no Monitor de Atividade.
+    let icons = tray::icons();
+    let vis_tray = crate::barraicones::ordered_visible(&icons);
+    // O intervalo inteiro de cada indicador abre a aba correspondente no Monitor de Atividade.
     let usos = USO_QUER.load(Ordering::Relaxed);
-    let mut ativos = INDICADORES.iter().rev().filter(|(bit, _, _, _)| usos & bit != 0).peekable();
-    if ativos.peek().is_some() {
-        let tf_nome = ui::format(8.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
-        let tf_valor = ui::format(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
-        let tf_rede = ui::format(9.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
-        let largura_valor = ui::text_width(&tf_valor, "100%") + 2.0;
-        let cy = hh / 2.0;
-        let pct = |uso: i32| if uso < 0 { "—".to_string() } else { format!("{uso}%") };
-        for &(_, _, nome, aba) in ativos {
-            if aba == MonitorTab::Network {
-                let download = taxa_rede(st.rede.as_ref().map(|rede| rede.download), "↓");
-                let upload = taxa_rede(st.rede.as_ref().map(|rede| rede.upload), "↑");
-                let largura = ui::text_width(&tf_rede, "↓ 999 MB/s")
-                    .max(ui::text_width(&tf_rede, &download))
-                    .max(ui::text_width(&tf_rede, &upload)) + 2.0;
-                if r - largura - padd - 2.0 >= lim_d.max(left_end + 8.0) {
-                    let bx = slot_in(largura, Kind::Stats(aba), 0, &mut r, 2.0);
-                    txt(rt, &download, &tf_rede, rf(bx.left, cy - 11.0, bx.right, cy), &br);
-                    txt(rt, &upload, &tf_rede, rf(bx.left, cy, bx.right, cy + 11.0), &br);
-                }
-                continue;
-            }
-            let nome = tr(nome);
-            let (valor, largura_valor) = match aba {
-                MonitorTab::Cpu => (pct(st.cpu), largura_valor),
-                MonitorTab::Gpu => (pct(st.gpu), largura_valor),
-                MonitorTab::Memory => (pct(st.ram), largura_valor),
-                MonitorTab::Disk => (pct(st.disk), largura_valor),
-                MonitorTab::Energy => (
-                    st.energia.map_or_else(|| "—".into(), |energia| {
-                        let valor = format!("≈{energia:.1} pts");
-                        if idioma::decimal_comma() { valor.replace('.', ",") } else { valor }
-                    }),
-                    ui::text_width(&tf_valor, "≈999.9 pts") + 2.0,
-                ),
-                MonitorTab::Network => unreachable!(),
-            };
-            let largura = largura_valor
-                .max(ui::text_width(&tf_nome, &nome) + 2.0)
-                .max(ui::text_width(&tf_valor, &valor) + 2.0);
-            if r - largura - padd - 2.0 >= lim_d.max(left_end + 8.0) {
-                let bx = slot_in(largura, Kind::Stats(aba), 0, &mut r, 2.0);
-                txt(rt, &nome, &tf_nome, rf(bx.left, cy - 11.0, bx.right, cy), &br);
-                txt(rt, &valor, &tf_valor, rf(bx.left, cy - 2.0, bx.right, cy + 11.0), &br);
+    let cy = hh / 2.0 + 2.0;
+    let pct = |uso: i32| if uso < 0 { "—".into() } else { format!("{uso}\u{a0}%") };
+    let mut indicadores = Vec::new();
+    for (i, &(bit, chave, nome, aba)) in INDICADORES.iter().enumerate().rev() {
+        if usos & bit == 0 {
+            continue;
+        }
+        let modo = ModoIndicador::ler(chave);
+        let nome = tr(nome);
+        let (valor, referencia) = match aba {
+            MonitorTab::Cpu => (pct(st.cpu), "100\u{a0}%"),
+            MonitorTab::Gpu => (pct(st.gpu), "100\u{a0}%"),
+            MonitorTab::Memory => (pct(st.ram), "100\u{a0}%"),
+            MonitorTab::Disk => (pct(st.disk), "100\u{a0}%"),
+            MonitorTab::Energy => (
+                st.energia.map_or_else(|| "—".into(), |energia| {
+                    let valor = format!("≈{energia:.1} pts");
+                    if idioma::decimal_comma() { valor.replace('.', ",") } else { valor }
+                }),
+                "≈999.9 pts",
+            ),
+            MonitorTab::Network => (
+                st.rede.as_ref().map_or_else(|| "—".into(), |rede| {
+                    format!("{}  {}", taxa_rede(Some(rede.download), "↓"), taxa_rede(Some(rede.upload), "↑"))
+                }),
+                "↓ 999 MB/s  ↑ 999 MB/s",
+            ),
+        };
+        let texto = if modo.mostra_valor() { format!("{nome} {valor}") } else { nome.clone() };
+        let referencia = if modo.mostra_valor() { format!("{nome} {referencia}") } else { nome.clone() };
+        // Em espaço estreito o ícone identifica a métrica, mantendo os valores e a curva escolhidos.
+        let curto = if modo.mostra_valor() { valor } else { String::new() };
+        indicadores.push((i, aba, modo, texto, referencia, curto));
+    }
+    let limite = lim_d.max(left_end + 8.0);
+    let largura_texto = |texto: &str| ui::text_width(&tf_n, texto).ceil();
+    let largura_total = |compacto: bool, curva: f32, moldura: f32| -> f32 {
+        indicadores.iter().map(|(_, _, modo, texto, referencia, curto)| {
+            let largura = if compacto { largura_texto(curto) } else { largura_texto(texto).max(largura_texto(referencia)) };
+            moldura + largura + if modo.mostra_curva() { curva + 5.0 } else { 0.0 }
+        }).sum()
+    };
+    let ideal = (false, 30.0, 30.0);
+    let compacto = (true, 12.0, 22.0);
+    let disponivel_total = (r - limite).max(0.0);
+    let minimo = largura_total(compacto.0, compacto.1, compacto.2);
+    let sobra = (disponivel_total - minimo).max(0.0);
+    let reserva_bandeja = if vis_tray.is_empty() { 0.0 } else {
+        ((vis_tray.len().min(3) as f32 * (17.0 + 2.0 * padd)) + 42.0).min(sobra)
+    };
+    let disponivel = disponivel_total - reserva_bandeja;
+    let (abreviado, largura_curva, moldura) = [
+        ideal, (false, 20.0, 25.0), (false, 12.0, 22.0), (true, 20.0, 25.0), compacto,
+    ].into_iter().find(|&(abreviado, curva, moldura)| largura_total(abreviado, curva, moldura) <= disponivel)
+        .unwrap_or(compacto);
+    let mut tem_indicador = false;
+    for (i, aba, modo, texto, referencia, curto) in indicadores {
+        let (texto, largura_texto) = if abreviado {
+            (curto.as_str(), largura_texto(&curto))
+        } else {
+            (texto.as_str(), largura_texto(&texto).max(largura_texto(&referencia)))
+        };
+        let largura = moldura + largura_texto + if modo.mostra_curva() { largura_curva + 5.0 } else { 0.0 };
+        let esquerda = r - largura;
+        if esquerda < limite {
+            continue;
+        }
+        add(rf(esquerda, 0.0, r, hh), Kind::Stats(aba), 0);
+        let cor = fg_or_lit();
+        if tem_indicador {
+            br.SetColor(&col(cor.r, cor.g, cor.b, 0.30));
+            rt.DrawLine(pt(r, cy - 5.5), pt(r, cy + 5.5), &br, 0.7, None);
+        }
+        br.SetColor(&cor);
+        desenha_icone_uso(rt, &br, aba, esquerda + moldura / 2.0 - 1.0, cy);
+        let texto_x = esquerda + moldura - 5.0;
+        if !texto.is_empty() {
+            txt(rt, texto, &tf_n, rf(texto_x, cy - hh / 2.0, texto_x + largura_texto + 1.0, cy + hh / 2.0), &br);
+        }
+        if modo.mostra_curva() {
+            let curva_x = texto_x + largura_texto + 5.0;
+            let historico = &st.historico_uso[i];
+            if historico.iter().any(Option::is_some) {
+                br.SetColor(&if dark || lit_now.get() { col(0.35, 0.68, 1.0, 1.0) } else { col(0.05, 0.42, 0.97, 1.0) });
+                desenha_curva_uso(rt, &br, historico, aba, rf(curva_x, cy - 5.0, curva_x + largura_curva, cy + 4.0));
+            } else if modo == ModoIndicador::Curva {
+                txt(rt, "—", &tf_n, rf(curva_x, cy - hh / 2.0, curva_x + largura_curva, cy + hh / 2.0), &br);
             }
         }
+        tem_indicador = true;
+        r = esquerda;
     }
     let mut name = s().desktop_name.clone();
     let name_width = (r - lim_d.max(left_end + 8.0) - 2.0 * padd).clamp(0.0, 144.0).floor();
@@ -1919,8 +2133,6 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         txt(rt, &name, &tf_n, bx, &br);
     }
     let px = (17.0 * sc).round() as u32;
-    let icons = tray::icons();
-    let vis_tray = crate::barraicones::ordered_visible(&icons); // PR #358: a ordem do Ctrl + arrastar
     for &i in vis_tray.iter().rev() {
         let t = icons[i].clone();
         if r - 37.0 < if lim_d > 0.0 { lim_d + 34.0 } else { left_end + 60.0 } {
@@ -1928,44 +2140,75 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             break;
         }
         let bx = slot(17.0, Kind::Tray, i as i32, &mut r);
-        if i as i32 == DRAG.get().0 {
-            // PR #358: o ícone sendo arrastado (Ctrl + arrastar) ganha um fundo
-            let (dcx, dcy, dsz) = ((bx.left + bx.right) * 0.5, hh * 0.5, (hh - 6.0).min(22.0));
-            let antes = br.GetColor();
-            br.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.24) } else { col(0.0, 0.0, 0.0, 0.16) });
-            rt.FillRoundedRectangle(&comum::rr(rf(dcx - dsz * 0.5, dcy - dsz * 0.5, dcx + dsz * 0.5, dcy + dsz * 0.5), 5.0, 5.0), &br);
-            br.SetColor(&antes);
-        }
+        bs().tray_ids.insert(i, TrayIdentity::of(&t));
         // PR #358: o ícone mínimo embutido, o escolhido pela pessoa ou o original (com o filtro cinza, se ligado)
         let mono = crate::barraicones::resolve(&t, px, dark, false);
         if let Some(bmp) = ui::bitmap(rt, px, px, &mono) {
             // no pixel inteiro (1:1 com o bitmap)
             let (cxp, cyp) = ((bx.left + bx.right) / 2.0 * sc, hh / 2.0 * sc);
             let (l0, t0) = ((cxp - px as f32 / 2.0).round() / sc, (cyp - px as f32 / 2.0).round() / sc);
-            rt.DrawBitmap(&bmp, Some(&rf(l0, t0, l0 + px as f32 / sc, t0 + px as f32 / sc)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+            let arrastando = TRAY_PRESS.get().as_ref().is_some_and(|p| p.dragging && p.icon == TrayIdentity::of(&t));
+            rt.DrawBitmap(&bmp, Some(&rf(l0, t0, l0 + px as f32 / sc, t0 + px as f32 / sc)), if arrastando { 0.32 } else { 1.0 }, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
         }
     }
-    let mut any_hidden = icons.iter().any(|t| !t.hidden && !t.icon.0.is_null() && !is_shown(t) && !tray::is_privacy(t));
-    if liquid::golden() && (s().overflow || any_hidden) {
+    let any_hidden = icons.iter().any(|t| !t.hidden && !t.icon.0.is_null() && !is_shown(t) && !tray::is_privacy(t));
+    let arrastando = TRAY_PRESS.get().as_ref().is_some_and(|p| p.dragging && !p.control);
+    let tem_bandeja = bs().hits.iter().any(|h| h.kind == Kind::Tray);
+    let golden = liquid::golden();
+    let largura_gaveta = if golden { 14.0 } else { 8.0 };
+    let mostra_gaveta = arrastando || if golden { s().overflow || any_hidden } else { any_hidden && shell::setting("barra_seta", "0") == "1" };
+    let destacar_gaveta = |bx: RectF| {
+        if arrastando && bx.left >= 0.0 {
+            br.SetColor(&col(0.12, 0.50, 1.0, 0.20));
+            rt.FillRoundedRectangle(&comum::rr(rf(bx.left - 4.0, 3.0, bx.right + 4.0, hh - 3.0), 5.0, 5.0), &br);
+            br.SetColor(&fg_or_lit());
+        }
+    };
+    if mostra_gaveta && golden {
         // macOS 27: quando os ícones não cabem, uma seta dupla » mostra os escondidos
         let bx = slot(14.0, Kind::More, 0, &mut r);
+        destacar_gaveta(bx);
         let (cx, cy) = ((bx.left + bx.right) / 2.0, hh / 2.0);
         for k in 0..2 {
             let ox = cx - 3.5 + k as f32 * 5.5;
             rt.DrawLine(pt(ox - 2.2, cy - 4.5), pt(ox + 2.2, cy), &br, 1.5, None);
             rt.DrawLine(pt(ox + 2.2, cy), pt(ox - 2.2, cy + 4.5), &br, 1.5, None);
         }
-        any_hidden = false;
-    }
-    s().overflow = false;
-    // setinha dos ícones guardados: não existe no Mac, desligada por padrão (barra_seta=1 liga)
-    if any_hidden && shell::setting("barra_seta", "0") == "1" {
+    } else if mostra_gaveta {
         let bx = slot(8.0, Kind::More, 0, &mut r);
+        destacar_gaveta(bx);
         if !sym("chevron.left", bx, 12.0) {
             let (cx, cy) = ((bx.left + bx.right) / 2.0, hh / 2.0);
             rt.DrawLine(pt(cx + 2.0, cy - 5.0), pt(cx - 2.5, cy), &br, 1.6, None);
             rt.DrawLine(pt(cx - 2.5, cy), pt(cx + 2.0, cy + 5.0), &br, 1.6, None);
         }
+    } else if tem_bandeja && r - largura_gaveta - 2.0 * padd >= lim_d {
+        // A gaveta vazia aparece durante o arrasto sem mover os demais itens.
+        r -= largura_gaveta + 2.0 * padd;
+    }
+    s().overflow = false;
+    let azul = col(0.12, 0.50, 1.0, 1.0);
+    match *TRAY_DROP.get() {
+        Some(TrayDrop::Insert { bar: alvo, icon, before }) if alvo == bar => {
+            let b = bs();
+            if let Some(h) = b.hits.iter().find(|h| h.kind == Kind::Tray && b.tray_ids.get(&(h.index as usize)) == Some(&icon)) {
+                let marca = if before { h.r.left + 1.0 } else { h.r.right - 1.0 };
+                br.SetColor(&azul);
+                rt.DrawLine(pt(marca, 4.0), pt(marca, hh - 4.0), &br, 2.0, None);
+            }
+        }
+        Some(TrayDrop::Hide { bar: alvo, button }) if alvo == bar => {
+            if let Some(h) = bs().hits.iter().find(|h| h.kind == button) {
+                br.SetColor(&azul);
+                let contorno = rf(h.r.left + 2.0, 3.0, h.r.right - 2.0, hh - 3.0);
+                rt.DrawRoundedRectangle(&comum::rr(contorno, 5.0, 5.0), &br, 1.5, None);
+            }
+        }
+        Some(TrayDrop::Pin(alvo)) if alvo == bar => {
+            br.SetColor(&azul);
+            rt.DrawLine(pt(r - 8.0, hh - 2.0), pt(r + 8.0, hh - 2.0), &br, 2.0, None);
+        }
+        _ => {}
     }
     // menus do app (entre o nome e os ícones)
     for (i, t) in s().titles.clone().iter().enumerate() {
@@ -2389,27 +2632,399 @@ fn tray_menu_item(t: &TrayIcon, id: i32) -> Item {
 }
 
 fn tray_current_row(original: &TrayIcon, icons: &[TrayIcon]) -> Option<usize> {
-    icons.iter().position(|t| t.hwnd == original.hwnd && t.uid == original.uid && t.guid == original.guid && tray_available(t))
+    TrayIdentity::of(original).index(icons)
 }
 
-fn over_menu_bar(p: POINT) -> bool {
-    std::iter::once(s().bar).chain(s().extras.clone()).any(|bar| unsafe {
+#[derive(Clone, Copy, PartialEq)]
+struct TrayIdentity {
+    hwnd: HWND,
+    uid: u32,
+    guid: GUID,
+}
+
+impl TrayIdentity {
+    fn of(icon: &TrayIcon) -> Self {
+        Self { hwnd: icon.hwnd, uid: icon.uid, guid: icon.guid }
+    }
+
+    fn index(self, icons: &[TrayIcon]) -> Option<usize> {
+        icons.iter().position(|t| Self::of(t) == self && tray_available(t))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TrayDrop {
+    Insert { bar: HWND, icon: TrayIdentity, before: bool },
+    Pin(HWND),
+    Hide { bar: HWND, button: Kind },
+    Drawer,
+}
+
+struct TrayPress {
+    bar: HWND,
+    icon: TrayIdentity,
+    start: POINT,
+    dragging: bool,
+    control: bool,
+}
+
+static TRAY_PRESS: Global<Option<TrayPress>> = Global::new(None);
+static TRAY_DROP: Global<Option<TrayDrop>> = Global::new(None);
+static DRAWER_ROWS: Global<Vec<TrayIcon>> = Global::new(Vec::new());
+static TRAY_GHOST: Global<Option<ui::Surface>> = Global::new(None);
+static TRAY_GHOST_IMAGE: Global<Option<(u32, HICON, bool, bool)>> = Global::new(None);
+const TIMER_TRAY_DRAG: usize = 3;
+
+fn tray_bar_point(bar: HWND, p: POINT) -> Option<Ponto> {
+    unsafe {
         let mut r = RECT::default();
-        IsWindowVisible(bar).as_bool() && GetWindowRect(bar, &mut r).is_ok() && PtInRect(&r, p).as_bool()
+        if !IsWindowVisible(bar).as_bool() || GetWindowRect(bar, &mut r).is_err() || !PtInRect(&r, p).as_bool() {
+            return None;
+        }
+        let x = p.x - r.left;
+        if bar == s().bar && x >= s().vao_e && x < s().vao_d {
+            return None;
+        }
+        let sc = ui::scale(bar);
+        Some(pt(x as f32 / sc, (p.y - r.top) as f32 / sc))
+    }
+}
+
+fn tray_hit(h: &Hit, p: Ponto) -> bool {
+    p.x >= h.r.left && p.x < h.r.right && p.y >= h.r.top && p.y < h.r.bottom
+}
+
+fn tray_bar_press(bar: HWND, p: POINT) -> bool {
+    tray_bar_point(bar, p).is_some_and(|p| {
+        s().state.get(&(bar.0 as isize)).is_some_and(|b| b.hits.iter().any(|h| h.kind == Kind::Tray && tray_hit(h, p)))
     })
+}
+
+fn tray_drop_at(p: POINT, from_drawer: bool, control: bool) -> Option<TrayDrop> {
+    if !from_drawer && !control && ctxmenu::draggable_panel_rect().is_some_and(|r| unsafe { PtInRect(&r, p).as_bool() }) {
+        return Some(TrayDrop::Drawer);
+    }
+    for bar in std::iter::once(s().bar).chain(s().extras.clone()) {
+        let Some(p) = tray_bar_point(bar, p) else { continue };
+        let b = s().state.get(&(bar.0 as isize))?;
+        let hit = b.hits.iter().find(|h| tray_hit(h, p));
+        return match hit.map(|h| h.kind) {
+            Some(Kind::Tray) => {
+                let h = hit.unwrap();
+                let icon = *b.tray_ids.get(&(h.index as usize))?;
+                Some(TrayDrop::Insert { bar, icon, before: p.x < (h.r.left + h.r.right) / 2.0 })
+            }
+            Some(button @ (Kind::More | Kind::Cc)) if !from_drawer && !control => Some(TrayDrop::Hide { bar, button }),
+            Some(Kind::More | Kind::Cc) => None,
+            _ if from_drawer => Some(TrayDrop::Pin(bar)),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn tray_move_order(ordem: &mut Vec<usize>, origem: usize, alvo: usize, antes: bool) -> bool {
+    if origem == alvo {
+        return false;
+    }
+    let Some(origem_pos) = ordem.iter().position(|&i| i == origem) else { return false };
+    let Some(alvo_pos) = ordem.iter().position(|&i| i == alvo) else { return false };
+    let pos = alvo_pos + usize::from(!antes) - usize::from(origem_pos < alvo_pos);
+    if pos == origem_pos {
+        return false;
+    }
+    ordem.remove(origem_pos);
+    ordem.insert(pos, origem);
+    true
+}
+
+#[cfg(test)]
+mod tests_tray_drag {
+    use super::*;
+
+    #[test]
+    fn ordem_insere_dos_dois_lados_e_ignora_o_mesmo_icone() {
+        let mut ordem = vec![0, 1, 2, 3];
+        assert!(tray_move_order(&mut ordem, 3, 1, true));
+        assert_eq!(ordem, [0, 3, 1, 2]);
+        assert!(tray_move_order(&mut ordem, 0, 2, false));
+        assert_eq!(ordem, [3, 1, 2, 0]);
+        assert!(!tray_move_order(&mut ordem, 1, 1, true));
+        assert!(!tray_move_order(&mut ordem, 2, 0, true));
+    }
+
+    #[test]
+    #[ignore = "fixture isolada cria janelas Win32 fora da área de trabalho"]
+    fn bandeja_soltar_move_fixa_e_oculta_em_duas_barras() {
+        shell::set_foto();
+        shell::settings_foto(&[("barra_icones", ""), ("barra_icones_todos", "1"), ("barra_icones_ocultos", ""), ("barra_icones_ordem", "")]);
+        unsafe {
+            let criar = |x| CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!(""),
+                WS_POPUP | WS_VISIBLE, x, -800, 360, 48, None, None, None, None,
+            ).unwrap();
+            let esquerda = criar(-1800);
+            let direita = criar(-1200);
+            let handle = LoadIconW(None, IDI_APPLICATION).unwrap();
+            let icons: Vec<_> = (0..3).map(|i| TrayIcon {
+                hwnd: esquerda, uid: i, guid: GUID::from_u128(10 + i as u128),
+                icon: handle, tip: format!("Fixture {i}"), ..Default::default()
+            }).collect();
+            s().bar = esquerda;
+            s().extras = vec![direita];
+            for bar in [esquerda, direita] {
+                let mut b = BarState::default();
+                b.hits.push(Hit { kind: Kind::Tray, index: 0, r: rf(72.0, 0.0, 112.0, 24.0) });
+                b.tray_ids.insert(0, TrayIdentity::of(&icons[0]));
+                b.hits.push(Hit { kind: Kind::More, index: 0, r: rf(33.0, 0.0, 70.0, 24.0) });
+                s().state.insert(bar.0 as isize, b);
+            }
+            let pt_barra = |bar, x: f32, y: f32| {
+                let dpi = ui::scale(bar);
+                let mut r = RECT::default();
+                GetWindowRect(bar, &mut r).unwrap();
+                POINT { x: r.left + (x * dpi).round() as i32, y: r.top + (y * dpi).round() as i32 }
+            };
+            let gaveta = pt_barra(esquerda, 45.0, 10.0);
+            assert!(tray_drop_at(gaveta, false, true).is_none());
+            let ocultar = tray_drop_at(gaveta, false, false).unwrap();
+            assert!(matches!(ocultar, TrayDrop::Hide { bar, button: Kind::More } if bar == esquerda));
+            tray_apply_drop(&icons, 1, ocultar, false);
+            assert!(!is_shown(&icons[1]));
+            assert!(tray_drop_at(pt_barra(direita, 80.0, 60.0), true, false).is_none());
+            let inserir = tray_drop_at(pt_barra(direita, 80.0, 10.0), true, false).unwrap();
+            assert!(matches!(inserir, TrayDrop::Insert { bar, before: true, .. } if bar == direita));
+            tray_apply_drop(&icons, 1, inserir, true);
+            assert!(is_shown(&icons[1]));
+            assert_eq!(crate::barraicones::ordered_visible(&icons), [1, 0, 2]);
+            let mover = tray_drop_at(pt_barra(direita, 104.0, 10.0), false, false).unwrap();
+            tray_apply_drop(&icons, 1, mover, false);
+            assert_eq!(crate::barraicones::ordered_visible(&icons), [0, 1, 2]);
+            assert!(ui::init());
+            tray_show_ghost(&icons[1], gaveta, true);
+            let ghost = TRAY_GHOST.get().as_ref().unwrap().hwnd;
+            assert!(IsWindowVisible(ghost).as_bool());
+            assert_ne!(GetWindowLongW(ghost, GWL_EXSTYLE) & WS_EX_TRANSPARENT.0 as i32, 0);
+            let mut origem = RECT::default();
+            GetWindowRect(ghost, &mut origem).unwrap();
+            let deslocado = POINT { x: gaveta.x + 35, y: gaveta.y + 22 };
+            tray_show_ghost(&icons[1], deslocado, true);
+            let mut destino = RECT::default();
+            GetWindowRect(ghost, &mut destino).unwrap();
+            assert_eq!(destino.left - origem.left, 35);
+            assert_eq!(destino.top - origem.top, 22);
+            let _ = ShowWindow(ghost, SW_HIDE);
+            assert!(!IsWindowVisible(ghost).as_bool());
+            ui::free(&mut TRAY_GHOST.get().take().unwrap());
+            DestroyWindow(ghost).unwrap();
+            s().state.clear();
+            s().extras.clear();
+            s().bar = HWND::default();
+            DestroyWindow(direita).unwrap();
+            DestroyWindow(esquerda).unwrap();
+        }
+    }
+}
+
+fn tray_apply_drop(icons: &[TrayIcon], index: usize, target: TrayDrop, from_drawer: bool) {
+    let icon = &icons[index];
+    match target {
+        TrayDrop::Drawer | TrayDrop::Hide { .. } => {
+            set_shown(icon, false);
+            if ctxmenu::draggable_panel_rect().is_some() {
+                ctxmenu::close();
+            }
+        }
+        TrayDrop::Pin(_) => {
+            if !is_shown(icon) {
+                set_shown(icon, true);
+            }
+        }
+        TrayDrop::Insert { icon: destino, before, .. } => {
+            let Some(alvo) = destino.index(icons) else { return };
+            if from_drawer && !is_shown(icon) {
+                set_shown(icon, true);
+            }
+            let mut ordem = crate::barraicones::ordered_visible(icons);
+            if tray_move_order(&mut ordem, index, alvo, before) {
+                crate::barraicones::save_order(icons, &ordem);
+            }
+        }
+    }
+}
+
+unsafe fn tray_show_ghost(icon: &TrayIcon, p: POINT, valid: bool) {
+    let ghost = TRAY_GHOST.get();
+    if ghost.is_none() {
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            w!("STATIC"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, shell::inst(), None,
+        ) else { return };
+        apps::ours().push(hwnd);
+        *ghost = Some(ui::Surface { hwnd, ..Default::default() });
+    }
+    let ghost = ghost.as_mut().unwrap();
+    let monitor = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+    let (mut dpi_x, mut dpi_y) = (96, 96);
+    let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+    let sc = dpi_x as f32 / 96.0;
+    let tam = (30.0 * sc).round() as i32;
+    let dark = ui::dark();
+    let pos = POINT { x: p.x + (9.0 * sc).round() as i32, y: p.y + (7.0 * sc).round() as i32 };
+    let imagem = (dpi_x, icon.icon, dark, valid);
+    if *TRAY_GHOST_IMAGE.get() == Some(imagem) {
+        let _ = SetWindowPos(ghost.hwnd, HWND_TOPMOST, pos.x, pos.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        return;
+    }
+    if let Some(rt) = ui::begin(ghost, tam, tam, sc) {
+        let cor = if valid { col(0.10, 0.41, 0.81, 0.94) }
+            else if dark { col(0.20, 0.20, 0.23, 0.92) }
+            else { col(0.95, 0.95, 0.97, 0.92) };
+        if let Ok(brush) = rt.CreateSolidColorBrush(&cor, None) {
+            rt.FillRoundedRectangle(&comum::rr(rf(0.5, 0.5, 29.5, 29.5), 7.0, 7.0), &brush);
+        }
+        let px = (18.0 * sc).round() as u32;
+        let pixels = crate::barraicones::resolve(icon, px, dark || valid, false);
+        if let Some(bmp) = ui::bitmap(&rt, px, px, &pixels) {
+            rt.DrawBitmap(&bmp, Some(&rf(6.0, 6.0, 24.0, 24.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        }
+        ui::end(ghost, true, pos);
+        *TRAY_GHOST_IMAGE.get() = Some(imagem);
+        if !IsWindowVisible(ghost.hwnd).as_bool() {
+            let _ = SetWindowPos(ghost.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    }
+}
+
+fn tray_update_drag(icon: &TrayIcon, p: POINT, from_drawer: bool, control: bool) {
+    let alvo = tray_drop_at(p, from_drawer, control);
+    if *TRAY_DROP.get() != alvo {
+        *TRAY_DROP.get() = alvo;
+        ctxmenu::highlight_draggable_panel(alvo == Some(TrayDrop::Drawer));
+        render_all();
+    }
+    unsafe {
+        tray_show_ghost(icon, p, alvo.is_some());
+        SetCursor(LoadCursorW(None, if alvo.is_some() { IDC_SIZEALL } else { IDC_NO }).unwrap_or_default());
+    }
+}
+
+fn tray_clear_drag() {
+    if let Some(ghost) = TRAY_GHOST.get() {
+        unsafe { let _ = ShowWindow(ghost.hwnd, SW_HIDE); }
+    }
+    TRAY_GHOST_IMAGE.get().take();
+    TRAY_DROP.get().take();
+    ctxmenu::highlight_draggable_panel(false);
+    render_all();
+}
+
+fn tray_drawer_move(id: i32, p: POINT) {
+    if let Some(original) = DRAWER_ROWS.get().get((id - 1) as usize).cloned() {
+        let icons = tray::icons();
+        if let Some(i) = tray_current_row(&original, &icons) {
+            tray_update_drag(&icons[i], p, true, false);
+        }
+    }
+}
+
+unsafe fn tray_press_start(bar: HWND, p: Ponto) -> bool {
+    let b = bs();
+    let Some(hit) = b.hits.iter().find(|h| h.kind == Kind::Tray && tray_hit(h, p)) else { return false };
+    let Some(&icon) = b.tray_ids.get(&(hit.index as usize)) else { return false };
+    let mut start = POINT::default();
+    let _ = GetCursorPos(&mut start);
+    *TRAY_PRESS.get() = Some(TrayPress { bar, icon, start, dragging: false, control: GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 });
+    SetCapture(bar);
+    SetTimer(bar, TIMER_TRAY_DRAG, 30, None);
+    true
+}
+
+unsafe fn tray_press_move(bar: HWND, p: POINT) {
+    let Some(press) = TRAY_PRESS.get().as_mut().filter(|press| press.bar == bar) else { return };
+    let dpi = GetDpiForWindow(bar).max(96);
+    let novo = !press.dragging && (
+        (p.x - press.start.x).abs() >= GetSystemMetricsForDpi(SM_CXDRAG, dpi).max(1)
+        || (p.y - press.start.y).abs() >= GetSystemMetricsForDpi(SM_CYDRAG, dpi).max(1)
+    );
+    if novo {
+        press.dragging = true;
+    }
+    if press.dragging {
+        let icon = press.icon;
+        let control = press.control;
+        if novo {
+            render_all();
+        }
+        let icons = tray::icons();
+        if let Some(i) = icon.index(&icons) {
+            tray_update_drag(&icons[i], p, false, control);
+        } else {
+            tray_press_finish(bar, None);
+        }
+    }
+}
+
+unsafe fn tray_press_finish(bar: HWND, soltar: Option<POINT>) {
+    let press = TRAY_PRESS.get();
+    if !press.as_ref().is_some_and(|press| press.bar == bar) {
+        return;
+    }
+    let press = press.take().unwrap();
+    let _ = KillTimer(bar, TIMER_TRAY_DRAG);
+    if GetCapture() == bar {
+        let _ = ReleaseCapture();
+    }
+    if press.dragging {
+        tray_clear_drag();
+    }
+    let Some(p) = soltar else { return };
+    let icons = tray::icons();
+    let Some(i) = press.icon.index(&icons) else { return };
+    if press.dragging {
+        if let Some(alvo) = tray_drop_at(p, false, press.control) {
+            tray_apply_drop(&icons, i, alvo, false);
+            render_all();
+        }
+    } else if !press.control {
+        let Some(local) = tray_bar_point(bar, p) else { return };
+        let mesmo = s().state.get(&(bar.0 as isize)).is_some_and(|b| {
+            b.hits.iter().any(|h| h.kind == Kind::Tray && b.tray_ids.get(&(h.index as usize)) == Some(&press.icon) && tray_hit(h, local))
+        });
+        if mesmo {
+            if ctxmenu::draggable_panel_rect().is_some() {
+                ctxmenu::close();
+            }
+            let keep = s().cur;
+            s().cur = bar;
+            click(local, false);
+            s().cur = keep;
+        }
+    }
 }
 
 fn open_tray_drawer(hit: i32) {
     use ctxmenu::PointerSelection::{Activate, Context, Drop};
-    let displayed: Vec<i32> = bs().hits.iter().filter(|h| h.kind == Kind::Tray).map(|h| h.index).collect();
-    let rows: Vec<TrayIcon> = tray::icons().into_iter().enumerate()
-        .filter(|(i, t)| !displayed.contains(&(*i as i32)) && tray_available(t))
-        .map(|(_, t)| t).collect();
+    let b = bs();
+    let displayed: Vec<_> = b.hits.iter().filter(|h| h.kind == Kind::Tray)
+        .filter_map(|h| b.tray_ids.get(&(h.index as usize)).copied()).collect();
+    let rows: Vec<TrayIcon> = tray::icons().into_iter()
+        .filter(|t| !displayed.contains(&TrayIdentity::of(t)) && tray_available(t)).collect();
     if rows.is_empty() {
         return;
     }
     let items: Vec<_> = rows.iter().enumerate().map(|(i, t)| tray_menu_item(t, i as i32 + 1)).collect();
-    let Some(selection) = with_menu_at(hit, |owner, p| ctxmenu::show_draggable_items(owner, p, &items)) else { return };
+    *DRAWER_ROWS.get() = rows.clone();
+    let selection = with_menu_at(hit, |owner, p| ctxmenu::show_draggable_items(
+        owner, p, &items, ctxmenu::DrawerDrag { moved: tray_drawer_move, keep_open_on_press: tray_bar_press },
+    ));
+    DRAWER_ROWS.get().clear();
+    let press_bar = TRAY_PRESS.get().as_ref().map(|press| press.bar);
+    if let Some(bar) = press_bar {
+        unsafe { tray_press_finish(bar, None); }
+    }
+    tray_clear_drag();
+    let Some(selection) = selection else { return };
     let id = match selection {
         Activate(id, _) | Context(id, _) | Drop(id, _) => id,
     };
@@ -2418,11 +3033,12 @@ fn open_tray_drawer(hit: i32) {
     match selection {
         Activate(_, p) => tray::click(index, WM_LBUTTONUP, p),
         Context(_, p) => tray::click(index, WM_RBUTTONUP, p),
-        Drop(_, p) if over_menu_bar(p) && !is_pinned(&icons[index]) => {
-            set_shown(&icons[index], true);
-            render_all();
+        Drop(_, p) => {
+            if let Some(alvo) = tray_drop_at(p, true, false) {
+                tray_apply_drop(&icons, index, alvo, true);
+                render_all();
+            }
         }
-        Drop(_, _) => {}
     }
 }
 fn gravacao_ativa() -> bool {
@@ -2458,7 +3074,36 @@ pub fn capture_presentation() -> bool {
     recording_status().0 & 5 == 5
 }
 
+#[path = "capture_popup.rs"]
+mod capture_popup;
+
 fn menu_captura(hit: i32) {
+    static VIDEO: Global<bool> = Global::new(false);
+    if !gravacao_ativa() {
+        let bar = cur();
+        let scale = ui::scale(bar);
+        let item = bs().hits[hit as usize].r;
+        let above = bar == s().bar && embaixo();
+        let mut rect = RECT::default();
+        unsafe { let _ = GetWindowRect(bar, &mut rect); }
+        let anchor = POINT {
+            x: rect.left + ((item.left + item.right) * scale / 2.0).round() as i32,
+            y: if above { rect.top } else { rect.bottom },
+        };
+        let op = with_menu_at(hit, |owner, _| {
+            // The common menu marks its next opening as upward when the bar is at the bottom.
+            if above { ctxmenu::clear_above_next(); }
+            capture_popup::show(owner, anchor, scale, above, VIDEO.get())
+        });
+        if op != -1 {
+            executar_captura(op);
+            return;
+        }
+    }
+    menu_captura_avancada(hit);
+}
+
+fn menu_captura_avancada(hit: i32) {
     let gravando = gravacao_ativa();
     let pasta = |nome, id, padrao| {
         it(&tr(nome), 0).sub(vec![
@@ -2484,6 +3129,7 @@ fn menu_captura(hit: i32) {
         it(&tr("Capturar uma região"), 3),
         sep(),
         it(&tr("Gravar a tela inteira"), 4).disabled(gravando),
+        it(&tr("Gravar uma janela"), 14).disabled(gravando),
         it(&tr("Gravar uma região"), 5).disabled(gravando),
         sep(),
         it(&tr("Controles de captura…"), 37).disabled(gravando),
@@ -2503,7 +3149,10 @@ fn menu_captura(hit: i32) {
         pasta("Pasta das capturas de imagem", 10, capture_destination::png_destination().0 == 3),
         pasta("Pasta das gravações de vídeo", 20, shell::setting(capture_destination::VIDEO_FOLDER_SETTING, "").is_empty()),
     ]);
-    let op = show_at(hit, &itens);
+    executar_captura(show_at(hit, &itens));
+}
+
+fn executar_captura(op: i32) {
     let comando = match op {
         1 => "--tela --pasta-capturas",
         2 => "--janela --pasta-capturas",
@@ -2515,6 +3164,7 @@ fn menu_captura(hit: i32) {
         8 => "--raccourcis",
         9 => "--retomar-gravacao",
         13 => "--pause-gravacao",
+        14 => "--gravar-janela",
         30 => "--scroll-vertical",
         31 => "--scroll-horizontal",
         32 => "--extract-text",
@@ -2653,7 +3303,12 @@ fn click(p: Ponto, right: bool) {
                 }
             }
         },
-        Kind::Tray => tray::click(h.index as usize, if right { WM_RBUTTONUP } else { WM_LBUTTONUP }, spt),
+        Kind::Tray => {
+            let icons = tray::icons();
+            if let Some(i) = bs().tray_ids.get(&(h.index as usize)).and_then(|id| id.index(&icons)) {
+                tray::click(i, if right { WM_RBUTTONUP } else { WM_LBUTTONUP }, spt);
+            }
+        }
         Kind::More if !right => open_tray_drawer(hit),
         Kind::Cc | Kind::More if right => {
             // lista dos ícones guardados: abrir, menu do app, mostrar na barra (botão direito da Central também)
@@ -2721,7 +3376,24 @@ fn click(p: Ponto, right: bool) {
         Kind::Spot => spotlight::toggle(),
         Kind::Siri => siri::abrir(false),
         Kind::Capture => menu_captura(hit),
-        Kind::Stats(aba) => shell::open_monitor_tab(aba),
+        Kind::Stats(aba) => {
+            if !right {
+                shell::open_monitor_tab(aba);
+            } else if let Some((_, chave, _, _)) = INDICADORES.iter().find(|(_, _, _, tab)| *tab == aba) {
+                let modo = ModoIndicador::ler(chave);
+                let itens: Vec<_> = ModoIndicador::OPCOES.iter().enumerate()
+                    .map(|(i, (opcao, _, rotulo))| it(&tr(rotulo), i as i32 + 1).checked(modo == *opcao))
+                    .collect();
+                let escolhido = show_at(hit, &itens);
+                s().closed_hit = -1;
+                if escolhido > 0 {
+                    if let Some((_, valor, _)) = ModoIndicador::OPCOES.get(escolhido as usize - 1) {
+                        shell::set_setting(&format!("{chave}_modo"), valor);
+                        render_if_changed();
+                    }
+                }
+            }
+        }
         Kind::Net => {
             let st = s().st.clone();
             let ssid = if st.ssid.is_empty() { tr("Conectado") } else { st.ssid };
@@ -2831,7 +3503,6 @@ fn click(p: Ponto, right: bool) {
 }
 /// desenha todas as barras (a principal por último)
 /// PR #358: o ícone da bandeja sendo arrastado com Ctrl (índice, barra); -1 = nenhum
-static DRAG: Global<(i32, isize)> = Global::new((-1, 0));
 pub fn render_all() {
     let keep = s().cur;
     for b in s().extras.clone() {
@@ -2862,7 +3533,7 @@ fn render_if_changed() {
     for t in tray::icons() {
         sig += &format!("|{}{}{}", t.icon.0 as isize, t.hidden as i32, is_shown(&t) as i32);
     }
-    sig += &format!("|{}|{}", crate::barraicones::assinatura(), DRAG.get().0);
+    sig += &format!("|{}", crate::barraicones::assinatura());
     let mut rc = RECT::default();
     unsafe {
         let _ = GetClientRect(s().bar, &mut rc);
@@ -2876,6 +3547,26 @@ fn render_if_changed() {
     }
     sig += &format!("|{}-{}", s().vao_e, s().vao_d);
     sig += &format!("|{}:{}", s().desktop_number, s().desktop_name);
+    let usos = USO_QUER.load(Ordering::Relaxed);
+    sig += &format!("|{usos}");
+    for (i, (bit, chave, _, _)) in INDICADORES.iter().enumerate() {
+        if usos & bit != 0 {
+            let modo = ModoIndicador::ler(chave);
+            let historico = &st.historico_uso[i];
+            sig += &format!("|{}", modo as u8);
+            if modo.mostra_curva() {
+                sig += &format!("{historico:?}");
+            }
+            // Rede pode ter o mesmo total e taxas diferentes de download e upload.
+            if modo.mostra_valor() {
+                if *bit == USO_REDE {
+                    sig += &format!("{:?}", st.rede);
+                } else {
+                    sig += &format!("{:?}", historico.last());
+                }
+            }
+        }
+    }
     if sig == s().last_sig {
         return;
     }
@@ -3064,27 +3755,45 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             let keep = s().cur;
             s().cur = h; // os menus abrem embaixo da barra clicada (no monitor dela)
             let p = lp_dip(h, l);
-            if m == WM_LBUTTONDOWN && GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 {
-                // PR #358: Ctrl + arrastar muda a ordem dos ícones da bandeja
-                let hits = s().state.get(&(h.0 as isize)).map(|b| b.hits.clone()).unwrap_or_default();
-                if let Some(t) = hits.iter().find(|t| t.kind == Kind::Tray && p.x >= t.r.left && p.x < t.r.right && p.y >= t.r.top && p.y < t.r.bottom) {
-                    *DRAG.get() = (t.index, h.0 as isize);
-                    SetCapture(h);
-                    render_all();
-                    s().cur = keep;
-                    return LRESULT(0);
-                }
+            if m == WM_LBUTTONDOWN && tray_press_start(h, p) {
+                s().cur = keep;
+                return LRESULT(0);
             }
             click(p, m == WM_RBUTTONUP);
             s().cur = keep;
             return LRESULT(0);
         }
-        WM_LBUTTONUP | WM_CAPTURECHANGED if DRAG.get().0 >= 0 => {
-            if m == WM_LBUTTONUP && GetCapture() == h {
-                let _ = ReleaseCapture();
+        WM_LBUTTONUP if TRAY_PRESS.get().as_ref().is_some_and(|press| press.bar == h) => {
+            let mut p = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
+            let _ = ClientToScreen(h, &mut p);
+            if GetAsyncKeyState(VK_ESCAPE.0 as i32) >= 0 {
+                tray_press_move(h, p);
+                tray_press_finish(h, Some(p));
+            } else {
+                tray_press_finish(h, None);
             }
-            *DRAG.get() = (-1, 0);
-            render_all();
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE if TRAY_PRESS.get().as_ref().is_some_and(|press| press.bar == h) => {
+            tray_press_finish(h, None);
+            return LRESULT(0);
+        }
+        WM_TIMER if w_.0 == TIMER_TRAY_DRAG => {
+            if GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 || GetCapture() != h {
+                tray_press_finish(h, None);
+            } else {
+                // A barra não ativa. Ao sair dela o Windows pode reservar o mouse
+                // à janela em primeiro plano, mesmo se a captura continua nossa.
+                let mut p = POINT::default();
+                if GetCursorPos(&mut p).is_ok() {
+                    if GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 {
+                        tray_press_move(h, p);
+                        tray_press_finish(h, Some(p));
+                    } else {
+                        tray_press_move(h, p);
+                    }
+                }
+            }
             return LRESULT(0);
         }
         WM_MBUTTONUP => {
@@ -3097,23 +3806,10 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                 return LRESULT(0);
             }
         }
-        WM_MOUSEMOVE if DRAG.get().0 >= 0 && DRAG.get().1 == h.0 as isize => {
-            let px_ = lp_dip(h, l).x;
-            let drag = DRAG.get().0;
-            let hits = s().state.get(&(h.0 as isize)).map(|b| b.hits.clone()).unwrap_or_default();
-            let alvo = hits.iter().find(|t| t.kind == Kind::Tray && t.index != drag && px_ >= t.r.left && px_ < t.r.right).map(|t| t.index);
-            if let Some(alvo) = alvo {
-                let icons = tray::icons();
-                let orig = crate::barraicones::ordered_visible(&icons);
-                let (Some(pd), Some(pa)) = (orig.iter().position(|&x| x as i32 == drag), orig.iter().position(|&x| x as i32 == alvo)) else { return LRESULT(0) };
-                let mut v = orig.clone();
-                let val = v.remove(pd);
-                let pa2 = v.iter().position(|&x| x as i32 == alvo).unwrap_or(0);
-                // a barra desenha da direita para a esquerda: a posição na lista segue a direção do arrasto
-                v.insert(if pd < pa { pa2 + 1 } else { pa2 }, val);
-                crate::barraicones::save_order(&v.iter().map(|&k| crate::barraicones::file_key(&icons[k])).collect::<Vec<_>>());
-                render_all();
-            }
+        WM_MOUSEMOVE if TRAY_PRESS.get().as_ref().is_some_and(|press| press.bar == h) => {
+            let mut p = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
+            let _ = ClientToScreen(h, &mut p);
+            tray_press_move(h, p);
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {

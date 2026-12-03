@@ -1,3 +1,5 @@
+mod filmstrip;
+
 use crate::recording::camera_recording::{self, Appearance, Corner};
 use crate::video_timeline::{Span, Timeline, TICKS};
 use crate::{
@@ -53,6 +55,10 @@ const CUT_END: u32 = 124;
 const CUT_ADD: u32 = 125;
 const CUT_UNDO: u32 = 126;
 const CUT_SUMMARY: u32 = 127;
+const FILMSTRIP: u32 = 128;
+const INSPECTOR: u32 = 129;
+const VOLUME: u32 = 130;
+const VOLUME_LABEL: u32 = 131;
 const SS_LEFTNOWORDWRAP: WINDOW_STYLE = WINDOW_STYLE(0x000c);
 const TBM_GETPOS: u32 = WM_USER;
 
@@ -84,6 +90,17 @@ struct Studio {
     close_after_export: bool,
     cuts: Vec<Span>,
     pending_jump: Option<(i64, std::time::Instant)>,
+    inspector: bool,
+    has_camera: bool,
+    unified: bool,
+    playhead: f64,
+    drag: Option<filmstrip::Drag>,
+    filmstrip: Vec<video_export::Poster>,
+    waveform: Vec<f32>,
+    timeline_rx: mpsc::Receiver<video_export::TimelineMedia>,
+    timeline_loading: bool,
+    timeline_cancelled: Arc<AtomicBool>,
+    timeline_dirty: bool,
 }
 
 thread_local! {
@@ -165,6 +182,14 @@ unsafe fn create(path: &str, dark: bool) -> Result<()> {
         ..Default::default()
     };
     RegisterClassW(&wc_video);
+    RegisterClassW(&WNDCLASSW {
+        hInstance: hi.into(),
+        lpszClassName: filmstrip::CLASS,
+        lpfnWndProc: Some(filmstrip::proc),
+        hCursor: LoadCursorW(None, IDC_ARROW)?,
+        ..Default::default()
+    });
+    let unified = comum::barramac::ligar() && comum::semaforo::aqua();
     let title = wz(&t("Estúdio de vídeo", "Video Studio", "Studio vidéo"));
     let mut point = POINT::default();
     let _ = GetCursorPos(&mut point);
@@ -178,8 +203,8 @@ unsafe fn create(path: &str, dark: bool) -> Result<()> {
     let (mut dpi_x, mut dpi_y) = (96, 96);
     let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
     let px = |n: i32| n * dpi_x as i32 / 96;
-    let width = px(1020).min(work.right - work.left);
-    let height = px(700).min(work.bottom - work.top);
+    let width = px(905).min(work.right - work.left);
+    let height = px(605).min(work.bottom - work.top);
     let hwnd = CreateWindowExW(
         WS_EX_CONTROLPARENT,
         CLASS,
@@ -227,28 +252,20 @@ unsafe fn create(path: &str, dark: bool) -> Result<()> {
         let _ = MFShutdown();
         return Err(E_FAIL.into());
     };
-    let font = CreateFontW(
-        -px(14),
-        0,
-        0,
-        0,
-        FW_NORMAL.0 as i32,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET.0 as u32,
-        0,
-        0,
-        CLEARTYPE_QUALITY.0 as u32,
-        0,
-        w!("Segoe UI"),
-    );
+    let font = studio_font(GetDpiForWindow(hwnd).max(96) as i32);
     let background = CreateSolidBrush(if dark {
         COLORREF(0x00232325)
     } else {
         COLORREF(0x00f6f5f4)
     });
     let (preview, requests) = mpsc::channel();
+    let (timeline_tx, timeline_rx) = mpsc::channel();
+    let timeline_path = PathBuf::from(path);
+    let timeline_cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled = timeline_cancelled.clone();
+    std::thread::spawn(move || {
+        let _ = video_export::timeline_media(&timeline_path, timeline_tx, &cancelled);
+    });
     let (frames, thumbnails) = mpsc::channel();
     let movie = PathBuf::from(path);
     let has_cursor_track = crate::pointer_trace::path(&movie).is_file();
@@ -274,13 +291,43 @@ unsafe fn create(path: &str, dark: bool) -> Result<()> {
         close_after_export: false,
         cuts: Vec::new(),
         pending_jump: None,
+        inspector: false,
+        has_camera,
+        unified,
+        playhead: 0.0,
+        drag: None,
+        filmstrip: Vec::new(),
+        waveform: Vec::new(),
+        timeline_rx,
+        timeline_loading: true,
+        timeline_cancelled,
+        timeline_dirty: true,
     }));
+    if unified {
+        let _ = SetPropW(hwnd, w!("WacOSBarraUnificada"), HANDLE(46 as *mut _));
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
     let name = Path::new(path)
         .file_name()
         .map(|name| name.to_string_lossy())
         .unwrap_or_default();
     for (id, caption) in [
-        (201, name.into_owned()),
+        (
+            201,
+            if unified {
+                t("Estúdio de vídeo", "Video Studio", "Studio vidéo")
+            } else {
+                name.into_owned()
+            },
+        ),
         (202, t("Recorte", "Trim", "Découpage")),
         (203, t("Início (s)", "Start (s)", "Début (s)")),
         (204, t("Fim (s)", "End (s)", "Fin (s)")),
@@ -312,6 +359,7 @@ unsafe fn create(path: &str, dark: bool) -> Result<()> {
             ),
         ),
         (TIME, String::new()),
+        (VOLUME_LABEL, t("Volume", "Volume", "Volume")),
     ] {
         let label = child(hwnd, w!("STATIC"), &caption, id, SS_LEFTNOWORDWRAP, false);
         if matches!(id, 212..=214) && !has_camera {
@@ -323,6 +371,7 @@ unsafe fn create(path: &str, dark: bool) -> Result<()> {
         (IN, t("Marcar início", "Set start", "Définir le début")),
         (OUT, t("Marcar fim", "Set end", "Définir la fin")),
         (EXPORT, export_label()),
+        (INSPECTOR, inspector_label(false)),
         (
             CUT_ADD,
             t("Retirar trecho", "Remove range", "Retirer la plage"),
@@ -359,12 +408,38 @@ unsafe fn create(path: &str, dark: bool) -> Result<()> {
     let track = child(
         hwnd,
         TRACKBAR_CLASSW,
-        "",
+        &t(
+            "Posição no vídeo",
+            "Video position",
+            "Position dans la vidéo",
+        ),
         TIMELINE,
         WINDOW_STYLE(TBS_NOTICKS | TBS_ENABLESELRANGE),
         true,
     );
     SendMessageW(track, TBM_SETRANGEMAX, WPARAM(1), LPARAM(1000));
+    child(
+        hwnd,
+        filmstrip::CLASS,
+        &t(
+            "Linha do tempo. Setas movem a reprodução. Shift ajusta o início e Ctrl ajusta o fim.",
+            "Timeline. Arrows seek. Hold Shift to set the start or Ctrl to set the end.",
+            "Chronologie. Les flèches déplacent la tête. Maj règle le début, Ctrl règle la fin.",
+        ),
+        FILMSTRIP,
+        WINDOW_STYLE(0),
+        true,
+    );
+    let volume = child(
+        hwnd,
+        TRACKBAR_CLASSW,
+        &t("Volume", "Volume", "Volume"),
+        VOLUME,
+        WINDOW_STYLE(TBS_NOTICKS),
+        true,
+    );
+    SendMessageW(volume, TBM_SETRANGEMAX, WPARAM(1), LPARAM(100));
+    SendMessageW(volume, TBM_SETPOS, WPARAM(1), LPARAM(100));
     for (id, choices, default) in [
         (FORMAT, vec!["MP4".into(), "GIF".into()], 0),
         (
@@ -518,6 +593,25 @@ unsafe fn create(path: &str, dark: bool) -> Result<()> {
     Ok(())
 }
 
+unsafe fn studio_font(dpi: i32) -> HFONT {
+    CreateFontW(
+        -(14 * dpi / 96),
+        0,
+        0,
+        0,
+        FW_NORMAL.0 as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        0,
+        0,
+        CLEARTYPE_QUALITY.0 as u32,
+        0,
+        w!("Segoe UI"),
+    )
+}
+
 unsafe fn child(
     parent: HWND,
     class: PCWSTR,
@@ -564,45 +658,100 @@ unsafe fn layout(hwnd: HWND) {
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
     let left = px(18);
+    let Some((inspector, has_camera, unified)) = STUDIO.with_borrow(|slot| {
+        slot.as_ref()
+            .map(|studio| (studio.inspector, studio.has_camera, studio.unified))
+    }) else {
+        return;
+    };
     let side = px(220);
     let right = rc.right - side - left;
-    let canvas = (right - left * 2).max(100);
-    let frame_bottom = (rc.bottom - px(184)).max(px(160));
+    let canvas = (if inspector {
+        right - left * 2
+    } else {
+        rc.right - left * 2
+    })
+    .max(100);
+    let timeline_height = if inspector { 296 } else { 188 };
+    let room = (rc.bottom - px(timeline_height)).max(px(120));
+    let frame_bottom = room.min(px(49) + canvas * 10 / 16);
     let put = |id, x, y, w, h| {
         let _ = MoveWindow(control(hwnd, id), x, y, w, h, true);
     };
-    put(201, left, px(16), rc.right - left * 2, px(24));
-    put(VIDEO, left, px(45), canvas, frame_bottom - px(45));
-    put(PLAY, left, frame_bottom + px(12), px(94), px(32));
+    let title_left = if unified { px(96) } else { left };
     put(
-        TIMELINE,
-        left + px(102),
-        frame_bottom + px(12),
-        (canvas - px(180)).max(px(20)),
-        px(30),
-    );
-    put(
-        TIME,
-        left + canvas - px(70),
-        frame_bottom + px(16),
-        px(70),
+        201,
+        title_left,
+        px(13),
+        (rc.right - title_left - px(334)).max(12),
         px(24),
     );
-    put(202, left, frame_bottom + px(54), px(88), px(23));
-    put(203, left, frame_bottom + px(81), px(68), px(23));
-    put(START, left + px(70), frame_bottom + px(78), px(71), px(27));
-    put(IN, left + px(148), frame_bottom + px(78), px(118), px(27));
-    put(204, left + px(278), frame_bottom + px(81), px(57), px(23));
-    put(END, left + px(336), frame_bottom + px(78), px(71), px(27));
-    put(OUT, left + px(414), frame_bottom + px(78), px(118), px(27));
-    let row = frame_bottom + px(111);
+    put(INSPECTOR, rc.right - px(321), px(8), px(181), px(32));
+    put(EXPORT, rc.right - px(132), px(8), px(114), px(32));
+    put(VIDEO, left, px(49), canvas, frame_bottom - px(49));
+    put(PLAY, left, frame_bottom + px(5), px(94), px(31));
+    put(
+        TIMELINE,
+        left + px(201),
+        frame_bottom + px(5),
+        (canvas - px(330)).max(px(20)),
+        px(30),
+    );
+    put(TIME, left + px(102), frame_bottom + px(9), px(97), px(24));
+    put(
+        VOLUME,
+        left + canvas - px(121),
+        frame_bottom + px(5),
+        px(118),
+        px(30),
+    );
+    let _ = ShowWindow(
+        control(hwnd, TIMELINE),
+        if inspector { SW_SHOWNA } else { SW_HIDE },
+    );
+    put(
+        VOLUME_LABEL,
+        left + canvas - px(175),
+        frame_bottom + px(9),
+        px(58),
+        px(24),
+    );
+    put(FILMSTRIP, left, frame_bottom + px(40), canvas, px(114));
+    put(202, left, frame_bottom + px(158), px(88), px(23));
+    put(203, left, frame_bottom + px(181), px(68), px(23));
+    put(START, left + px(70), frame_bottom + px(178), px(71), px(27));
+    put(IN, left + px(148), frame_bottom + px(178), px(118), px(27));
+    put(204, left + px(278), frame_bottom + px(181), px(57), px(23));
+    put(END, left + px(336), frame_bottom + px(178), px(71), px(27));
+    put(OUT, left + px(414), frame_bottom + px(178), px(118), px(27));
+    let row = frame_bottom + px(210);
     put(216, left, row + px(3), px(69), px(23));
     put(CUT_START, left + px(70), row, px(71), px(27));
     put(CUT_END, left + px(147), row, px(71), px(27));
     put(CUT_ADD, left + px(224), row, px(125), px(27));
     put(CUT_UNDO, left + px(355), row, px(132), px(27));
     put(CUT_SUMMARY, left, row + px(31), canvas, px(23));
-    let row_height = ((rc.bottom - px(155)) / 7).clamp(px(43), px(62));
+    let row_height = ((rc.bottom - px(101)) / 7).clamp(px(43), px(62));
+    for id in [
+        202,
+        203,
+        START,
+        IN,
+        204,
+        END,
+        OUT,
+        216,
+        CUT_START,
+        CUT_END,
+        CUT_ADD,
+        CUT_UNDO,
+        CUT_SUMMARY,
+    ] {
+        let _ = ShowWindow(
+            control(hwnd, id),
+            if inspector { SW_SHOWNA } else { SW_HIDE },
+        );
+    }
     let gap = px(12);
     let half = (side - gap) / 2;
     for (row, entries) in [
@@ -628,9 +777,18 @@ unsafe fn layout(hwnd: HWND) {
             let width = if paired { half } else { side };
             put(label, x, y, width, px(22));
             put(combo, x, y + px(23), width, px(180));
+            let visible = inspector
+                && (has_camera || !matches!(combo, CAMERA_CORNER | CAMERA_SIZE | CAMERA_SHAPE));
+            let _ = ShowWindow(
+                control(hwnd, label),
+                if visible { SW_SHOWNA } else { SW_HIDE },
+            );
+            let _ = ShowWindow(
+                control(hwnd, combo),
+                if visible { SW_SHOWNA } else { SW_HIDE },
+            );
         }
     }
-    put(EXPORT, right, rc.bottom - px(106), side, px(36));
     put(
         STATUS,
         left,
@@ -673,12 +831,90 @@ fn seconds_label(seconds: f64) -> String {
     }
 }
 
+unsafe fn paint_slider(draw: &NMCUSTOMDRAW, dark: bool) -> LRESULT {
+    if draw.dwDrawStage == CDDS_PREPAINT {
+        return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
+    }
+    if draw.dwDrawStage != CDDS_ITEMPREPAINT {
+        return LRESULT(CDRF_DODEFAULT as isize);
+    }
+    let dpi = GetDpiForWindow(draw.hdr.hwndFrom).max(96) as i32;
+    let px = |n: i32| (n * dpi / 96).max(1);
+    let r = draw.rc;
+    let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    let dc = draw.hdc;
+    match draw.dwItemSpec as u32 {
+        TBCD_CHANNEL => {
+            let paint = |r: RECT, color| {
+                let brush = CreateSolidBrush(color);
+                FillRect(dc, &r, brush);
+                let _ = DeleteObject(brush);
+            };
+            let bar = RECT {
+                top: y - px(1),
+                bottom: y + px(1),
+                ..r
+            };
+            paint(
+                bar,
+                if dark {
+                    COLORREF(0x005f5e67)
+                } else {
+                    COLORREF(0x00c5c3cb)
+                },
+            );
+            let mut thumb = RECT::default();
+            SendMessageW(
+                draw.hdr.hwndFrom,
+                TBM_GETTHUMBRECT,
+                WPARAM(0),
+                LPARAM((&mut thumb as *mut RECT) as isize),
+            );
+            let x = ((thumb.left + thumb.right) / 2).clamp(r.left, r.right);
+            if x > r.left {
+                paint(
+                    RECT { right: x, ..bar },
+                    if dark {
+                        COLORREF(0x00c4bbc5)
+                    } else {
+                        COLORREF(0x00b16a32)
+                    },
+                );
+            }
+        }
+        TBCD_THUMB => {
+            let radius = px(5);
+            let brush = CreateSolidBrush(if dark {
+                COLORREF(0x00f6f4f8)
+            } else {
+                COLORREF(0x00ab6518)
+            });
+            let old_brush = SelectObject(dc, brush);
+            let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+            let _ = Ellipse(dc, x - radius, y - radius, x + radius, y + radius);
+            SelectObject(dc, old_pen);
+            SelectObject(dc, old_brush);
+            let _ = DeleteObject(brush);
+        }
+        _ => return LRESULT(CDRF_DODEFAULT as isize),
+    }
+    LRESULT(CDRF_SKIPDEFAULT as isize)
+}
+
 fn export_label() -> String {
-    t(
-        "Exportar com efeitos…",
-        "Export with effects…",
-        "Exporter avec effets…",
-    )
+    t("Exportar", "Export", "Exporter")
+}
+
+fn inspector_label(open: bool) -> String {
+    if open {
+        t("Ocultar ajustes", "Hide settings", "Masquer les réglages")
+    } else {
+        t(
+            "Ajustes de edição",
+            "Editing settings",
+            "Réglages de montage",
+        )
+    }
 }
 fn position(player: &IMFPMediaPlayer) -> f64 {
     unsafe {
@@ -992,6 +1228,30 @@ fn start_export(
 
 fn tick(hwnd: HWND) {
     let Some(player) = player() else { return };
+    let timeline_refresh = STUDIO.with_borrow_mut(|slot| {
+        let Some(studio) = slot.as_mut() else {
+            return false;
+        };
+        let mut refresh = std::mem::take(&mut studio.timeline_dirty);
+        loop {
+            match studio.timeline_rx.try_recv() {
+                Ok(video_export::TimelineMedia::Filmstrip(frames)) => studio.filmstrip = frames,
+                Ok(video_export::TimelineMedia::Waveform(peaks)) => studio.waveform = peaks,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    refresh |= std::mem::take(&mut studio.timeline_loading);
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+            refresh = true;
+        }
+        refresh
+    });
+    if timeline_refresh {
+        unsafe {
+            let _ = InvalidateRect(control(hwnd, FILMSTRIP), None, false);
+        }
+    }
     let refresh = STUDIO.with_borrow_mut(|slot| {
         let Some(studio) = slot.as_mut() else {
             return false;
@@ -1095,7 +1355,24 @@ fn tick(hwnd: HWND) {
         unsafe {
             SendMessageW(slider, TBM_SETPOS, WPARAM(1), LPARAM(position(at)));
         }
-        set_text(control(hwnd, TIME), &format!("{} s", seconds_label(at)));
+        let visible_at = STUDIO.with_borrow_mut(|slot| {
+            let Some(studio) = slot.as_mut() else {
+                return at;
+            };
+            if studio.drag.is_none() && (ready || (studio.playhead - at).abs() >= 0.015) {
+                studio.playhead = at;
+                studio.timeline_dirty = true;
+            }
+            studio.playhead
+        });
+        set_text(
+            control(hwnd, TIME),
+            &format!(
+                "{} / {}",
+                filmstrip::clock(visible_at),
+                filmstrip::clock(duration)
+            ),
+        );
         let label = if playing {
             t("Pausar", "Pause", "Pause")
         } else {
@@ -1237,33 +1514,7 @@ unsafe extern "system" fn video_proc(
                 STUDIO.with_borrow(|slot| {
                     if let Some(poster) = slot.as_ref().and_then(|studio| studio.poster.as_ref()) {
                         let r = fit_rect(bounds, poster.width, poster.height);
-                        let bmp = BITMAPINFO {
-                            bmiHeader: BITMAPINFOHEADER {
-                                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                                biWidth: poster.width as i32,
-                                biHeight: poster.height as i32,
-                                biPlanes: 1,
-                                biBitCount: 32,
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        };
-                        SetStretchBltMode(dc, HALFTONE);
-                        StretchDIBits(
-                            dc,
-                            r.left,
-                            r.top,
-                            r.right - r.left,
-                            r.bottom - r.top,
-                            0,
-                            0,
-                            poster.width as i32,
-                            poster.height as i32,
-                            Some(poster.pixels.as_ptr().cast()),
-                            &bmp,
-                            DIB_RGB_COLORS,
-                            SRCCOPY,
-                        );
+                        draw_frame(dc, r, poster);
                     }
                 });
             }
@@ -1272,6 +1523,36 @@ unsafe extern "system" fn video_proc(
         _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
     }
     LRESULT(0)
+}
+
+unsafe fn draw_frame(dc: HDC, r: RECT, poster: &video_export::Poster) {
+    let bmp = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: poster.width as i32,
+            biHeight: poster.height as i32,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    SetStretchBltMode(dc, HALFTONE);
+    StretchDIBits(
+        dc,
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
+        0,
+        0,
+        poster.width as i32,
+        poster.height as i32,
+        Some(poster.pixels.as_ptr().cast()),
+        &bmp,
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    );
 }
 
 unsafe fn paint_combo(item: &DRAWITEMSTRUCT) {
@@ -1341,8 +1622,8 @@ unsafe fn paint_button(item: &DRAWITEMSTRUCT) {
     let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
     let primary = item.CtlID == EXPORT;
     let fill = match (primary, dark, pressed) {
-        (true, _, false) => COLORREF(0x00c85414),
-        (true, _, true) => COLORREF(0x0099390b),
+        (true, _, false) => COLORREF(0x00f06309),
+        (true, _, true) => COLORREF(0x00c24d07),
         (false, true, false) => COLORREF(0x00343437),
         (false, true, true) => COLORREF(0x0048484d),
         (false, false, false) => COLORREF(0x00eae9e7),
@@ -1361,6 +1642,14 @@ unsafe fn paint_button(item: &DRAWITEMSTRUCT) {
     let _ = DeleteObject(brush);
     let mut buffer = [0; 96];
     let len = GetWindowTextW(item.hwndItem, &mut buffer) as usize;
+    let name = from_w(&buffer[..len]);
+    let caption = match item.CtlID {
+        PLAY if name == t("Pausar", "Pause", "Pause") => format!("Ⅱ  {name}"),
+        PLAY => format!("▶  {name}"),
+        EXPORT if name == export_label() => format!("↑  {name}"),
+        _ => name,
+    };
+    let mut label = wz(&caption);
     let mut text_rect = r;
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(
@@ -1373,7 +1662,7 @@ unsafe fn paint_button(item: &DRAWITEMSTRUCT) {
     );
     DrawTextW(
         dc,
-        &mut buffer[..len],
+        &mut label,
         &mut text_rect,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
@@ -1394,6 +1683,37 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let unified =
+        STUDIO.with_borrow(|slot| slot.as_ref().is_some_and(|s| s.unified && s.hwnd == hwnd));
+    if unified && msg == WM_NCCALCSIZE && wparam.0 != 0 {
+        let nc = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+        let top = nc.rgrc[0].top;
+        let result = DefWindowProcW(hwnd, msg, wparam, lparam);
+        nc.rgrc[0].top = top;
+        if IsZoomed(hwnd).as_bool() {
+            let dpi = GetDpiForWindow(hwnd);
+            nc.rgrc[0].top += GetSystemMetricsForDpi(SM_CYFRAME, dpi)
+                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+        }
+        return result;
+    }
+    if unified && msg == WM_NCHITTEST {
+        let result = DefWindowProcW(hwnd, msg, wparam, lparam);
+        if result.0 != HTCLIENT as isize {
+            return result;
+        }
+        let p = comum::app2d::screen_to_client(hwnd, lparam);
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let mut r = RECT::default();
+        let _ = GetClientRect(hwnd, &mut r);
+        if p.y < 5 * dpi / 96 && !IsZoomed(hwnd).as_bool() {
+            return LRESULT(HTTOP as isize);
+        }
+        if p.y < 45 * dpi / 96 && p.x >= 90 * dpi / 96 && p.x < r.right - 326 * dpi / 96 {
+            return LRESULT(HTCAPTION as isize);
+        }
+        return result;
+    }
     match msg {
         WM_SIZE => layout(hwnd),
         WM_MEASUREITEM => {
@@ -1405,13 +1725,26 @@ unsafe extern "system" fn wnd_proc(
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
+        WM_NOTIFY => {
+            if let Some(header) = (lparam.0 as *const NMHDR).as_ref() {
+                if header.code == NM_CUSTOMDRAW && matches!(header.idFrom as u32, TIMELINE | VOLUME)
+                {
+                    let dark = STUDIO.with_borrow(|slot| slot.as_ref().is_some_and(|s| s.dark));
+                    return paint_slider(&*(lparam.0 as *const NMCUSTOMDRAW), dark);
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
         WM_DRAWITEM => {
             if let Some(item) = (lparam.0 as *const DRAWITEMSTRUCT).as_ref() {
                 if item.CtlType == ODT_COMBOBOX {
                     paint_combo(item);
                     return LRESULT(1);
                 }
-                if matches!(item.CtlID, PLAY | IN | OUT | EXPORT | CUT_ADD | CUT_UNDO) {
+                if matches!(
+                    item.CtlID,
+                    PLAY | IN | OUT | EXPORT | INSPECTOR | CUT_ADD | CUT_UNDO
+                ) {
                     paint_button(item);
                     return LRESULT(1);
                 }
@@ -1454,6 +1787,22 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER if wparam.0 == TIMER => tick(hwnd),
         WM_DPICHANGED => {
+            let dpi = hiword(wparam.0).max(96) as i32;
+            let font = studio_font(dpi);
+            let previous = STUDIO.with_borrow_mut(|slot| {
+                slot.as_mut()
+                    .map(|studio| std::mem::replace(&mut studio.font, font))
+            });
+            if let Some(previous) = previous {
+                let mut child = GetWindow(hwnd, GW_CHILD).unwrap_or_default();
+                while !child.is_invalid() {
+                    SendMessageW(child, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(0));
+                    child = GetWindow(child, GW_HWNDNEXT).unwrap_or_default();
+                }
+                let _ = DeleteObject(previous);
+            } else {
+                let _ = DeleteObject(font);
+            }
             let suggested = &*(lparam.0 as *const RECT);
             let _ = SetWindowPos(
                 hwnd,
@@ -1472,6 +1821,21 @@ unsafe extern "system" fn wnd_proc(
                 x: 810 * dpi / 96,
                 y: 545 * dpi / 96,
             };
+        }
+        WM_COMMAND
+            if hiword(wparam.0) == EN_CHANGE as u32 && matches!(loword(wparam.0), START | END) =>
+        {
+            let filmstrip = control(hwnd, FILMSTRIP);
+            if !filmstrip.is_invalid() {
+                let _ = InvalidateRect(filmstrip, None, false);
+            }
+        }
+        WM_HSCROLL if HWND(lparam.0 as *mut _) == control(hwnd, VOLUME) => {
+            if let Some(player) = player() {
+                let volume =
+                    SendMessageW(control(hwnd, VOLUME), TBM_GETPOS, WPARAM(0), LPARAM(0)).0;
+                let _ = player.SetVolume(volume as f32 / 100.0);
+            }
         }
         WM_HSCROLL if HWND(lparam.0 as *mut _) == control(hwnd, TIMELINE) => {
             if let Some(player) = player() {
@@ -1498,6 +1862,18 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_COMMAND if hiword(wparam.0) == BN_CLICKED as u32 => {
             let id = loword(wparam.0);
+            if id == INSPECTOR {
+                let open = STUDIO.with_borrow_mut(|slot| {
+                    let Some(studio) = slot.as_mut() else {
+                        return false;
+                    };
+                    studio.inspector = !studio.inspector;
+                    studio.inspector
+                });
+                set_text(control(hwnd, INSPECTOR), &inspector_label(open));
+                layout(hwnd);
+                let _ = InvalidateRect(hwnd, None, true);
+            }
             if id == EXPORT {
                 export(hwnd);
             }
@@ -1577,6 +1953,7 @@ unsafe extern "system" fn wnd_proc(
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER);
             if let Some(studio) = STUDIO.take() {
+                studio.timeline_cancelled.store(true, Ordering::Release);
                 drop(studio.preview);
                 let _ = studio.preview_worker.join();
                 let _ = studio.player.Shutdown();
@@ -1754,7 +2131,7 @@ mod tests {
             let _mf = MediaFoundation::start().unwrap();
             let (width, height) = (512, 288);
             let mut writer =
-                Encoder::with_fps(&worker_path, width as i32, height as i32, false, 24).unwrap();
+                Encoder::with_fps(&worker_path, width as i32, height as i32, true, 24).unwrap();
             let mut frame = vec![0; width * height * 4];
             for (y, row) in frame.chunks_exact_mut(width * 4).enumerate() {
                 for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
@@ -1769,6 +2146,18 @@ mod tests {
             }
             for i in 0..48 {
                 writer.write(&frame, i * 10_000_000 / 24).unwrap();
+                let tone = (0..2_000)
+                    .flat_map(|sample| {
+                        let time = (i * 2_000 + sample) as f32 / 48_000.0;
+                        let amplitude = 0.6 + 0.4 * (time * 7.0).sin();
+                        let value =
+                            (16_000.0 * amplitude * (time * std::f32::consts::TAU * 420.0).sin())
+                                as i16;
+                        let [a, b] = value.to_le_bytes();
+                        [a, b, a, b]
+                    })
+                    .collect::<Vec<_>>();
+                writer.write_audio(&tone, i * 2_000).unwrap();
             }
             writer.finish().unwrap();
             let camera = camera_recording::path(&worker_path);
@@ -1805,6 +2194,13 @@ mod tests {
                 };
                 pump(Duration::from_secs(1));
                 assert!(STUDIO.with_borrow(|slot| slot.as_ref().unwrap().duration) > 1.8);
+                pump_until(|| {
+                    STUDIO.with_borrow(|slot| {
+                        let studio = slot.as_ref().unwrap();
+                        !studio.filmstrip.is_empty()
+                            && studio.waveform.iter().filter(|&&peak| peak >= 0.05).count() > 200
+                    })
+                });
                 let player = player().unwrap();
                 SendMessageW(
                     control(hwnd, CAMERA_CORNER),
@@ -1827,6 +2223,32 @@ mod tests {
                 SendMessageW(hwnd, WM_COMMAND, WPARAM(PLAY as usize), LPARAM(0));
                 pump(Duration::from_millis(250));
                 assert!(STUDIO.with_borrow(|slot| slot.as_ref().unwrap().poster.is_some()));
+                let rail = control(hwnd, FILMSTRIP);
+                let mut rail_bounds = RECT::default();
+                let _ = GetClientRect(rail, &mut rail_bounds);
+                let scale = GetDpiForWindow(rail).max(96) as i32;
+                let pack = |x: i32, y: i32| LPARAM((x | (y << 16)) as isize);
+                SendMessageW(
+                    rail,
+                    WM_LBUTTONDOWN,
+                    WPARAM(1),
+                    pack(13 * scale / 96, 46 * scale / 96),
+                );
+                SendMessageW(
+                    rail,
+                    WM_MOUSEMOVE,
+                    WPARAM(1),
+                    pack(rail_bounds.right / 4, 46 * scale / 96),
+                );
+                SendMessageW(
+                    rail,
+                    WM_LBUTTONUP,
+                    WPARAM(0),
+                    pack(rail_bounds.right / 4, 46 * scale / 96),
+                );
+                assert!(read_seconds(hwnd, START).unwrap() > 0.2);
+                assert!(read_seconds(hwnd, END).unwrap() > 1.8);
+                pump(Duration::from_millis(100));
                 if let Some(output) = std::env::var_os("WACOS_STUDIO_TEST_OUTPUT") {
                     use comum::windows::Win32::Graphics::Imaging::*;
                     use comum::windows::Win32::System::Com::{

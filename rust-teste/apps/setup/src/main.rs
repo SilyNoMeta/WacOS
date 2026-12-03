@@ -409,9 +409,9 @@ struct AppInfo {
     name: &'static str,
     on: bool,
 }
-const OUR_PROCS: [&str; 20] = [
+const OUR_PROCS: [&str; 21] = [
     "WacOSFinder.exe", "WacOSSettings.exe", "WacOSActivityMonitor.exe", "WacOSTerminal.exe", "WacOSCalculator.exe", "WacOSNotes.exe", "WacOSScreenshot.exe", "WacOSWindow32Host.exe", "WacOSPreview.exe", "WacOSReminders.exe", "WacOSCalendar.exe", "WacOSTextEdit.exe", "WacOSClock.exe",
-    "WacOSWeather.exe", "WacOSContacts.exe", "WacOSPhotos.exe", "WacOSTimeMachine.exe", "WacOSMusic.exe", "WacOSQuickTime.exe", "WacOSForceQuit.exe",
+    "WacOSWeather.exe", "WacOSContacts.exe", "WacOSPhotos.exe", "WacOSGames.exe", "WacOSTimeMachine.exe", "WacOSMusic.exe", "WacOSQuickTime.exe", "WacOSForceQuit.exe",
 ];
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -2256,6 +2256,7 @@ fn main() {
             ("WacOSWeather", "Weather"),
             ("WacOSContacts", "Contacts"),
             ("WacOSPhotos", "Photos"),
+            ("WacOSGames", if comum::idioma::current() == comum::idioma::FR { "Jeux" } else if comum::idioma::pt() { "Jogos" } else { "Games" }),
             ("WacOSTimeMachine", "Time Machine"),
             ("WacOSMusic", "Music"),
             ("WacOSQuickTime", "QuickTime Player"),

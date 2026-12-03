@@ -9,7 +9,7 @@ use comum::*;
 use crate::{log, shell};
 
 const NOMES: &[&str] = &[
-    "Shell", "Finder", "Settings", "ActivityMonitor", "Terminal", "Calculator", "Notes", "Screenshot", "Preview", "Reminders", "Calendar", "TextEdit", "Clock", "Weather", "Contacts", "Photos", "TimeMachine", "Music", "QuickTime",
+    "Shell", "Finder", "Settings", "ActivityMonitor", "Terminal", "Calculator", "Notes", "Screenshot", "Preview", "Reminders", "Calendar", "TextEdit", "Clock", "Weather", "Contacts", "Photos", "Games", "TimeMachine", "Music", "QuickTime",
     "ForceQuit", "Window32Host", "Window32", "Window",
 ];
 /// troca, sem diferenciar maiúsculas, `de` por `para` em `v`

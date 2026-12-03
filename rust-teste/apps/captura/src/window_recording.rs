@@ -1,18 +1,18 @@
 use crate::{capture_device, capture_item_interop, capture_pool, capture_supported, localized};
+use crate::hdr_capture::{self, ToneMapper};
 use comum::windows::core::{Error, Interface, Result};
 use comum::windows::Graphics::Capture::*;
 use comum::windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use comum::windows::Graphics::DirectX::DirectXPixelFormat;
 use comum::windows::Graphics::SizeInt32;
-use comum::windows::Win32::Foundation::{E_FAIL, HWND};
+use comum::windows::Win32::Foundation::{E_FAIL, HWND, RECT};
 use comum::windows::Win32::Graphics::Direct3D11::*;
+use comum::windows::Win32::Graphics::Gdi::HMONITOR;
 use comum::windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use comum::windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsIconic, IsWindowVisible,
 };
 use std::time::{Duration, Instant};
-
-const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 
 pub(super) struct WindowCapture {
     handle: HWND,
@@ -23,7 +23,12 @@ pub(super) struct WindowCapture {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     size: SizeInt32,
+    format: DirectXPixelFormat,
     staging: Option<(u32, u32, ID3D11Texture2D)>,
+    hdr: Option<ToneMapper>,
+    converted: Vec<u8>,
+    monitor: HMONITOR,
+    white: f32,
     output: Vec<u8>,
     width: usize,
     height: usize,
@@ -65,7 +70,13 @@ impl WindowCapture {
         let interop = capture_item_interop()?;
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(handle)? };
         let size = item.Size()?;
-        let pool = capture_pool(&graphics_device, FORMAT, 2, size)?;
+        let displays = hdr_capture::displays();
+        let monitor = hdr_capture::window_monitor(handle);
+        let white = displays.iter().find(|display| display.handle == monitor).and_then(|display| display.white).unwrap_or(1.0);
+        let fp16 = displays.iter().any(|display| display.white.is_some());
+        let hdr = fp16.then(|| ToneMapper::new(&device, &context).ok()).flatten();
+        let format = if hdr.is_some() { hdr_capture::FP16 } else { hdr_capture::BGRA8 };
+        let pool = capture_pool(&graphics_device, format, 2, size)?;
         let session = pool.CreateCaptureSession(&item)?;
         let _ = session.SetIsCursorCaptureEnabled(false);
         let capture = Self {
@@ -77,7 +88,12 @@ impl WindowCapture {
             pool,
             session,
             size,
+            format,
             staging: None,
+            hdr,
+            converted: Vec::new(),
+            monitor,
+            white,
             output: vec![0; width * height * 4],
             width,
             height,
@@ -125,9 +141,29 @@ impl WindowCapture {
         unsafe { tex.GetDesc(&mut desc) };
         if size != self.size {
             frame.Close()?;
-            self.pool.Recreate(&self.graphics_device, FORMAT, 2, size)?;
+            self.pool.Recreate(&self.graphics_device, self.format, 2, size)?;
             self.size = size;
             return Ok(false);
+        }
+        let (width, height) = (
+            desc.Width.min(size.Width as u32) as usize,
+            desc.Height.min(size.Height as u32) as usize,
+        );
+        if let Some(hdr) = &mut self.hdr {
+            let monitor = hdr_capture::window_monitor(self.handle);
+            if monitor != self.monitor {
+                self.monitor = monitor;
+                self.white = hdr_capture::displays().into_iter()
+                    .find(|display| display.handle == monitor).and_then(|display| display.white).unwrap_or(1.0);
+            }
+            let crop = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
+            if (width, height) == (self.width, self.height) {
+                hdr.convert(&tex, crop, self.white, (width as u32, height as u32), true, true, &mut self.output)?;
+            } else {
+                hdr.convert(&tex, crop, self.white, (width as u32, height as u32), true, false, &mut self.converted)?;
+                fit_bottom_up(&self.converted, width * 4, (width, height), &mut self.output, (self.width, self.height));
+            }
+            return Ok(true);
         }
         if self
             .staging
@@ -153,10 +189,6 @@ impl WindowCapture {
             ));
         }
         let (_, _, staging) = self.staging.as_ref().unwrap();
-        let (width, height) = (
-            desc.Width.min(size.Width as u32) as usize,
-            desc.Height.min(size.Height as u32) as usize,
-        );
         unsafe {
             self.context.CopyResource(staging, &tex);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();

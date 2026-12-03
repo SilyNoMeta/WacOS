@@ -12,6 +12,8 @@ pub mod ado;
 pub mod edicao;
 pub mod ajustes;
 pub mod capture_destination;
+pub mod capture_shortcuts;
+pub mod capture_paint;
 pub mod atualizacao;
 pub mod ampliacao;
 pub mod barravideo;

@@ -286,7 +286,13 @@ fn run(
     }
     let target = source;
     let mut source = match source {
-        Source::Screen(rect) => FrameSource::Screen(Desktop::new(rect, width, height)?),
+        Source::Screen(rect) => {
+            if let Some(hdr) = HdrDesktop::new(rect, width, height)? {
+                FrameSource::Hdr(Box::new(hdr))
+            } else {
+                FrameSource::Screen(Desktop::new(rect, width, height)?)
+            }
+        }
         Source::Window {
             handle, process, ..
         } => FrameSource::Window(Box::new(WindowCapture::new(
@@ -433,6 +439,7 @@ fn run(
         };
         let mut frame = match &mut source {
             FrameSource::Screen(desktop) => desktop.capture()?,
+            FrameSource::Hdr(desktop) => desktop.capture()?,
             #[cfg(test)]
             FrameSource::Fixture(pixels) => pixels,
             FrameSource::Window(window) => match window.capture()? {
@@ -571,9 +578,66 @@ fn gif_delay(before: i64, after: i64) -> u16 {
 
 enum FrameSource {
     Screen(Desktop),
+    Hdr(Box<HdrDesktop>),
     Window(Box<WindowCapture>),
     #[cfg(test)]
     Fixture(Vec<u8>),
+}
+
+struct HdrDesktop {
+    gdi: Option<Desktop>,
+    output: Vec<u8>,
+    bounds: RECT,
+    screen: RECT,
+    monitors: Vec<(crate::hdr_capture::MonitorCapture, RECT, RECT)>,
+}
+
+impl HdrDesktop {
+    fn new(rect: RECT, width: i32, height: i32) -> Result<Option<Self>, String> {
+        use crate::hdr_capture::{displays, intersect, MonitorCapture};
+        let mut monitors = Vec::new();
+        let scale_x = |x: i32| (i64::from(x - rect.left) * i64::from(width) / i64::from(rect.right - rect.left)) as i32;
+        let scale_y = |y: i32| (i64::from(y - rect.top) * i64::from(height) / i64::from(rect.bottom - rect.top)) as i32;
+        for display in displays().into_iter().filter(|display| display.white.is_some()) {
+            let Some(source) = intersect(rect, display.rect) else { continue };
+            let dest = RECT { left: scale_x(source.left), top: scale_y(source.top), right: scale_x(source.right), bottom: scale_y(source.bottom) };
+            if dest.left == dest.right || dest.top == dest.bottom { continue; }
+            if let Ok(monitor) = MonitorCapture::new(display) {
+                monitors.push((monitor, source, dest));
+            }
+        }
+        if monitors.is_empty() { return Ok(None); }
+        let bounds = RECT { left: 0, top: 0, right: width, bottom: height };
+        let single = monitors.len() == 1 && monitors[0].2 == bounds;
+        let gdi = if single { None } else { Some(Desktop::new(rect, width, height)?) };
+        let output = if single { Vec::new() } else { vec![0; width as usize * height as usize * 4] };
+        Ok(Some(Self { gdi, output, bounds, screen: rect, monitors }))
+    }
+
+    fn capture(&mut self) -> Result<&[u8], String> {
+        if let Some(gdi) = &mut self.gdi {
+            self.output.copy_from_slice(gdi.capture()?);
+            self.monitors.retain_mut(|(monitor, source, dest)| {
+                let size = ((dest.right - dest.left) as u32, (dest.bottom - dest.top) as u32);
+                if let Ok(piece) = monitor.capture(*source, size, true) {
+                    crate::hdr_capture::paste(self.bounds, *dest, &mut self.output, piece, true);
+                    true
+                } else {
+                    false
+                }
+            });
+            return Ok(&self.output);
+        }
+        let (monitor, source, _) = &mut self.monitors[0];
+        if let Ok(piece) = monitor.capture(*source, (self.bounds.right as u32, self.bounds.bottom as u32), true) {
+            return Ok(piece);
+        }
+        let (w, h) = (self.bounds.right, self.bounds.bottom);
+        self.output.resize(w as usize * h as usize * 4, 0);
+        let gdi = self.gdi.insert(Desktop::new(self.screen, w, h)?);
+        self.output.copy_from_slice(gdi.capture()?);
+        Ok(&self.output)
+    }
 }
 
 fn make_poster(frame: &[u8], width: i32, height: i32) -> (i32, i32, Vec<u8>) {

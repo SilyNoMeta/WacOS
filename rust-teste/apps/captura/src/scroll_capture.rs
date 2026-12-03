@@ -179,7 +179,7 @@ impl Stitch {
     }
 }
 
-fn frame(rect: RECT) -> Option<Img> {
+fn frame(rect: RECT, hdr: Option<&crate::hdr_capture::SnapshotWorker>) -> Option<Img> {
     let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
     if width <= 0 || height <= 0 || width as usize * height as usize > LIMIT_PIXELS {
         return None;
@@ -234,12 +234,9 @@ fn frame(rect: RECT) -> Option<Img> {
             };
         let _ = DeleteDC(dst);
         ReleaseDC(None, src);
-        pixels.map(|px| Img {
-            w: width,
-            h: height,
-            px,
-            alpha: false,
-        })
+        let mut px = pixels?;
+        if let Some(hdr) = hdr { hdr.patch(&mut px); }
+        Some(Img { w: width, h: height, px, alpha: false })
     }
 }
 
@@ -251,6 +248,7 @@ struct Active {
     clip: bool,
     stitch: Stitch,
     first_window: HWND,
+    hdr: Option<crate::hdr_capture::SnapshotWorker>,
 }
 
 thread_local! {
@@ -335,7 +333,8 @@ pub(super) fn start(rect: RECT, monitor: Mon, axis: Axis, clip: bool) {
     }
     unsafe {
         let _ = DwmFlush();
-        let Some(image) = frame(rect) else { return };
+        let hdr = crate::hdr_capture::SnapshotWorker::new(rect);
+        let Some(image) = frame(rect, hdr.as_ref()) else { return };
         let foreground = GetAncestor(WindowFromPoint(center(&rect)), GA_ROOT);
         let hi: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let wc = WNDCLASSEXW {
@@ -434,6 +433,7 @@ pub(super) fn start(rect: RECT, monitor: Mon, axis: Axis, clip: bool) {
                 clip,
                 stitch,
                 first_window: foreground,
+                hdr,
             })
         });
         let _ = SetTimer(hwnd, POLL, 120, None);
@@ -518,7 +518,7 @@ unsafe extern "system" fn window_proc(
                 if current_window != session.first_window {
                     return;
                 }
-                let Some(image) = frame(session.rect) else {
+                let Some(image) = frame(session.rect, session.hdr.as_ref()) else {
                     return;
                 };
                 let text = match session.stitch.push(image) {
