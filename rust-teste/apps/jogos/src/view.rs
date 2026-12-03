@@ -446,17 +446,17 @@ fn traffic() {
     }
 }
 
-fn navigation_layout(w: f32) -> (RectF, f32, RectF) {
+fn navigation_layout(w: f32) -> (RectF, [f32; 2], RectF) {
     let nav_w = (w - 188.0).clamp(270.0, 420.0);
     let nav = rf((w - nav_w) / 2.0, 8.0, (w + nav_w) / 2.0, BAR);
-    let tab_w = if nav_w < 355.0 { 103.0 } else { 117.0 };
+    let tabs = [96.0, 136.0];
     let search = rf(
-        nav.left + 8.0 + 2.0 * tab_w,
+        nav.left + 8.0 + tabs.iter().sum::<f32>(),
         nav.top + 4.0,
         nav.right - 4.0,
         nav.bottom - 4.0,
     );
-    (nav, tab_w, search)
+    (nav, tabs, search)
 }
 
 pub(super) fn search_bounds(w: f32) -> RectF {
@@ -464,7 +464,7 @@ pub(super) fn search_bounds(w: f32) -> RectF {
 }
 
 fn navigation(w: f32, over_art: bool, p: Palette) {
-    let (nav, tab_w, search) = navigation_layout(w);
+    let (nav, tabs, search) = navigation_layout(w);
     let dark_glass = over_art || p.dark;
     let glass = if dark_glass {
         rgb(0x20232b)
@@ -498,8 +498,8 @@ fn navigation(w: f32, over_art: bool, p: Palette) {
     .into_iter()
     .enumerate()
     {
-        let left = nav.left + 4.0 + index as f32 * tab_w;
-        let tab = rf(left, nav.top + 4.0, left + tab_w, nav.bottom - 4.0);
+        let left = nav.left + 4.0 + if index == 0 { 0.0 } else { tabs[0] };
+        let tab = rf(left, nav.top + 4.0, left + tabs[index], nav.bottom - 4.0);
         let action = Action::Page(page);
         let active = (state().page == Page::Home) == (page == Page::Home);
         if active || hovered(&action) {
@@ -693,18 +693,19 @@ fn home(w: f32, h: f32, p: Palette) -> bool {
     } else {
         history.clone()
     };
+    let tile = (w / 8.0).clamp(76.0, 110.0);
+    let row_h = if row.is_empty() { 106.0 } else { tile + 96.0 };
     let hero_h = if featured.is_some() {
-        (h * 0.58).clamp(236.0, 495.0)
+        (h * 0.58).min(h - row_h).clamp(195.0, 495.0)
     } else {
         210.0
     };
-    let tile = (w / 8.0).clamp(76.0, 110.0);
     let tile_gap = 15.0;
     let visible_count = (((w - 2.0 * INSET + tile_gap) / (tile + tile_gap)) as usize).max(1);
     let max_offset = row.len().saturating_sub(visible_count);
     let offset = state().recent_offset.min(max_offset);
     state().recent_offset = offset;
-    let content_h = hero_h + if row.is_empty() { 106.0 } else { tile + 104.0 };
+    let content_h = hero_h + row_h;
     let scroll = state().scroll.min((content_h - h).max(0.0));
     state().scroll = scroll;
     let hero = rf(0.0, -scroll, w, hero_h - scroll);
