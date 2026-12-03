@@ -121,6 +121,109 @@ static SS: Global<Option<S>> = Global::new(None);
 fn s() -> &'static mut S {
     SS.get().get_or_insert_with(|| S { last_minute: -1, target_rc: -1, target_row: -1, ..Default::default() })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn CreateDesktopW(name: PCWSTR, device: PCWSTR, mode: *const std::ffi::c_void, flags: u32, access: u32, security: *const std::ffi::c_void) -> HANDLE;
+        fn GetThreadDesktop(thread: u32) -> HANDLE;
+        fn SetThreadDesktop(desktop: HANDLE) -> BOOL;
+        fn CloseDesktop(desktop: HANDLE) -> BOOL;
+    }
+
+    #[test]
+    #[ignore = "requires an isolated APPDATA directory named WacOS-WidgetTest-<id>"]
+    fn organize_widget_and_restore_saved_position_on_private_desktop() {
+        let profile = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap());
+        assert!(profile.starts_with(std::env::temp_dir()));
+        assert!(profile.file_name().unwrap().to_string_lossy().starts_with("WacOS-WidgetTest-"));
+        let prefs = profile.join("Shell").join("ajustes.txt");
+        assert!(!prefs.exists());
+
+        unsafe {
+            let previous = GetThreadDesktop(GetCurrentThreadId());
+            let desktop_name = wz(&format!("WacOS-WidgetTest-{}", std::process::id()));
+            let desktop = CreateDesktopW(pc(&desktop_name), PCWSTR::null(), std::ptr::null(), 0, 0x10000000, std::ptr::null());
+            assert!(!desktop.is_invalid());
+            assert!(SetThreadDesktop(desktop).as_bool());
+
+            let instance = HINSTANCE(comum::windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap().0);
+            let class = w!("WacOSTestWidget");
+            assert_ne!(RegisterClassW(&WNDCLASSW { hInstance: instance, lpfnWndProc: Some(proc_), lpszClassName: class, ..Default::default() }), 0);
+            let new_window = |name| CreateWindowExW(WINDOW_EX_STYLE(0), name, w!(""), WS_POPUP, 0, 0, 100, 100, None, None, instance, None).unwrap();
+            let (front, back) = (new_window(class), new_window(w!("STATIC")));
+            let mut widget = Widget::new(Kind::Clock, "relogio", "Relógio", SMALL, SMALL);
+            widget.wnd = front;
+            widget.back = back;
+            widget.on = false; // no rendering device is needed for placement and persistence
+            s().w = vec![widget];
+            position(0, false, false);
+            let initial = (s().w[0].rc, s().w[0].row);
+
+            organize_widgets();
+            let panel = s().edit_panel;
+            assert!(IsWindowVisible(panel).as_bool());
+            assert!(apps::ours().contains(&panel));
+            assert_eq!((s().w[0].rc, s().w[0].row), initial);
+            organize_widgets();
+            assert_eq!(s().edit_panel, panel);
+
+            // The input desktop is untouched. Reproduce the final capture notification with a selected grid cell.
+            let target = if initial != (0, 0) {
+                (0, 0)
+            } else if max_rc(&grid_now(front), &s().w[0]) > 0 {
+                (1, 0)
+            } else {
+                (0, 1)
+            };
+            {
+                let state = s();
+                state.drag = Some(0);
+                state.dragging = true;
+                state.target_rc = target.0;
+                state.target_row = target.1;
+            }
+            SendMessageW(front, WM_CAPTURECHANGED, WPARAM(0), LPARAM(0));
+            assert!(s().drag.is_none());
+            assert_eq!((s().w[0].rc, s().w[0].row), target);
+            s().moves[0].t0 -= 10000.0;
+            frame();
+            let expected = cell_px(&grid_now(front), &s().w[0], target.0, target.1);
+            let coords = |window| {
+                let mut rect = RECT::default();
+                GetWindowRect(window, &mut rect).unwrap();
+                POINT { x: rect.left, y: rect.top }
+            };
+            assert_eq!(coords(front), expected);
+            assert_eq!(coords(back), expected);
+
+            let done = GetDlgItem(panel, 1).unwrap();
+            let _ = SetActiveWindow(panel);
+            SendMessageW(done, BM_CLICK, WPARAM(0), LPARAM(0));
+            assert!(!IsWindow(panel).as_bool());
+            assert!(s().edit_panel.is_invalid());
+            assert!(!apps::ours().contains(&panel));
+
+            shell::espera_ajustes();
+            let saved = format!("g:{},{}", target.0, target.1);
+            assert_eq!(ajustes::ler(&prefs).unwrap().get("widget.relogio"), Some(&saved));
+            shell::settings_foto(&[("widget.relogio", "")]);
+            position(0, false, false);
+            assert_eq!((s().w[0].rc, s().w[0].row), initial);
+            shell::load_settings();
+            position(0, false, false);
+            assert_eq!(coords(front), expected);
+
+            DestroyWindow(front).unwrap();
+            DestroyWindow(back).unwrap();
+            assert!(SetThreadDesktop(previous).as_bool());
+            assert!(CloseDesktop(desktop).as_bool());
+        }
+    }
+}
 // ---------------------------------------------------------------- tempo (Open-Meteo)
 #[derive(Clone, Copy, Default)]
 struct Hour {
