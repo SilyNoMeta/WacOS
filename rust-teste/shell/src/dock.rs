@@ -2839,15 +2839,18 @@ fn jump_ids(a: &App) -> (String, String) {
 fn stack_menu(i: usize, manage: bool) {
     let Some(stack) = d().items.get(i).and_then(stack_at) else { return };
     const UNGROUP: i32 = 1;
+    const MEMBER_START: i32 = 2;
+    const MEMBER_ACTIONS: i32 = 3;
     let mut menu = Vec::new();
     for (n, id) in stack.members.iter().enumerate() {
         let Some(a) = apps::list().iter().find(|a| a.pinned && a.stack_id() == id) else { continue };
         let name = apps::nome_visivel(&icon_name(a), &icon_exe(a));
-        let select = 2 + n as i32 * 2;
+        let select = MEMBER_START + n as i32 * MEMBER_ACTIONS;
         if manage {
             let mut item = mi(&name, 0);
             item.sub.push(mi(&tr("Trazer para a Frente"), select).disabled(id == &stack.front));
             item.sub.push(mi(&tr("Remover da Pilha"), select + 1));
+            item.sub.push(mi(&tr("Mostrar no Finder"), select + 2));
             menu.push(item);
         } else {
             menu.push(mi(&name, select));
@@ -2862,13 +2865,21 @@ fn stack_menu(i: usize, manage: bool) {
         return;
     }
     let open = choice != UNGROUP && !manage;
-    let member = (choice > UNGROUP).then(|| (choice - 2) as usize / 2).and_then(|n| stack.members.get(n));
+    let member = (choice >= MEMBER_START)
+        .then(|| ((choice - MEMBER_START) / MEMBER_ACTIONS) as usize)
+        .and_then(|n| stack.members.get(n));
+    if manage && choice >= MEMBER_START && (choice - MEMBER_START) % MEMBER_ACTIONS == 2 {
+        if let Some(a) = member.and_then(|id| apps::list().iter().find(|a| a.pinned && a.stack_id() == id)).cloned() {
+            apps::show_in_finder(&a);
+        }
+        return;
+    }
     {
         let mut model = stacks();
         let changed = if choice == UNGROUP {
             model.ungroup(&stack.anchor)
         } else if let Some(id) = member {
-            if choice % 2 == 1 {
+            if (choice - MEMBER_START) % MEMBER_ACTIONS == 1 {
                 model.remove(id)
             } else {
                 model.select(id)
@@ -3028,7 +3039,6 @@ fn context_menu(i: usize) {
         opts.sub.push(mi(&tr("Manter no Dock"), 23).checked(d().mostra_finder));
     }
     opts.sub.push(mi(&tr("Abrir ao Iniciar Sessão"), 11).checked(apps::open_at_login(&a)));
-    opts.sub.push(mi(&tr("Mostrar no Finder"), 12));
     opts.sub.push(MItem::sep());
     opts.sub.push(mi(&tr("Alterar Ícone…"), 18));
     if !custom_icon_path(&a).is_empty() {
@@ -3038,6 +3048,8 @@ fn context_menu(i: usize) {
         opts.sub.push(mi(&tr("Renomear…"), 22));
     }
     m.push(opts);
+    const REVEAL: i32 = 12;
+    m.push(mi(&tr("Mostrar no Finder"), REVEAL));
     m.push(MItem::sep());
     if !a.wins.is_empty() {
         m.push(mi(&tr("Mostrar Todas as Janelas"), 13));
@@ -3049,6 +3061,10 @@ fn context_menu(i: usize) {
         m.push(mi(&tr("Abrir"), 16));
     }
     let id = show_menu(i, &m);
+    if id == REVEAL {
+        apps::show_in_finder(&a);
+        return;
+    }
     let Some(ap) = apps::find_by_id(&a.id) else { return };
     match id {
         10 => {
@@ -3068,7 +3084,6 @@ fn context_menu(i: usize) {
             return;
         }
         11 => apps::set_open_at_login(ap, !apps::open_at_login(ap)),
-        12 => apps::show_in_finder(ap),
         18 => apps::choose_icon(&icon_name(ap), &icon_exe(ap)),
         22 => apps::renomear(&icon_name(ap), &icon_exe(ap)),
         23 => {

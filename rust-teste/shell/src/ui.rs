@@ -1277,31 +1277,9 @@ unsafe fn imagem_do_item(f: &IShellItemImageFactory, px: i32, icon_only: bool) -
 /// quadrado da cor de destaque (vermelho no PC de quem relatou). A barra de tarefas usa o logo sem placa do pacote
 /// (<logo>.targetsize-N_altform-unplated.png): o mesmo aqui, o menor que cubra px (ou o maior que houver)
 fn logo_sem_placa(aumid: &str, px: i32) -> Option<Img> {
-    use comum::windows::Win32::Storage::Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily};
     let (familia, app_id) = aumid.split_once('!')?;
-    let dir = unsafe {
-        let fam = wz(familia);
-        let (mut n, mut buf) = (0u32, 0u32);
-        let _ = GetPackagesByPackageFamily(pc(&fam), &mut n, None, &mut buf, PWSTR::null());
-        if n == 0 || buf == 0 {
-            return None;
-        }
-        let mut nomes = vec![PWSTR::null(); n as usize];
-        let mut b = vec![0u16; buf as usize];
-        if GetPackagesByPackageFamily(pc(&fam), &mut n, Some(nomes.as_mut_ptr()), &mut buf, PWSTR(b.as_mut_ptr())).is_err() || n == 0 {
-            return None;
-        }
-        let mut len = 0u32;
-        let _ = GetPackagePathByFullName(PCWSTR(nomes[0].0), &mut len, PWSTR::null());
-        if len == 0 {
-            return None;
-        }
-        let mut p = vec![0u16; len as usize];
-        if GetPackagePathByFullName(PCWSTR(nomes[0].0), &mut len, PWSTR(p.as_mut_ptr())).is_err() {
-            return None;
-        }
-        from_w(&p)
-    };
+    let dir = comum::acoes_app::pasta_do_pacote(familia)?;
+    let dir = dir.to_string_lossy().into_owned();
     let man = std::fs::read_to_string(format!("{dir}\\AppxManifest.xml")).ok()?;
     // o Square44x44Logo da <Application Id="..."> deste app (ou o primeiro do manifesto)
     let bloco = man.find(&format!("Id=\"{app_id}\"")).map(|i| &man[i..]).unwrap_or(&man);

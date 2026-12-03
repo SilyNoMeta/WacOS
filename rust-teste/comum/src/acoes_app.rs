@@ -8,6 +8,9 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_Link_TargetParsingPath};
+use windows::Win32::Storage::Packaging::Appx::{
+    GetPackagePathByFullName, GetPackagesByPackageFamily,
+};
 use windows::Win32::System::Com::StructuredStorage::{
     PropVariantGetElementCount, PropVariantToBuffer,
 };
@@ -834,8 +837,68 @@ fn arquivo_existente(p: &Path) -> Option<PathBuf> {
     (p.is_absolute() && (p.is_file() || p.is_dir())).then(|| p.to_path_buf())
 }
 
+pub fn pasta_do_pacote(familia: &str) -> Option<PathBuf> {
+    let familia = wz(familia);
+    unsafe {
+        let (mut n, mut buf) = (0, 0);
+        let _ = GetPackagesByPackageFamily(pc(&familia), &mut n, None, &mut buf, PWSTR::null());
+        if n == 0 || buf == 0 {
+            return None;
+        }
+        let mut nomes = vec![PWSTR::null(); n as usize];
+        let mut b = vec![0u16; buf as usize];
+        if GetPackagesByPackageFamily(
+            pc(&familia),
+            &mut n,
+            Some(nomes.as_mut_ptr()),
+            &mut buf,
+            PWSTR(b.as_mut_ptr()),
+        )
+        .is_err()
+            || n == 0
+        {
+            return None;
+        }
+        let mut len = 0;
+        let nome = PCWSTR(nomes[0].0);
+        let _ = GetPackagePathByFullName(nome, &mut len, PWSTR::null());
+        if len == 0 {
+            return None;
+        }
+        let mut p = vec![0u16; len as usize];
+        if GetPackagePathByFullName(nome, &mut len, PWSTR(p.as_mut_ptr())).is_err() {
+            return None;
+        }
+        Some(PathBuf::from(from_w(&p)))
+    }
+}
+
 /// Aceita o caminho físico ou o nome de análise que vem do AppsFolder.
 pub fn resolver(path: &Path, aumid: Option<&str>) -> AppResolvido {
+    resolver_app(path, aumid, None)
+}
+
+/// Resolve apenas a localização para o Dock, cujo executável observado pode ser um hospedeiro.
+pub fn local_no_finder(path: &Path, aumid: Option<&str>, exe: &Path) -> Option<PathBuf> {
+    let app = resolver_app(path, aumid, Some(exe));
+    app.cible.or(app.raccourci)
+}
+
+fn hospedeiro_do_app(path: &Path) -> bool {
+    path.file_name().is_some_and(|nome| {
+        [
+            "ApplicationFrameHost.exe",
+            "WWAHost.exe",
+            "RuntimeBroker.exe",
+            "dllhost.exe",
+            "LaunchWinApp.exe",
+        ]
+        .iter()
+        .any(|host| nome.eq_ignore_ascii_case(host))
+    })
+}
+
+fn resolver_app(path: &Path, aumid: Option<&str>, exe_dock: Option<&Path>) -> AppResolvido {
     let raw = path.to_string_lossy();
     let mut atalho = arquivo_existente(path).filter(|p| ext(p, "lnk") || ext(p, "url"));
     let mut lnk = atalho
@@ -911,9 +974,18 @@ pub fn resolver(path: &Path, aumid: Option<&str>) -> AppResolvido {
     });
     if let Some(id) = steam {
         let pasta = jogo_steam(id);
-        let desinstalacao = pasta.as_ref().map(|_| PlanoDesinstalacao(Acao::Steam(id)));
+        let desinstalacao = if exe_dock.is_none() {
+            pasta.as_ref().map(|_| PlanoDesinstalacao(Acao::Steam(id)))
+        } else {
+            None
+        };
+        let raccourci = if exe_dock.is_some() && pasta.is_some() {
+            atalho
+        } else {
+            atalho.or_else(|| procurar_url_steam(id))
+        };
         return AppResolvido {
-            raccourci: atalho.or_else(|| procurar_url_steam(id)),
+            raccourci,
             cible: pasta,
             desinstalacao,
         };
@@ -927,7 +999,39 @@ pub fn resolver(path: &Path, aumid: Option<&str>) -> AppResolvido {
     .into_iter()
     .flatten()
     .filter(|p| !ext(p, "lnk") && !ext(p, "url"))
+    .filter(|p| {
+        exe_dock.is_none()
+            || (!hospedeiro_do_app(p)
+                && (*p == path
+                    || (*p == Path::new(&lnk.alvo) && lnk.argumentos.is_empty())
+                    || !ext(p, "exe")
+                    || !interpretador(p)))
+    })
     .find_map(arquivo_existente);
+    if let Some(exe) = exe_dock {
+        let destino = destino
+            .or_else(|| {
+                // Um atalho inválido ou indireto não dá uma identidade confiável ao processo.
+                if ext(path, "lnk")
+                    || ext(path, "url")
+                    || hospedeiro_do_app(exe)
+                    || !ext(exe, "exe")
+                    || interpretador(exe)
+                {
+                    return None;
+                }
+                arquivo_existente(exe)
+            })
+            .or_else(|| {
+                let (familia, _) = aumid.unwrap_or(&lnk.aumid).split_once('!')?;
+                pasta_do_pacote(familia).filter(|p| p.is_absolute() && p.is_dir())
+            });
+        return AppResolvido {
+            raccourci: atalho,
+            cible: destino,
+            desinstalacao: None,
+        };
+    }
     let desinstalacao = destino
         .as_deref()
         .filter(|p| ext(p, "exe"))
@@ -966,6 +1070,20 @@ pub fn resolver_jogo(launch: Option<&str>, exe: Option<&Path>, install_dir: &Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_revela_executavel_sem_confundir_o_processo_de_um_atalho() {
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(local_no_finder(&exe, None, &exe), Some(exe.clone()));
+        assert_eq!(local_no_finder(Path::new("atalho.lnk"), None, &exe), None);
+        assert_eq!(local_no_finder(Path::new("atalho.url"), None, &exe), None);
+        assert!(hospedeiro_do_app(Path::new(
+            r"C:\Windows\System32\ApplicationFrameHost.EXE"
+        )));
+        assert!(!hospedeiro_do_app(Path::new(
+            r"C:\Windows\System32\notepad.exe"
+        )));
+    }
 
     #[test]
     fn identidade_steam_sem_argumentos_extras() {

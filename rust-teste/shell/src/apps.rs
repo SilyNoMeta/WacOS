@@ -2075,12 +2075,11 @@ pub fn set_open_at_login(a: &App, on: bool) {
     }
 }
 pub fn show_in_finder(a: &App) {
-    let mut target = a.exe.clone();
-    if target.is_empty() && a.launch.to_lowercase().ends_with(".lnk") {
-        target = read_link(&a.launch).0;
+    let aumid = a.launch.strip_prefix("shell:AppsFolder\\").filter(|id| !id.is_empty())
+        .or_else(|| a.id.strip_prefix("aumid:"));
+    let path = acoes_app::local_no_finder(std::path::Path::new(&a.launch), aumid, std::path::Path::new(&a.exe));
+    if !path.as_deref().is_some_and(acoes_app::abrir_local) {
+        let texto = path.as_deref().map_or_else(|| a.name.as_str().into(), std::path::Path::to_string_lossy);
+        crate::alertas::informar(&tr("Não foi possível abrir o local."), &texto, "");
     }
-    if target.is_empty() {
-        target = a.launch.clone();
-    }
-    shell::abrir(Some("open"), &s().finder_exe.clone(), &format!("\"{target}\""), "", SW_SHOWNORMAL);
 }
