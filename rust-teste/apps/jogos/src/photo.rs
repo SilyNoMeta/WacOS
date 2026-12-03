@@ -12,13 +12,20 @@ struct Entry {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FixturePage {
+    Home,
+    Library,
+}
+
+#[derive(Deserialize)]
 struct Fixture {
     games: Vec<Entry>,
+    page: Option<FixturePage>,
     selected: Option<usize>,
-    settings: Option<bool>,
     details: Option<bool>,
-    rtx: Option<bool>,
-    verified: Option<Vec<usize>>,
+    #[serde(default)]
+    recently_played: Vec<usize>,
 }
 
 pub(super) fn requested_size() -> Option<(i32, i32)> {
@@ -76,21 +83,16 @@ pub(super) fn configure() -> bool {
         })
         .collect();
     a.selected = fixture.selected.map(|index| index.to_string());
-    a.settings = fixture.settings.unwrap_or(false);
-    if fixture.rtx.unwrap_or(false) {
-        let mut engine = encore::Encore::default();
-        engine.rtx = true;
-        engine.gui = Some(PathBuf::from("RTX Encore Hub.exe"));
-        a.encore = Some(engine);
-        a.prefs.encore_enabled = true;
-        a.installed = fixture
-            .verified
-            .unwrap_or_default()
-            .into_iter()
-            .map(|index| (index.to_string(), encore::InstallKind::Hub))
-            .collect();
-    }
+    a.page = match fixture.page {
+        Some(FixturePage::Library) => Page::Library,
+        Some(FixturePage::Home) | None => Page::Home,
+    };
+    a.prefs.recently_played = fixture
+        .recently_played
+        .into_iter()
+        .filter_map(|index| a.games.get(index).map(|game| game.id.clone()))
+        .collect();
     recount();
-    state().details = fixture.details.unwrap_or(false);
+    state().details = fixture.details.unwrap_or(false) && selected().is_some();
     true
 }
