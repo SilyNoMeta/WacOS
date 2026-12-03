@@ -1110,6 +1110,18 @@ impl Scrollbar {
         ((y - self.track.top - grab * thumb_height) / travel).clamp(0.0, 1.0) * self.limit
     }
 }
+#[cfg(test)]
+#[test]
+fn scrollbar_drag_preserves_grab_point_and_clamps_at_track_ends() {
+    let bar = Scrollbar {
+        track: rf(84.0, 100.0, 94.0, 300.0),
+        thumb: rf(87.0, 160.0, 94.0, 200.0),
+        limit: 800.0,
+    };
+    assert_eq!(bar.scroll_for(170.0, 0.25), 300.0);
+    assert_eq!(bar.scroll_for(90.0, 0.25), 0.0);
+    assert_eq!(bar.scroll_for(310.0, 0.25), 800.0);
+}
 fn scrollbar() -> Option<Scrollbar> {
     let (width, _) = client();
     let (top, bottom, limit) = (list_top(), list_bottom(), max_scroll());

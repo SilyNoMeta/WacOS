@@ -193,7 +193,7 @@ fn tz_info(nome: &str) -> Option<DYNAMIC_TIME_ZONE_INFORMATION> {
         if unsafe { EnumDynamicTimeZoneInformation(k, &mut d) } != 0 {
             break;
         }
-        if from_w(&d.TimeZoneKeyName) == nome {
+        if from_w(&d.TimeZoneKeyName).eq_ignore_ascii_case(nome) {
             a().tz_cache.push((nome.into(), d));
             return Some(d);
         }
