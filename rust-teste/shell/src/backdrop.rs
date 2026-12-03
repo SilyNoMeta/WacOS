@@ -865,7 +865,10 @@ pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_fr
         && e.h == hgt
         && e.pieces.len() == pieces.len()
         && e.piece_tint.r == tint.r
+        && e.piece_tint.g == tint.g
+        && e.piece_tint.b == tint.b
         && e.piece_tint.a == tint.a
+        && e.piece_frost == min_frost
         && e.pieces.iter().zip(pieces).all(|(a, b)| a.r.left == b.r.left && a.r.top == b.r.top && a.r.right == b.r.right && a.r.bottom == b.r.bottom && a.radius == b.radius && a.goo == b.goo && a.broken == b.broken && a.circ.len() == b.circ.len());
     if same {
         if e.real {

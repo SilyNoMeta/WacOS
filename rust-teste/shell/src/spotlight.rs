@@ -511,6 +511,29 @@ fn golden_launchpad() -> bool {
     liquid::on() && liquid::golden() && s().mode == 1
 }
 
+fn golden_search_glass() -> bool {
+    liquid::golden() && s().mode == 0
+}
+
+fn golden_glass_shapes(st: &S) -> ([(RectF, f32); 2], usize) {
+    let mut shapes = [(RectF::default(), 0.0); 2];
+    if golden_launchpad() {
+        shapes[0] = (rf(0.0, 0.0, st.w, st.h), LAUNCHPAD_RADIUS);
+        return (shapes, 1);
+    }
+    if !golden_search_glass() {
+        return (shapes, 0);
+    }
+    let bar_width = st.w.min(GG_BAR_W);
+    let x = (st.w - bar_width) / 2.0;
+    shapes[0] = (rf(x, 0.0, x + bar_width, st.field_h), st.field_h / 2.0);
+    if st.h > st.field_h + 1.5 {
+        shapes[1] = (rf(0.0, st.field_h + st.gg_gap, st.w, st.h), 30.0);
+        return (shapes, 2);
+    }
+    (shapes, 1)
+}
+
 fn launchpad_monitor() -> Option<(RECT, f32)> {
     unsafe {
         let mut mouse = POINT::default();
@@ -2286,11 +2309,11 @@ struct Pal {
 }
 fn colors() -> Pal {
     let p = |a: [Cor; 8]| Pal { tint: a[0], text: a[1], text2: a[2], sep: a[3], sel: a[4], hi: a[5], card: a[6], place: a[7] };
-    if golden_launchpad() {
+    if golden_launchpad() || golden_search_glass() {
         return if ui::dark() {
-            p([col(0.13, 0.15, 0.19, 0.82), col(0.97, 0.97, 1.0, 1.0), col(0.80, 0.82, 0.87, 1.0), col(0.86, 0.89, 0.95, 0.16), col(0.23, 0.54, 0.97, 1.0), col(0.62, 0.77, 1.0, 0.18), col(0.65, 0.71, 0.83, 0.12), col(0.82, 0.84, 0.91, 1.0)])
+            p([col(0.13, 0.15, 0.19, 0.51), col(0.97, 0.97, 1.0, 1.0), col(0.80, 0.82, 0.87, 1.0), col(0.86, 0.89, 0.95, 0.16), col(0.23, 0.54, 0.97, 1.0), col(0.62, 0.77, 1.0, 0.18), col(0.65, 0.71, 0.83, 0.12), col(0.82, 0.84, 0.91, 1.0)])
         } else {
-            p([col(0.90, 0.93, 0.98, 0.79), col(0.12, 0.15, 0.23, 1.0), col(0.21, 0.26, 0.37, 1.0), col(0.16, 0.23, 0.39, 0.17), col(0.13, 0.40, 0.83, 1.0), col(0.40, 0.57, 0.88, 0.23), col(0.52, 0.64, 0.86, 0.13), col(0.28, 0.34, 0.46, 1.0)])
+            p([col(0.90, 0.93, 0.98, 0.51), col(0.12, 0.15, 0.23, 1.0), col(0.21, 0.26, 0.37, 1.0), col(0.16, 0.23, 0.39, 0.17), col(0.13, 0.40, 0.83, 1.0), col(0.40, 0.57, 0.88, 0.23), col(0.52, 0.64, 0.86, 0.13), col(0.28, 0.34, 0.46, 1.0)])
         };
     }
     // macOS 27: sempre escuro e esfumado, com texto branco, também no modo claro
@@ -2678,7 +2701,7 @@ fn tinta_gg() -> Cor {
     col(0.09, 0.07, 0.06, a)
 }
 fn tahoe_tint() -> Cor {
-    if golden_launchpad() { return colors().tint; }
+    if golden_launchpad() || golden_search_glass() { return colors().tint; }
     let gg = liquid::golden();
     if gg {
         tinta_gg()
@@ -2688,6 +2711,16 @@ fn tahoe_tint() -> Cor {
         col(0.148, 0.148, 0.155, 0.81)
     } else {
         col(0.986, 0.986, 0.99, 0.74)
+    }
+}
+unsafe fn golden_glass_rim(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, r: RectF, radius: f32, dark: bool) {
+    let outline = if dark { col(0.01, 0.02, 0.04, 0.44) } else { col(0.05, 0.09, 0.16, 0.25) };
+    let highlight = if dark { col(0.88, 0.93, 1.0, 0.20) } else { col(1.0, 1.0, 1.0, 0.63) };
+    for (inset, stroke) in [(0.5, outline), (1.5, highlight)] {
+        let edge = rf(r.left + inset, r.top + inset, r.right - inset, r.bottom - inset);
+        let corner = (radius - inset).max(0.0);
+        br.SetColor(&stroke);
+        dc.DrawRoundedRectangle(&comum::rr(edge, corner, corner), br, 1.0, None);
     }
 }
 pub fn paint() {
@@ -2752,10 +2785,14 @@ pub fn paint() {
             pcs.push(backdrop::Piece { r: rf(0.0, 0.0, cw * k, h * k), radius: spot_r(h).min(h / 2.0) * k, ..Default::default() });
         }
         backdrop::set_pieces(st.back, st.w * k, h * k, &pcs, tint, 10.0);
-    } else if golden_launchpad() {
-        let pieces = [backdrop::Piece { r: rf(0.0, 0.0, st.w * k, h * k), radius: LAUNCHPAD_RADIUS * k, ..Default::default() }];
-        if real { backdrop::set_pieces(st.back, st.w * k, h * k, &pieces, tint, 10.0); }
-        else { backdrop::set(st.back, st.w * k, h * k, LAUNCHPAD_RADIUS * k, tint); }
+    } else if golden_launchpad() || golden_search_glass() {
+        let (shapes, count) = golden_glass_shapes(st);
+        let pieces: Vec<_> = shapes[..count].iter().map(|(r, radius)| backdrop::Piece {
+            r: rf(r.left * k, r.top * k, r.right * k, r.bottom * k),
+            radius: radius * k,
+            ..Default::default()
+        }).collect();
+        backdrop::set_pieces(st.back, st.w * k, h * k, &pieces, tint, 10.0);
     } else if liquid::golden() && real {
         let fpw = st.w.min(GG_BAR_W);
         let fx = (st.w - fpw) / 2.0;
@@ -2851,6 +2888,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
     let h = st.h;
     let gg = liquid::golden();
     let launchpad = golden_launchpad();
+    let search_glass = golden_search_glass();
     let tint = tahoe_tint();
     let mut base = Matrix3x2::default();
     dc.GetTransform(&mut base);
@@ -2858,10 +2896,13 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
         dc.SetTransform(&mat::mul(&mat::scale(scale, scale, w_ / 2.0, fh / 2.0), &base));
         push_op(dc, fade, None);
     }
+    let (glass_shapes, glass_count) = golden_glass_shapes(st);
     // na foto, o vidro da janela de baixo
     if st.foto.is_some() {
-        if launchpad {
-            backdrop::foto_vidro(dc, rf(0.0, 0.0, w_, h), LAUNCHPAD_RADIUS, tint);
+        if glass_count > 0 {
+            for &(shape, radius) in &glass_shapes[..glass_count] {
+                backdrop::foto_vidro(dc, shape, radius, tint);
+            }
         } else if gg {
             let fpw = w_.min(GG_BAR_W);
             let fx = (w_ - fpw) / 2.0;
@@ -2880,6 +2921,9 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
     let compact_ = !launchpad && liquid::on() && mt < 0.995;
     let (ca, cdx) = (1.0 - mt, pw - pill_w());
     let dark = ui::dark();
+    for &(shape, radius) in &glass_shapes[..glass_count] {
+        golden_glass_rim(dc, &br, shape, radius, dark);
+    }
     if compact_ {
         // cápsula + 4 círculos: contorno fino em cada peça e os símbolos
         let ce = cap_end(pw);
@@ -2936,20 +2980,6 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
             }
             dc.PopLayer();
         }
-    } else if launchpad {
-        let panel = rf(0.5, 0.5, w_ - 0.5, h - 0.5);
-        let alpha = if st.glass || st.foto.is_some() { 0.19 } else { 0.93 };
-        let (top, bottom) = if dark {
-            (col(0.22, 0.24, 0.29, alpha), col(0.11, 0.14, 0.20, alpha))
-        } else {
-            (col(0.99, 0.95, 0.94, alpha), col(0.88, 0.93, 1.0, alpha))
-        };
-        if let Some(material) = grad(&rt, pt(0.0, 0.0), pt(w_ * 0.76, h), &[(0.0, top), (1.0, bottom)]) {
-            dc.FillRoundedRectangle(&comum::rr(panel, LAUNCHPAD_RADIUS, LAUNCHPAD_RADIUS), &material);
-        }
-        let rim = if dark { col(0.78, 0.83, 0.93, 0.37) } else { col(1.0, 1.0, 1.0, 0.84) };
-        br.SetColor(&rim);
-        dc.DrawRoundedRectangle(&comum::rr(panel, LAUNCHPAD_RADIUS, LAUNCHPAD_RADIUS), &br, 0.9, None);
     } else if liquid::on() {
         if (!backdrop::liquid() || backdrop::real()) && !gg {
             liquid::rim0(&rt, rf(0.0, 0.0, w_, h), r_, dark);
@@ -2958,23 +2988,25 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
         br.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.14) } else { col(0.0, 0.0, 0.0, 0.10) });
         dc.DrawRoundedRectangle(&comum::rr(rf(0.5, 0.5, w_ - 0.5, h - 0.5), r_ - 0.5, r_ - 0.5), &br, 1.0, None);
     }
-    // Golden Gate: a barra é uma cápsula escura e esfumada, com texto branco, centrada quando o painel é mais largo
+    // Golden Gate: a cápsula fica centrada quando o painel de resultados é mais largo.
     let fpw = if launchpad { w_ } else if gg { w_.min(GG_BAR_W) } else { pw };
     let fx0 = if gg && !launchpad { (w_ - fpw) / 2.0 } else { 0.0 };
     let mut pf = p;
     let mut field_old = Matrix3x2::default();
     dc.GetTransform(&mut field_old);
     if gg && !launchpad {
-        pf.text = col(1.0, 1.0, 1.0, 0.96);
-        pf.text2 = col(1.0, 1.0, 1.0, 0.62);
-        pf.place = col(1.0, 1.0, 1.0, 0.50);
         let bar = rf(fx0, 0.0, fx0 + fpw, fh);
-        if let Some(lb) = grad(&rt, pt(0.0, 0.0), pt(0.0, fh), &[(0.0, col(0.0, 0.0, 0.0, 0.88)), (1.0, col(0.10, 0.08, 0.07, 0.62))]) {
-            dc.FillRoundedRectangle(&comum::rr(bar, fh / 2.0, fh / 2.0), &lb);
-        }
-        liquid::rim(&rt, bar, fh / 2.0, true, 0.8, 1.0, -1.0, -1.0);
-        if h > fh + 1.5 {
-            liquid::rim(&rt, rf(0.0, fh + st.gg_gap, w_, h), 30.0, dark, 0.8, 1.0, -1.0, -1.0);
+        if !search_glass {
+            pf.text = col(1.0, 1.0, 1.0, 0.96);
+            pf.text2 = col(1.0, 1.0, 1.0, 0.62);
+            pf.place = col(1.0, 1.0, 1.0, 0.50);
+            if let Some(lb) = grad(&rt, pt(0.0, 0.0), pt(0.0, fh), &[(0.0, col(0.0, 0.0, 0.0, 0.88)), (1.0, col(0.10, 0.08, 0.07, 0.62))]) {
+                dc.FillRoundedRectangle(&comum::rr(bar, fh / 2.0, fh / 2.0), &lb);
+            }
+            liquid::rim(&rt, bar, fh / 2.0, true, 0.8, 1.0, -1.0, -1.0);
+            if h > fh + 1.5 {
+                liquid::rim(&rt, rf(0.0, fh + st.gg_gap, w_, h), 30.0, dark, 0.8, 1.0, -1.0, -1.0);
+            }
         }
         dc.SetTransform(&mat::mul(&mat::trans(fx0 + 18.0, 0.0), &field_old));
     }
@@ -5076,7 +5108,7 @@ fn open_with(mode: i32) {
         st.h = st.field_h;
         st.scroll_now = 0.0;
     }
-    if !st.visible && liquid::golden() && !golden_launchpad() && st.foto.is_none() {
+    if !st.visible && liquid::golden() && !golden_launchpad() && !golden_search_glass() && st.foto.is_none() {
         mede_fundo();
         log!("spotlight: fundo atrás do painel {:.2} (tinta {:.0} %)", st.fundo_lum, tinta_gg().a * 100.0);
     }

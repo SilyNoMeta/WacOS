@@ -397,12 +397,9 @@ pub mod rg {
                 if let Some(e) = st().entries.get_mut(&k) {
                     // issue #538: a peça passou para outro monitor (ou voltou): fosco lá, vidro real aqui
                     let dentro = no_monitor(e.hwnd);
-                    if e.real && !dentro {
-                        use_(e, true);
-                        continue;
-                    }
-                    if e.real_fora && dentro {
-                        use_(e, true);
+                    if (e.real && !dentro) || (e.real_fora && dentro) {
+                        // Reaplica também as máscaras e a tinta das peças para o novo fundo.
+                        let _ = apply(e);
                         continue;
                     }
                     if e.real && win_rect(e.hwnd) != e.last_rect {
