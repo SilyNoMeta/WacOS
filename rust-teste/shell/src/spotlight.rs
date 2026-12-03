@@ -6,6 +6,8 @@
 //! Aprende o que é aberto (spotlight-uso.txt) e usa a contagem do Windows (UserAssist).
 #![allow(dead_code)]
 
+mod processes;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -52,6 +54,7 @@ const HEAD_H: f32 = 28.0;
 const TILE: f32 = 86.0;
 const TILE_GAP: f32 = 10.0;
 const MAX_LIST_H: f32 = 470.0;
+const ACTION_FOOTER: f32 = 34.0;
 const CHIPS_H: f32 = 42.0;
 const GG_BAR_W: f32 = 520.0;
 const LEO_ROW: f32 = 20.0;
@@ -68,6 +71,8 @@ const WM_SP_FRAME: u32 = WM_APP + 63;
 const WM_SP_SUGG: u32 = WM_APP + 64;
 const WM_SP_FORA: u32 = WM_APP + 65;
 const WM_SP_VOZ: u32 = WM_APP + 66; // voz.rs: o texto falado (ditado pelo microfone do campo)
+const WM_SP_PROCESSES: u32 = WM_APP + 67;
+const WM_SP_INDEX_WAIT: u32 = WM_APP + 68;
 const T_SEARCH: usize = 1;
 const T_CARET: usize = 2;
 const T_ICONS: usize = 3;
@@ -91,6 +96,9 @@ enum Kind {
     Calc = 7,
     Web = 8,
     Ai = 9,
+    Command,
+    Process,
+    Status,
 }
 const KINDS: [Kind; 10] = [Kind::App, Kind::Setting, Kind::Doc, Kind::Folder, Kind::Image, Kind::Media, Kind::Other, Kind::Calc, Kind::Web, Kind::Ai];
 #[derive(Clone)]
@@ -342,6 +350,9 @@ struct S {
     sel: i32,
     scroll: f32,
     files: Vec<Res>,
+    index_waiting: bool,
+    files_done: bool,
+    process_results: Option<Result<Vec<processes::Target>>>,
     calc: String,
     sugg: Vec<String>,
     sugg_for: String,
@@ -417,6 +428,9 @@ fn s() -> &'static mut S {
         sel: -1,
         scroll: 0.0,
         files: Vec::new(),
+        index_waiting: false,
+        files_done: false,
+        process_results: None,
         calc: String::new(),
         sugg: Vec::new(),
         sugg_for: String::new(),
@@ -1118,8 +1132,8 @@ fn kind_of(path: &str, dir: bool) -> Kind {
     }
 }
 /// Com o índice próprio pronto (indice.rs): tudo na memória, milissegundos. Sem ele (abrindo): o do Windows Search por
-/// ADO, como no C++ (só pelo nome, os mais usados recentemente primeiro). Sem nenhum dos dois (modo foto, serviço parado)
-/// a busca anda pelas pastas do usuário (Mesa, Documentos, Downloads, Imagens, Músicas, Vídeos) até 3 níveis, pelo nome
+/// ADO, como no C++ (só pelo nome, os mais usados recentemente primeiro). Só o modo foto, que não inicia o índice,
+/// usa uma varredura temporária das pastas do usuário.
 fn search_files(gen: i32, q: String) {
     let fq = fold(&q);
     let mut out: Vec<Res> = Vec::new();
@@ -1160,8 +1174,18 @@ fn search_files(gen: i32, q: String) {
             if gen != GEN.load(Ordering::Relaxed) || !post(WM_SP_FILES, gen as usize, b as isize) {
                 unsafe { drop(Box::from_raw(b)) };
             }
-            return;
+        } else if gen == GEN.load(Ordering::Relaxed) {
+            post(WM_SP_INDEX_WAIT, gen as usize, 0);
         }
+        // A pesquisa do Windows cobre o intervalo até o índice local estar pronto.
+        while gen == GEN.load(Ordering::Relaxed) {
+            if indice::ready() {
+                search_files(gen, q);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        return;
     }
     let dirs = [&FOLDERID_Desktop, &FOLDERID_Documents, &FOLDERID_Downloads, &FOLDERID_Pictures, &FOLDERID_Music, &FOLDERID_Videos];
     let mut stack: Vec<(String, i32)> = dirs.iter().map(|id| (menubar::known_folder(id), 0)).filter(|d| !d.0.is_empty()).collect();
@@ -1255,6 +1279,9 @@ fn icon_worker() {
     }
 }
 fn request_icon(r: &Res, px: i32) {
+    if matches!(r.kind, Kind::Command | Kind::Process | Kind::Status) {
+        return;
+    }
     let key = icon_key(r);
     if key == "calc" || key == "web" {
         return;
@@ -1419,6 +1446,8 @@ fn section(k: Kind) -> String {
         Kind::Web => tr("Web"),
         Kind::Ai => "Siri".into(),
         Kind::Other => tr("Outros"),
+        Kind::Process => tr("Processos locais"),
+        Kind::Command | Kind::Status => tr("Comandos"),
     }
 }
 // ---- sugestões do Google (spotlight_google=0 desliga): o texto digitado vai para suggestqueries.google.com
@@ -1666,6 +1695,50 @@ fn push_res(r: Res, ty: RowType) -> i32 {
     st.rows.push(row("", i, ty));
     i
 }
+fn command_shortcuts() {
+    let process = format!("{} ", tr("processo"));
+    let port = format!("{} ", tr("porta"));
+    for (name, command, hint) in [
+        ("Buscar um processo", process, "Use o nome do executável ou o PID"),
+        ("Buscar uma porta local", port, "Exemplo: port 3000"),
+    ] {
+        push_res(res(Kind::Command, &tr(name), &command, &tr(hint), 0), RowType::Row);
+    }
+}
+
+fn build_process_results() {
+    let st = s();
+    let Some(command) = processes::query(&st.query) else { return };
+    let (heading, instruction) = match command {
+        processes::Query::Process(arg) => (tr("Processos locais"), arg.is_empty().then_some("Digite o nome do executável ou o PID.")),
+        processes::Query::Port(arg) => (tr("Portas TCP e UDP locais"), arg.parse::<u16>().ok().filter(|&p| p > 0).is_none().then_some("Digite uma porta entre 1 e 65535.")),
+    };
+    if !liquid::golden() {
+        st.rows.push(row(&heading, -1, RowType::Head));
+    }
+    let entries = st.process_results.as_ref().and_then(|result| result.as_ref().ok());
+    if let Some(targets) = entries.filter(|targets| !targets.is_empty()) {
+        let rows: Vec<_> = targets.iter().map(|target| {
+            let mut details = format!("PID {}", target.pid);
+            if !target.endpoints.is_empty() {
+                let addresses = target.endpoints.iter().map(ToString::to_string).collect::<Vec<_>>().join(" · ");
+                details = format!("{details} · {addresses}");
+            }
+            res(Kind::Process, &target.name, &target.pid.to_string(), &details, 0)
+        }).collect();
+        for result in rows {
+            push_res(result, RowType::Row);
+        }
+        s().sel = s().rows.iter().position(|row| row.res >= 0).unwrap_or_default() as i32;
+    } else {
+        let message = instruction.unwrap_or(match &st.process_results {
+            None => "Buscando no computador…",
+            Some(Ok(_)) => "Nenhum resultado local.",
+            Some(Err(_)) => "Não foi possível consultar os resultados locais.",
+        });
+        push_res(res(Kind::Status, &tr(message), "", "", 0), RowType::Row);
+    }
+}
 fn build_mode() {
     let st = s();
     match st.mode {
@@ -1716,6 +1789,8 @@ fn build_mode() {
             }
         }
         3 => {
+            st.rows.push(row(&tr("Comandos"), -1, RowType::Head));
+            command_shortcuts();
             st.rows.push(row(&tr("Sugestões"), -1, RowType::Head));
             for (name, _, id) in SETTINGS {
                 push_res(res(Kind::Setting, &tr(name), id, "", 0), RowType::Row);
@@ -1736,9 +1811,13 @@ fn rebuild() {
     st.can_more.clear();
     st.sel = -1;
     st.scroll = 0.0;
+    if processes::query(&st.query).is_some() {
+        build_process_results();
+        return;
+    }
     let q = fold(&st.query).trim_end().to_string();
     if q.is_empty() {
-        if mode_panel() {
+        if st.mode == 3 || mode_panel() {
             build_mode();
         } else if liquid::golden() && st.mode == 0 {
             // macOS 27: com o campo vazio, a lista mostra os modos com os atalhos à direita
@@ -1751,6 +1830,14 @@ fn rebuild() {
         return;
     }
     let mut apps_r: Vec<Res> = Vec::new();
+    if matches!(st.mode, 0 | 3) && q.chars().count() >= 2 {
+        let proposals = [(tr("Buscar um processo"), tr("processo")), (tr("Buscar uma porta local"), tr("porta"))];
+        for (name, command) in proposals {
+            if fold(&name).contains(&q) || fold(&command).starts_with(&q) {
+                push_res(res(Kind::Command, &name, &format!("{command} "), "", 0), RowType::Row);
+            }
+        }
+    }
     with_dados(|d| {
         for a in &d.apps {
             let mut sc = score(&a.name, &q);
@@ -1863,6 +1950,11 @@ fn rebuild() {
     take(&set_r, Kind::Setting, 5, &mut groups);
     for k in [Kind::Doc, Kind::Folder, Kind::Image, Kind::Media, Kind::Other] {
         take(&files, k, if k == Kind::Image { 14 } else { 4 }, &mut groups);
+    }
+    if st.index_waiting && matches!(st.mode, 0 | 2) {
+        groups.push((tr("Arquivos"), vec![res(Kind::Status, &tr("Índice de arquivos indisponível. Preparando o índice local…"), "", "", 0)]));
+    } else if st.mode == 2 && st.files_done && !groups.iter().any(|(_, entries)| entries.iter().any(action_result)) {
+        groups.push((tr("Arquivos"), vec![res(Kind::Status, &tr("Nenhum arquivo encontrado."), "", "", 0)]));
     }
     if st.mode == 0 {
         let mut web = vec![res(Kind::Web, &format!("{}{}”", tr("Pesquisar no Google por “"), st.query), &st.query.clone(), "", 0)];
@@ -2013,7 +2105,55 @@ fn panel_h() -> f32 {
         return st.field_h;
     }
     let lt = list_top();
-    lt + (MAX_LIST_H - (lt - st.field_h - 1.0)).min(layout())
+    let footer = footer_height(st);
+    lt + (MAX_LIST_H - footer - (lt - st.field_h - 1.0)).min(layout()) + footer
+}
+
+fn action_result(result: &Res) -> bool {
+    result.kind == Kind::Process
+        || matches!(result.kind, Kind::App | Kind::Doc | Kind::Folder | Kind::Image | Kind::Media | Kind::Other)
+            && std::path::Path::new(&result.target).is_absolute()
+}
+
+fn selected_result(st: &S) -> Option<&Res> {
+    let row = st.rows.get(st.sel as usize)?;
+    st.res.get(row.res as usize)
+}
+
+fn footer_height(st: &S) -> f32 {
+    if st.res.iter().any(action_result) { ACTION_FOOTER } else { 0.0 }
+}
+
+fn footer_button(st: &S, height: f32) -> RectF {
+    rf(st.w - 151.0, height - ACTION_FOOTER + 4.0, st.w - 12.0, height - 5.0)
+}
+
+unsafe fn paint_action_footer(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, st: &S, p: &Pal, height: f32) {
+    if footer_height(st) == 0.0 || height < list_top() + ACTION_FOOTER + 3.0 {
+        return;
+    }
+    let y = height - ACTION_FOOTER;
+    let (left, right) = (18.0, st.w - 18.0);
+    br.SetColor(&p.sep);
+    rt.DrawLine(pt(left, y), pt(right, y), br, 1.0, None);
+    if let Some(result) = selected_result(st).filter(|r| action_result(r)) {
+        let button = footer_button(st, height);
+        br.SetColor(&p.hi);
+        rt.FillRoundedRectangle(&comum::rr(button, 8.0, 8.0), br);
+        text(rt, &format!("{}  Ctrl+K", tr("Ações")), &tf(TF_CHIP), button, br, p.text);
+        let detail = if result.kind == Kind::Process {
+            process_target(st, result).map(|target| {
+                if target.endpoints.is_empty() && !target.path.is_empty() {
+                    format!("PID {} · {}", target.pid, target.path)
+                } else {
+                    result.detail.clone()
+                }
+            }).unwrap_or_default()
+        } else {
+            result.target.clone()
+        };
+        text(rt, &detail, &tf(TF_ROW), rf(left, y + 1.0, button.left - 10.0, height - 2.0), br, p.text2);
+    }
 }
 fn sc() -> f32 {
     if s().foto.is_some() {
@@ -2073,6 +2213,12 @@ fn sym(rt: &ID2D1RenderTarget, name: &str, r: RectF, br: &ID2D1SolidColorBrush) 
     unsafe { simbolo::draw(rt, name, r, &br.cast().unwrap()) }
 }
 unsafe fn draw_icon(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, r: &Res, bx: RectF, p: &Pal) {
+    if matches!(r.kind, Kind::Command | Kind::Process | Kind::Status) {
+        br.SetColor(&p.text2);
+        let symbol = if r.kind == Kind::Status { "info.circle" } else { "terminal" };
+        sym(rt, symbol, bx, br);
+        return;
+    }
     if r.kind == Kind::Ai {
         br.SetColor(&col(0.62, 0.38, 1.0, 1.0));
         let k = (bx.right - bx.left) * 0.12;
@@ -2158,6 +2304,7 @@ fn accessory(r: &Res) -> String {
         }
         Kind::Web => "\u{2197}".into(),
         Kind::Calc => tr("Calculadora"),
+        Kind::Process | Kind::Command => r.detail.clone(),
         _ => r.detail.rsplit('\\').next().unwrap_or(&r.detail).to_string(),
     }
 }
@@ -2345,7 +2492,7 @@ fn paint_leopard() {
             let top = list_top();
             br.SetColor(&col(0.0, 0.0, 0.0, 0.14));
             dc.FillRectangle(&rf(0.0, top - 1.0, w_, top), &br);
-            dc.PushAxisAlignedClip(&rf(0.0, top, w_, h - 1.0), D2D1_ANTIALIAS_MODE_ALIASED);
+            dc.PushAxisAlignedClip(&rf(0.0, top, w_, (h - footer_height(st) - 1.0).max(top)), D2D1_ANTIALIAS_MODE_ALIASED);
             br.SetColor(&col(0.93, 0.93, 0.94, 1.0));
             dc.FillRectangle(&rf(0.0, top, LEO_COL, h), &br);
             br.SetColor(&col(0.0, 0.0, 0.0, 0.10));
@@ -2391,6 +2538,7 @@ fn paint_leopard() {
                 dc.DrawText(&w(&rs.name), &tf_n, &rf(LEO_COL + 30.0, r.top, w_ - 8.0, r.bottom), &br, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
             }
             dc.PopAxisAlignedClip();
+            paint_action_footer(&rt, &br, st, &p, h);
         }
         dc.PopLayer();
     }
@@ -2762,7 +2910,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
                 x = c.right + 8.0;
             }
         }
-        dc.PushAxisAlignedClip(&rf(0.0, lt, w_, h - 1.0), D2D1_ANTIALIAS_MODE_ALIASED);
+        dc.PushAxisAlignedClip(&rf(0.0, lt, w_, (h - footer_height(st) - 1.0).max(lt)), D2D1_ANTIALIAS_MODE_ALIASED);
         // macOS 27: o que rola some esmaecendo nos 26 de cima da lista
         let mut edge = false;
         if gg && st.scroll_now > 0.5 {
@@ -2995,6 +3143,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
             dc.PopLayer();
             dc.SetTransform(&list_old);
         }
+        paint_action_footer(&rt, &br, st, &p, h);
     }
     if !in_glass {
         dc.PopLayer();
@@ -3123,7 +3272,7 @@ fn step() -> bool {
     moving |= ease(&mut st.pill, tw, 0.055);
     moving |= now - st.list_in < 260.0;
     let target_h = panel_h();
-    let list_h = (target_h - list_top()).max(0.0);
+    let list_h = (target_h - list_top() - footer_height(st)).max(0.0);
     if liquid::golden() {
         // macOS 27: o painel não cresce; aparece do tamanho final, esmaecido, em ~140 ms
         if st.h <= fh + 1.5 && target_h > fh + 1.5 {
@@ -3196,13 +3345,17 @@ fn refresh() {
 fn query_changed() {
     let st = s();
     st.files.clear();
+    st.index_waiting = false;
+    st.files_done = false;
+    st.process_results = None;
     st.more.clear();
     GEN.fetch_add(1, Ordering::Relaxed);
     refresh();
     unsafe {
         let _ = KillTimer(st.wnd, T_SEARCH);
         if fold(&st.query).chars().count() >= 2 {
-            SetTimer(st.wnd, T_SEARCH, 140, None);
+            let delay = if processes::query(&st.query).is_some() || indice::ready() { 45 } else { 100 };
+            SetTimer(st.wnd, T_SEARCH, delay, None);
         }
         st.caret_on = true;
         SetTimer(st.wnd, T_CARET, 530, None);
@@ -3279,12 +3432,87 @@ fn copy_text(t: &str) {
         }
     }
 }
+fn process_target<'a>(st: &'a S, result: &Res) -> Option<&'a processes::Target> {
+    let pid = result.target.parse::<u32>().ok()?;
+    st.process_results.as_ref()?.as_ref().ok()?.iter().find(|target| target.pid == pid)
+}
+
+fn confirm_process_stop(target: processes::Target) {
+    let executable = target.path.clone();
+    let body = tr("Encerrar {nome} (PID {pid}) imediatamente? O trabalho não salvo pode ser perdido.")
+        .replace("{nome}", &target.name).replace("{pid}", &target.pid.to_string());
+    close(false);
+    crate::alertas::confirm(&tr("Encerrar processo?"), &body, &tr("Encerrar agora"), Box::new(move || {
+        if let Err(error) = target.stop() {
+            let detail = match error {
+                processes::StopError::Protected => "O processo está protegido ou não permite o encerramento com as permissões atuais.",
+                processes::StopError::Stale => "O processo selecionado já saiu ou o PID pertence a outra instância.",
+                processes::StopError::PortChanged => "O processo selecionado já não possui essa porta.",
+                processes::StopError::Unavailable => "O Windows não conseguiu encerrar o processo selecionado.",
+            };
+            crate::alertas::informar(&tr("Não foi possível encerrar o processo"), &tr(detail), &target.path);
+        }
+    }), &executable);
+}
+
+fn row_actions(h: HWND, index: i32) {
+    let st = s();
+    let Some(result) = st.rows.get(index as usize).and_then(|row| st.res.get(row.res as usize)).cloned().filter(action_result) else {
+        return;
+    };
+    let target = process_target(st, &result).cloned().filter(|_| result.kind == Kind::Process);
+    let commands = if let Some(target) = &target {
+        vec![
+            MItem::new(tr("Encerrar processo…"), 1).icon(0xE711).disabled(!target.eligible()),
+            MItem::new(tr("Copiar PID"), 2).icon(0xE8C8),
+            MItem::new(tr("Copiar caminho"), 3).icon(0xE8C8).disabled(target.path.is_empty()),
+        ]
+    } else {
+        vec![
+            MItem::new(tr("Abrir"), 1).shortcut("Enter").icon(0xE8E5),
+            MItem::new(tr("Mostrar no Finder"), 2).shortcut("Ctrl+Enter").icon(0xE838),
+            MItem::new(tr("Copiar caminho"), 3).icon(0xE8C8),
+        ]
+    };
+    let k = sc();
+    let button = footer_button(st, st.h);
+    let mut origin = POINT { x: (button.left * k) as i32, y: (button.bottom * k) as i32 };
+    unsafe { let _ = comum::windows::Win32::Graphics::Gdi::ClientToScreen(h, &mut origin); }
+    let command = ctxmenu::show_items(h, origin, &commands);
+    if let Some(target) = target {
+        match command {
+            1 => confirm_process_stop(target),
+            2 => copy_text(&target.pid.to_string()),
+            3 => copy_text(&target.path),
+            _ => {}
+        }
+    } else {
+        match command {
+            1 => open_row(index, false),
+            2 => open_row(index, true),
+            3 => copy_text(&result.target),
+            _ => {}
+        }
+    }
+}
+
 fn open_row(rowi: i32, reveal: bool) {
     let st = s();
     if rowi < 0 || rowi as usize >= st.rows.len() || st.rows[rowi as usize].res < 0 {
         return;
     }
     let r = st.res[st.rows[rowi as usize].res as usize].clone();
+    match r.kind {
+        Kind::Process => { row_actions(st.wnd, rowi); return; }
+        Kind::Command => {
+            st.query = r.target;
+            st.sel_all = false;
+            query_changed();
+            return;
+        }
+        Kind::Status => return,
+        _ => {}
+    }
     if r.kind == Kind::App && !reveal {
         // aprende: este texto leva a este app
         let q = fold(&st.query).trim_end().to_string();
@@ -3447,7 +3675,7 @@ fn lp_pt(l: LPARAM) -> Ponto {
 /// linha/miniatura embaixo do ponto (coordenadas da janela)
 fn row_at(p: Ponto) -> i32 {
     let st = s();
-    if p.y <= list_top() {
+    if p.y <= list_top() || p.y >= st.h - footer_height(st) {
         return -1;
     }
     let y = p.y - list_top() + st.scroll;
@@ -3568,6 +3796,10 @@ fn row_menu(h: HWND, l: LPARAM, i: i32) {
     animate();
     paint();
     let r = st.res[st.rows[i as usize].res as usize].clone();
+    if r.kind == Kind::Process {
+        row_actions(h, i);
+        return;
+    }
     let (folder, path);
     if r.kind == Kind::App {
         if r.target.contains(":\\") {
@@ -3649,6 +3881,21 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
             paint();
             return LRESULT(0);
         }
+        WM_SP_PROCESSES => {
+            let results = Box::from_raw(l.0 as *mut Result<Vec<processes::Target>>);
+            if w.0 as i32 == GEN.load(Ordering::Relaxed) && st.open {
+                st.process_results = Some(*results);
+                refresh();
+            }
+            return LRESULT(0);
+        }
+        WM_SP_INDEX_WAIT => {
+            if w.0 as i32 == GEN.load(Ordering::Relaxed) && st.open {
+                st.index_waiting = true;
+                refresh();
+            }
+            return LRESULT(0);
+        }
         WM_SP_FILES | WM_SP_SUGG => {
             let keep_sel = |st: &mut S| {
                 let keep = if st.sel >= 0 && st.rows[st.sel as usize].res >= 0 { Some(icon_key(&st.res[st.rows[st.sel as usize].res as usize])) } else { None };
@@ -3662,6 +3909,8 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                     return LRESULT(0);
                 }
                 st.files = *v;
+                st.index_waiting = false;
+                st.files_done = true;
             } else {
                 let v = Box::from_raw(l.0 as *mut (String, Vec<String>));
                 if w.0 as i32 != GEN.load(Ordering::Relaxed) || !st.open {
@@ -3686,6 +3935,16 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                     let _ = KillTimer(h, T_SEARCH);
                     let q = st.query.trim_end().to_string();
                     let gen = GEN.load(Ordering::Relaxed);
+                    if processes::query(&q).is_some() {
+                        std::thread::spawn(move || {
+                            let Some(results) = processes::query(&q).and_then(processes::Query::execute) else { return };
+                            let payload = Box::into_raw(Box::new(results));
+                            if gen != GEN.load(Ordering::Relaxed) || !post(WM_SP_PROCESSES, gen as usize, payload as isize) {
+                                drop(Box::from_raw(payload));
+                            }
+                        });
+                        return LRESULT(0);
+                    }
                     let q2 = q.clone();
                     std::thread::spawn(move || search_files(gen, q2));
                     if !q.is_empty() && shell::setting("spotlight_google", "1") == "1" {
@@ -3851,6 +4110,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                     query_changed();
                 }
                 _ => match vk {
+                    0x4B if ctrl => row_actions(h, st.sel),
                     0x31..=0x34 if ctrl => {
                         // ⌘1–⌘4 do Mac: Aplicativos, Arquivos, Ações, Área de Transferência
                         if vk == 0x34 {
@@ -3883,6 +4143,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let p = lp_pt(l);
+            if footer_height(st) > 0.0 && inside(&footer_button(st, st.h), p) {
+                if m == WM_LBUTTONDOWN {
+                    row_actions(h, st.sel);
+                }
+                return LRESULT(0);
+            }
             if compact() && st.reveal {
                 // Tahoe: os círculos ao lado da cápsula
                 for i in 0..4 {
@@ -4057,7 +4323,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                 }
             }
             st.drag_pt = p;
-            let list_h = panel_h() - list_top();
+            let list_h = panel_h() - list_top() - footer_height(st);
             if p.y < list_top() + 24.0 {
                 st.scroll = (st.scroll - 14.0).max(0.0);
             } else if p.y > list_top() + list_h - 24.0 {
@@ -4146,7 +4412,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
         }
         WM_CONTEXTMENU => return LRESULT(0),
         WM_MOUSEWHEEL => {
-            let list_h = panel_h() - list_top();
+            let list_h = panel_h() - list_top() - footer_height(st);
             let dz = ((w.0 >> 16) as u16 as i16) as f32 / 120.0;
             st.scroll = (st.scroll - dz * ROW_H * 2.0).clamp(0.0, (layout() - list_h).max(0.0));
             animate();
@@ -4411,6 +4677,9 @@ fn open_with(mode: i32) {
         metricas();
     }
     st.scroll = 0.0;
+    st.index_waiting = false;
+    st.files_done = false;
+    st.process_results = None;
     st.open_at = anim::now();
     unsafe {
         SetTimer(st.wnd, T_FRENTE, 300, None);
@@ -4475,11 +4744,16 @@ pub fn foto(tela_w: f32, tela_h: f32, busca: &str, modo: i32, circulos: bool) {
     st.foto = Some((0.0, 0.0));
     scan_apps();
     st.query = busca.into();
-    if busca.chars().count() >= 2 {
+    let command = processes::query(busca);
+    if command.is_none() && busca.chars().count() >= 2 {
         let q = busca.trim_end().to_string();
         search_files(GEN.load(Ordering::Relaxed), q);
     }
     open_with(if modo > 0 { modo } else { -1 });
+    if let Some(command) = command {
+        st.process_results = command.execute();
+        rebuild();
+    }
     // os ícones que a lista pediu (já carregados: na foto tudo é na hora)
     if circulos && liquid::on() && st.query.is_empty() && st.mode == 0 {
         st.reveal = true;

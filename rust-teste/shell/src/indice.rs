@@ -680,22 +680,26 @@ pub fn ready() -> bool {
 }
 /// busca pelo nome (`folded`: minúsculas sem acento); nota pelo lugar onde casou, depois os mais recentes
 pub fn search(folded: &str, max: usize, cancelled: impl Fn() -> bool, out: &mut Vec<Hit>) {
-    if folded.is_empty() || !ready() {
+    if folded.is_empty() || max == 0 || !ready() {
         return;
     }
     let ix = IDX.read().unwrap();
     let q: Vec<u16> = folded.encode_utf16().collect();
+    let first = q[0];
+    let tail = &q[1..];
     let fold = fold_table();
     let mut cands: Vec<(u32, i32, u64)> = Vec::new();
     for (i, n) in ix.nodes.iter().enumerate() {
-        if n.parent == ROOT || (n.len as usize) < q.len() {
-            continue;
-        }
         if i & 0xFFFF == 0 && cancelled() {
             return;
         }
+        if n.parent == ROOT || (n.len as usize) < q.len() {
+            continue;
+        }
         let s_ = &ix.names[n.name as usize..n.name as usize + n.len as usize];
-        let Some(hit) = s_.windows(q.len()).position(|w_| w_.iter().zip(&q).all(|(a, b)| fold[*a as usize] == *b)) else { continue };
+        let Some(hit) = s_.windows(q.len()).position(|w_| {
+            fold[w_[0] as usize] == first && w_[1..].iter().zip(tail).all(|(a, b)| fold[*a as usize] == *b)
+        }) else { continue };
         let score = if hit == 0 {
             if s_.len() == q.len() {
                 120
@@ -709,8 +713,13 @@ pub fn search(folded: &str, max: usize, cancelled: impl Fn() -> bool, out: &mut 
         };
         cands.push((i as u32, score, n.mtime));
     }
-    cands.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
-    for &(id, score, _) in cands.iter().take(max) {
+    let order = |a: &(u32, i32, u64), b: &(u32, i32, u64)| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0));
+    if cands.len() > max {
+        cands.select_nth_unstable_by(max, order);
+        cands.truncate(max);
+    }
+    cands.sort_unstable_by(order);
+    for (id, score, _) in cands {
         let n = &ix.nodes[id as usize];
         out.push(Hit { path: path_of(&ix, id), name: name_of(&ix, n), dir: n.dir != 0, score });
     }
