@@ -46,7 +46,7 @@ use crate::indice;
 use crate::voz;
 use crate::launchpad;
 use crate::quicklook;
-use crate::{anim, apps, backdrop, dock, liquid, log, menubar, shell, ui, vidro};
+use crate::{anim, apps, backdrop, dock, liquid, log, menubar, shell, sombras::PanelShadow, ui, vidro};
 
 // ---- medidas (pt): Sequoia 720 × 60; Tahoe 640 × 56 (seções 39 e 56); Golden Gate barra de 520 × 85 e painel separado
 const RADIUS: f32 = 22.0;
@@ -331,6 +331,7 @@ struct S {
     wnd: HWND,
     back: HWND,
     glass: bool,
+    shadow: PanelShadow,
     fallback_tint: Option<u32>,
     open: bool,
     visible: bool,
@@ -415,6 +416,7 @@ fn s() -> &'static mut S {
         wnd: HWND::default(),
         back: HWND::default(),
         glass: false,
+        shadow: PanelShadow::new(),
         fallback_tint: None,
         open: false,
         visible: false,
@@ -2570,6 +2572,7 @@ fn push_op(dc: &ID2D1DeviceContext, op: f32, mask: Option<&ID2D1Brush>) {
 /// a coluna cinza das categorias e a escolhida em degradê azul)
 fn paint_leopard() {
     let st = s();
+    st.shadow.hide();
     let k = sc();
     let (wpx, hpx) = ((st.w * k).round() as i32, (st.win_h * k).round() as i32);
     unsafe {
@@ -2754,6 +2757,17 @@ pub fn paint() {
     let Some(dc) = dc else { return };
     let mut pieces: Vec<backdrop::Piece> = Vec::new();
     let (fade, scale) = transition();
+    if st.foto.is_none() {
+        let (mut shapes, count) = golden_glass_shapes(st);
+        let (cx, cy) = (st.w * 0.5, st.field_h * 0.5);
+        let x = |v| (cx + (v - cx) * scale) * k;
+        let y = |v| (cy + (v - cy) * scale) * k;
+        for (r, radius) in &mut shapes[..count] {
+            *r = rf(x(r.left), y(r.top), x(r.right), y(r.bottom));
+            *radius *= k * scale;
+        }
+        st.shadow.show(st.back, &shapes[..count], k * scale, fade);
+    }
     unsafe {
         paint_on(&dc, in_glass, fade, scale, k, &mut pieces);
     }
@@ -2895,7 +2909,7 @@ unsafe fn paint_launchpad_chips(dc: &ID2D1DeviceContext, rt: &ID2D1RenderTarget,
 }
 
 #[allow(clippy::too_many_lines)]
-unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f32, _k: f32, _pieces: &mut Vec<backdrop::Piece>) {
+unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f32, k: f32, _pieces: &mut Vec<backdrop::Piece>) {
     let st = s();
     let rt: ID2D1RenderTarget = dc.cast().unwrap();
     let p = colors();
@@ -2916,6 +2930,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
     // na foto, o vidro da janela de baixo
     if st.foto.is_some() {
         if glass_count > 0 {
+            PanelShadow::photo(&rt, &glass_shapes[..glass_count], k);
             for &(shape, radius) in &glass_shapes[..glass_count] {
                 backdrop::foto_vidro(dc, shape, radius, tint);
             }
@@ -3632,6 +3647,7 @@ fn step() -> bool {
     } else if st.visible {
         if now - st.close_at >= 160.0 {
             st.visible = false;
+            st.shadow.hide();
             unsafe {
                 let _ = ShowWindow(st.wnd, SW_HIDE);
                 let _ = ShowWindow(st.back, SW_HIDE);

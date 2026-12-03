@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
+use comum::windows::Win32::Graphics::Direct2D::*;
 use comum::windows::Win32::Graphics::Dwm::*;
 use comum::windows::Win32::Graphics::Gdi::*;
 use comum::windows::Win32::UI::Accessibility::*;
@@ -33,6 +34,181 @@ fn erf(x: f32) -> f32 {
     s * y as f32
 }
 
+unsafe fn shadow_window(ex_style: WINDOW_EX_STYLE) -> Option<HWND> {
+    let inst = shell::inst();
+    let mut wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, ..Default::default() };
+    if GetClassInfoExW(inst, w!("ShellSombra"), &mut wc).is_err() {
+        RegisterClassExW(&WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(sombra_proc), hInstance: inst, lpszClassName: w!("ShellSombra"), ..Default::default() });
+    }
+    let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | ex_style;
+    CreateWindowExW(style, w!("ShellSombra"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, inst, None).ok()
+}
+
+/// Sombras dos painéis do Golden Gate, em coordenadas locais de tela (px).
+pub struct PanelShadow {
+    wnd: HWND,
+    frame: Option<PanelShadowFrame>,
+}
+
+#[derive(PartialEq)]
+struct PanelShadowFrame {
+    bounds: RECT,
+    shapes: Vec<(RectF, f32)>,
+    scale: f32,
+    opacity: u8,
+}
+
+impl PanelShadowFrame {
+    fn new(shapes: &[(RectF, f32)], scale: f32, opacity: u8) -> Option<Self> {
+        let mut shapes = shapes.iter().copied().filter(|(r, _)| r.right > r.left && r.bottom > r.top);
+        let first = shapes.next()?;
+        let mut ext = first.0;
+        let mut valid = vec![first];
+        for shape @ (r, _) in shapes {
+            ext = rf(ext.left.min(r.left), ext.top.min(r.top), ext.right.max(r.right), ext.bottom.max(r.bottom));
+            valid.push(shape);
+        }
+        let pad = 49.0 * scale;
+        let down = SHADOW_OFFSET * scale;
+        let bounds = RECT {
+            left: (ext.left - pad).floor() as i32,
+            top: (ext.top - pad + down).floor() as i32,
+            right: (ext.right + pad).ceil() as i32,
+            bottom: (ext.bottom + pad + down).ceil() as i32,
+        };
+        Some(Self { bounds, shapes: valid, scale, opacity })
+    }
+
+    fn size(&self) -> SIZE {
+        SIZE { cx: self.bounds.right - self.bounds.left, cy: self.bounds.bottom - self.bounds.top }
+    }
+
+    fn pixels(&self) -> Vec<u8> {
+        let size = self.size();
+        let mut pixels = vec![0u8; size.cx as usize * size.cy as usize * 4];
+        let step = 0.125;
+        let span = 49.0 * self.scale;
+        let sigma = 16.0 * self.scale;
+        let down = SHADOW_OFFSET * self.scale;
+        // Perfil gaussiano de uma aresta, amostrado em torno do contorno arredondado.
+        let profile: Vec<f32> = (0..=((2.0 * span / step).ceil() as usize))
+            .map(|i| (1.0 - erf((i as f32 * step - span) / (sigma * std::f32::consts::SQRT_2))) * (0.33 * 0.5))
+            .collect();
+        for (iy, row) in pixels.chunks_exact_mut(size.cx as usize * 4).enumerate() {
+            let y = self.bounds.top as f32 + iy as f32 + 0.5;
+            for (ix, pixel) in row.chunks_exact_mut(4).enumerate() {
+                let x = self.bounds.left as f32 + ix as f32 + 0.5;
+                let mut exterior = 1.0f32;
+                let mut transparency = 1.0f32;
+                for &(r, radius) in &self.shapes {
+                    exterior = exterior.min((rounded_distance(x, y, r, radius) + 0.5).clamp(0.0, 1.0));
+                    if exterior <= 0.0 {
+                        break;
+                    }
+                    let shifted = rounded_distance(x, y - down, r, radius);
+                    let index = ((shifted + span) / step).round() as usize;
+                    transparency *= 1.0 - profile.get(index).copied().unwrap_or(0.0);
+                }
+                pixel[3] = ((1.0 - transparency) * exterior * 255.0).round() as u8;
+            }
+        }
+        pixels
+    }
+}
+
+const SHADOW_OFFSET: f32 = 20.0;
+
+fn rounded_distance(x: f32, y: f32, r: RectF, radius: f32) -> f32 {
+    let half_w = (r.right - r.left) * 0.5;
+    let half_h = (r.bottom - r.top) * 0.5;
+    let radius = radius.min(half_w).min(half_h);
+    let dx = (x - (r.left + half_w)).abs() - (half_w - radius);
+    let dy = (y - (r.top + half_h)).abs() - (half_h - radius);
+    let outside = if dx > 0.0 && dy > 0.0 { (dx * dx + dy * dy).sqrt() } else { dx.max(dy) };
+    outside - radius
+}
+
+impl PanelShadow {
+    pub const fn new() -> Self {
+        Self { wnd: HWND(std::ptr::null_mut()), frame: None }
+    }
+
+    pub fn hide(&mut self) {
+        if !self.wnd.0.is_null() {
+            unsafe { let _ = ShowWindow(self.wnd, SW_HIDE); }
+        }
+    }
+
+    pub fn show(&mut self, owner: HWND, shapes: &[(RectF, f32)], scale: f32, opacity: f32) {
+        let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if shapes.is_empty() || alpha == 0 {
+            self.hide();
+            return;
+        }
+        let Some(frame) = PanelShadowFrame::new(shapes, scale, alpha) else { self.hide(); return };
+        unsafe {
+            let mut r = RECT::default();
+            if GetWindowRect(owner, &mut r).is_err() {
+                self.hide();
+                return;
+            }
+            if self.wnd.0.is_null() {
+                let Some(wnd) = shadow_window(WS_EX_TOPMOST) else { return };
+                self.wnd = wnd;
+            }
+            let x = r.left + frame.bounds.left;
+            let y = r.top + frame.bounds.top;
+            if self.frame.as_ref() != Some(&frame) {
+                let pos = POINT { x, y };
+                if !self.upload(&frame, pos) {
+                    self.hide();
+                    return;
+                }
+                self.frame = Some(frame);
+            }
+            let _ = SetWindowPos(self.wnd, owner, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    }
+
+    unsafe fn upload(&self, frame: &PanelShadowFrame, pos: POINT) -> bool {
+        let size = frame.size();
+        let pixels = frame.pixels();
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: size.cx, biHeight: -size.cy,
+                biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default()
+            }, ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let Ok(dib) = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) else { return false };
+        let mem = CreateCompatibleDC(None);
+        let mut sent = false;
+        if !mem.is_invalid() && !bits.is_null() {
+            let old = SelectObject(mem, dib);
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast(), pixels.len());
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: frame.opacity, AlphaFormat: AC_SRC_ALPHA as u8, BlendFlags: 0 };
+            sent = UpdateLayeredWindow(self.wnd, None, Some(&pos), Some(&size), mem, Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA).is_ok();
+            let _ = SelectObject(mem, old);
+        }
+        if !mem.is_invalid() {
+            let _ = DeleteDC(mem);
+        }
+        let _ = DeleteObject(dib);
+        sent
+    }
+
+    pub unsafe fn photo(rt: &ID2D1RenderTarget, shapes: &[(RectF, f32)], k: f32) {
+        let shapes: Vec<_> = shapes.iter().map(|(r, radius)| (rf(r.left * k, r.top * k, r.right * k, r.bottom * k), radius * k)).collect();
+        let Some(frame) = PanelShadowFrame::new(&shapes, k, 255) else { return };
+        let size = frame.size();
+        if let Some(bitmap) = ui::bitmap(rt, size.cx as u32, size.cy as u32, &frame.pixels()) {
+            let r = frame.bounds;
+            let dst = rf(r.left as f32 / k, r.top as f32 / k, r.right as f32 / k, r.bottom as f32 / k);
+            rt.DrawBitmap(&bitmap, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        }
+    }
+}
+
 struct Sombra {
     wnd: HWND,
     owner: HWND,
@@ -52,12 +228,7 @@ struct Sombra {
 impl Sombra {
     fn create(owner: HWND) -> Option<Sombra> {
         unsafe {
-            let inst = shell::inst();
-            let mut wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, ..Default::default() };
-            if GetClassInfoExW(inst, w!("ShellSombra"), &mut wc).is_err() {
-                RegisterClassExW(&WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(sombra_proc), hInstance: inst, lpszClassName: w!("ShellSombra"), ..Default::default() });
-            }
-            let wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("ShellSombra"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, inst, None).ok()?;
+            let wnd = shadow_window(WINDOW_EX_STYLE(0))?;
             Some(Sombra { wnd, owner, mem: HDC::default(), dib: HBITMAP::default(), bits: std::ptr::null_mut(), last: SIZE::default(), last_active: true, tahoe: false, dark: true, last_tahoe: false, last_dark: true, sent: false })
         }
     }
