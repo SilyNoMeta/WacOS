@@ -3081,13 +3081,13 @@ unsafe fn draw_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF
             HitId::Out => sym(dc, br, "airplay.audio", around((rr_.left + rr_.right) / 2.0, (rr_.top + rr_.bottom) / 2.0, 13.0, 13.0), WHITE), // a saída de som (o menu Som)
             HitId::Play => {
                 if st.m.playing {
-                    sym(dc, br, "pause.fill", around(x, cy, 13.0, 17.0), ink);
+                    sym(dc, br, "pause.fill", around(x, cy, 10.0, 13.0), ink);
                 } else {
-                    sym(dc, br, "play.fill", around(x + 1.5, cy, 15.0, 17.0), ink);
+                    sym(dc, br, "play.fill", around(x + 1.1, cy, 11.5, 13.0), ink);
                 }
             }
             _ => {
-                let sr = around(x, cy, 21.0, 12.0);
+                let sr = around(x, cy, 16.0, 9.0);
                 if id == HitId::Prev {
                     // não há "backward.fill" no pacote: o "forward.fill" espelhado
                     let mut old = Default::default();
