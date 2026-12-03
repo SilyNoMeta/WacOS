@@ -1722,9 +1722,9 @@ fn main() {
     let f = |s: f32, w_: DWRITE_FONT_WEIGHT, al: DWRITE_TEXT_ALIGNMENT, fam: Option<&str>| fmt_full(s, w_, al, false, fam);
     a().clock_tf = vec![
         f(38.0, DWRITE_FONT_WEIGHT_LIGHT, L, Some(&disp)),
-        f(41.0, DWRITE_FONT_WEIGHT_LIGHT, C, Some("Consolas")),
-        f(30.0, DWRITE_FONT_WEIGHT_LIGHT, C, Some("Consolas")),
-        f(20.0, DWRITE_FONT_WEIGHT_LIGHT, C, Some("Consolas")),
+        f(43.0, DWRITE_FONT_WEIGHT_LIGHT, C, Some("Segoe UI")),
+        f(32.0, DWRITE_FONT_WEIGHT_LIGHT, C, Some("Segoe UI")),
+        f(21.0, DWRITE_FONT_WEIGHT_LIGHT, C, Some("Segoe UI")),
     ];
     a().tf = vec![
         f(12.5, DWRITE_FONT_WEIGHT_MEDIUM, C, None),     // SEG
