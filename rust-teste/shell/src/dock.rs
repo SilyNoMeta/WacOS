@@ -286,7 +286,6 @@ fn folder_icon(path: &str) -> &'static str {
 #[derive(Clone, Default)]
 struct Ghost {
     id: String,
-    mac: bool,
     t0: f64,
     pos: usize,
 }
@@ -347,7 +346,7 @@ struct D {
     leave: HashMap<isize, (f64, i32)>,
     ghosts: Vec<Ghost>,
     app_in: HashMap<String, f64>,
-    prev_apps: Vec<(String, bool)>,
+    prev_apps: Vec<String>,
     built_once: bool,
     poof: Poof,
     nudge: HashMap<String, u32>,
@@ -358,6 +357,7 @@ struct D {
     last_bg: RectF,
     items: Vec<It>,
     bmps: HashMap<String, Option<ID2D1Bitmap>>,
+    app_bmps: HashMap<String, (String, DockIcon)>,
     bmp_rt: usize,
     tf_label: Option<IDWriteTextFormat>,
     mouse_x: f32,
@@ -510,6 +510,7 @@ fn new_d() -> D {
         last_bg: rf(0.0, 0.0, 0.0, 0.0),
         items: Vec::new(),
         bmps: HashMap::new(),
+        app_bmps: HashMap::new(),
         bmp_rt: 0,
         tf_label: None,
         mouse_x: -1.0,
@@ -844,16 +845,16 @@ fn build_items() {
     }
     // quem entrou e quem saiu desde a última vez
     let now0 = anim::now();
-    let cur: Vec<(String, bool)> = l.iter().map(|a| (a.id.clone(), a.mac)).collect();
+    let cur: Vec<String> = l.iter().map(|a| a.id.clone()).collect();
     if st.built_once && !st.dragging {
-        for (id, _) in &cur {
-            if !st.prev_apps.iter().any(|p| &p.0 == id) {
+        for id in &cur {
+            if !st.prev_apps.contains(id) {
                 st.app_in.insert(id.clone(), now0);
             }
         }
-        for (k, p) in st.prev_apps.iter().enumerate() {
-            if !cur.iter().any(|c| c.0 == p.0) && !st.ghosts.iter().any(|g| g.id == p.0) {
-                st.ghosts.push(Ghost { id: p.0.clone(), mac: p.1, t0: now0, pos: k });
+        for (k, id) in st.prev_apps.iter().enumerate() {
+            if !cur.contains(id) && !st.ghosts.iter().any(|g| &g.id == id) {
+                st.ghosts.push(Ghost { id: id.clone(), t0: now0, pos: k });
             }
         }
     }
@@ -1113,6 +1114,7 @@ fn reset_bmps(rt: &ID2D1RenderTarget) {
     let k = ui::chave_alvo(rt);
     if d().bmp_rt != k {
         d().bmps.clear();
+        d().app_bmps.clear();
         d().bmp_rt = k;
     }
 }
@@ -1404,69 +1406,198 @@ fn icon_exe(a: &App) -> String {
 fn custom_icon_path(a: &App) -> String {
     apps::custom_icon(&icon_name(a), &icon_exe(a))
 }
-/// o ícone próprio do Launchpad no Dock (Launchpad.png na pasta dos ícones próprios)
-fn launchpad_proprio(rt: &ID2D1RenderTarget) -> Option<ID2D1Bitmap> {
-    reset_bmps(rt);
-    if let Some(b) = d().bmps.get("proprio:launchpad") {
-        return b.clone();
-    }
-    if d().custom_icon.get("launchpad:") == Some(&false) {
-        return None;
-    }
-    let f = apps::custom_icon("Launchpad", "");
-    let img = if f.is_empty() { None } else { ui::load_png(&f) };
-    d().custom_icon.insert("launchpad:".into(), img.is_some());
-    let mut img = img?;
-    let st = ui::icon_style();
-    if st != "padrao" {
-        ui::style_icon(img.w, img.h, &mut img.px, &st);
-    }
-    let b = ui::bitmap(rt, img.w, img.h, &img.px);
-    d().bmps.insert("proprio:launchpad".into(), b.clone());
-    b
+/// Enquadramento local ao slot, antes da escala de zoom e DPI. O bitmap inteiro
+/// é desenhado para manter bordas suaves e sombras fora do corpo principal.
+#[derive(Clone, Copy)]
+struct IconFrame {
+    canvas: RectF,
+    body: RectF,
 }
-fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<ID2D1Bitmap> {
-    reset_bmps(rt);
-    let pk = format!("proprio:{}", a.id);
-    if let Some(b) = d().bmps.get(&pk) {
-        return b.clone();
+
+impl IconFrame {
+    fn new(w: u32, h: u32, bounds: RectF, visible: RectF, fill: f32, inset: f32) -> Self {
+        let x = (bounds.left + bounds.right) / 2.0;
+        let y = (bounds.top + bounds.bottom) / 2.0;
+        let reach = (x - visible.left).max(visible.right - x).max(y - visible.top).max(visible.bottom - y);
+        let scale = (fill / (bounds.right - bounds.left).max(bounds.bottom - bounds.top)).min(fill.max(1.0) / (2.0 * reach));
+        let mx = inset * (bounds.right - bounds.left) * scale;
+        let my = inset * (bounds.bottom - bounds.top) * scale;
+        Self {
+            canvas: rf(-x * scale, -y * scale, (w as f32 - x) * scale, (h as f32 - y) * scale),
+            body: rf(
+                (bounds.left - x) * scale + mx,
+                (bounds.top - y) * scale + my,
+                (bounds.right - x) * scale - mx,
+                (bounds.bottom - y) * scale - my,
+            ),
+        }
     }
-    if d().custom_icon.get(&a.id) != Some(&false) {
-        let f = custom_icon_path(a);
-        let img = if f.is_empty() { None } else { ui::load_png(&f) };
-        d().custom_icon.insert(a.id.clone(), img.is_some());
-        if let Some(mut img) = img {
-            let st = ui::icon_style();
-            if st != "padrao" {
-                ui::style_icon(img.w, img.h, &mut img.px, &st);
-            }
-            let b = ui::bitmap(rt, img.w, img.h, &img.px);
-            d().bmps.insert(pk, b.clone());
-            if b.is_some() {
-                return b;
+
+    fn place(rect: RectF, x: f32, y: f32, size: f32) -> RectF {
+        rf(x + rect.left * size, y + rect.top * size, x + rect.right * size, y + rect.bottom * size)
+    }
+
+    fn canvas(self, x: f32, y: f32, size: f32) -> RectF {
+        Self::place(self.canvas, x, y, size)
+    }
+
+    fn body(self, x: f32, y: f32, size: f32) -> RectF {
+        Self::place(self.body, x, y, size)
+    }
+}
+
+fn alpha_bounds(w: u32, h: u32, px: &[u8], cutoff: u8) -> RectF {
+    let (mut l, mut t, mut r, mut b) = (w, h, 0, 0);
+    for (y, row) in px.chunks_exact(w as usize * 4).take(h as usize).enumerate() {
+        for (x, p) in row.chunks_exact(4).enumerate() {
+            if p[3] >= cutoff {
+                l = l.min(x as u32);
+                t = t.min(y as u32);
+                r = r.max(x as u32 + 1);
+                b = b.max(y as u32 + 1);
             }
         }
+    }
+    if r > l && b > t {
+        rf(l as f32, t as f32, r as f32, b as f32)
+    } else {
+        rf(0.0, 0.0, w as f32, h as f32)
+    }
+}
+
+#[cfg(test)]
+mod icon_frame_tests {
+    use super::{alpha_bounds, rf, IconFrame};
+
+    fn near(a: f32, b: f32) {
+        assert!((a - b).abs() < 0.001, "{a} ≠ {b}");
+    }
+
+    #[test]
+    fn opaque_and_padded_icons_use_the_same_body_size() {
+        let opaque = rf(0.0, 0.0, 10.0, 10.0);
+        let padded = rf(1.0, 1.0, 9.0, 9.0);
+        for bounds in [opaque, padded] {
+            let frame = IconFrame::new(10, 10, bounds, bounds, 0.8, 0.0);
+            for tile in [32.0, 64.0, 105.0] {
+                let body = frame.body(0.0, 0.0, tile);
+                near(body.right - body.left, tile * 0.8);
+            }
+        }
+    }
+
+    #[test]
+    fn rectangular_alpha_body_keeps_its_ratio_and_shadow_inside_the_slot() {
+        let mut pixels = vec![0; 20 * 10 * 4];
+        for y in 0..10 {
+            for x in 0..20 {
+                pixels[(y * 20 + x) * 4 + 3] = if (6..14).contains(&x) && (3..7).contains(&y) { 200 } else { 40 };
+            }
+        }
+        let bounds = alpha_bounds(20, 10, &pixels, 100);
+        let visible = alpha_bounds(20, 10, &pixels, 1);
+        let frame = IconFrame::new(20, 10, bounds, visible, 0.8, 0.0);
+        near(frame.canvas.right - frame.canvas.left, 1.0);
+        near(frame.canvas.bottom - frame.canvas.top, 0.5);
+        near(frame.body.right - frame.body.left, 0.4);
+        near(frame.body.bottom - frame.body.top, 0.2);
+    }
+
+    #[test]
+    fn an_asymmetric_alpha_body_is_centered_without_stretching_the_canvas() {
+        let bounds = rf(0.0, 0.0, 8.0, 4.0);
+        let frame = IconFrame::new(20, 12, bounds, bounds, 0.8, 0.0);
+        near(frame.body.left, -0.4);
+        near(frame.body.right, 0.4);
+        near(frame.body.top, -0.2);
+        near(frame.body.bottom, 0.2);
+        near(frame.canvas.right - frame.canvas.left, 2.0);
+        near(frame.canvas.bottom - frame.canvas.top, 1.2);
+    }
+}
+
+#[derive(Clone)]
+struct DockIcon {
+    bitmap: ID2D1Bitmap,
+    frame: IconFrame,
+    packed: bool,
+}
+
+fn make_dock_icon(rt: &ID2D1RenderTarget, mut img: ui::Img, style: &str, packed: bool) -> Option<DockIcon> {
+    if img.w == 0 || img.h == 0 || img.px.is_empty() {
+        return None;
+    }
+    let bounds = if packed {
+        rf(0.0, 0.0, img.w as f32, img.h as f32)
+    } else {
+        // A metade do alfa máximo distingue o corpo da sombra até em ícones
+        // translúcidos. Medir antes do estilo mantém o tamanho entre estilos.
+        let peak = img.px.chunks_exact(4).map(|p| p[3]).max().unwrap_or(0);
+        alpha_bounds(img.w, img.h, &img.px, peak.div_ceil(2).max(1))
+    };
+    if style != "padrao" {
+        ui::style_icon(img.w, img.h, &mut img.px, style);
+    }
+    let frame = if packed {
+        // Os PNGs do pacote já trazem o enquadramento do tema.
+        IconFrame::new(img.w, img.h, bounds, bounds, art_pack(), 0.10)
+    } else {
+        // Inclui até as sombras que o estilo acrescentar ao limitar o desenho ao slot.
+        let visible = alpha_bounds(img.w, img.h, &img.px, 1);
+        IconFrame::new(img.w, img.h, bounds, visible, art_win(), 0.0)
+    };
+    ui::bitmap(rt, img.w, img.h, &img.px).map(|bitmap| DockIcon { bitmap, frame, packed })
+}
+
+fn load_custom_dock_icon(rt: &ID2D1RenderTarget, id: &str, path: impl FnOnce() -> String) -> Option<DockIcon> {
+    if d().custom_icon.get(id) == Some(&false) {
+        return None;
+    }
+    let path = path();
+    let img = if path.is_empty() { None } else { ui::load_png(&path) };
+    d().custom_icon.insert(id.into(), img.is_some());
+    make_dock_icon(rt, img?, &ui::icon_style(), false)
+}
+
+fn launchpad_proprio(rt: &ID2D1RenderTarget) -> Option<DockIcon> {
+    reset_bmps(rt);
+    let id = "launchpad:";
+    let style_key = ui::icon_style_key();
+    if let Some((_, icon)) = d().app_bmps.get(id).filter(|(key, _)| *key == style_key) {
+        return Some(icon.clone());
+    }
+    let icon = load_custom_dock_icon(rt, id, || apps::custom_icon("Launchpad", ""))?;
+    d().app_bmps.insert(id.into(), (style_key, icon.clone()));
+    Some(icon)
+}
+
+fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<DockIcon> {
+    reset_bmps(rt);
+    let style_key = ui::icon_style_key();
+    if let Some((_, icon)) = d().app_bmps.get(&a.id).filter(|(key, _)| *key == style_key) {
+        return Some(icon.clone());
+    }
+    if let Some(icon) = load_custom_dock_icon(rt, &a.id, || custom_icon_path(a)) {
+        d().app_bmps.insert(a.id.clone(), (style_key, icon.clone()));
+        return Some(icon);
     }
     // o App pode ser novo (fechou e abriu de novo): ensure_icon antes acerta o a.mac (issue #8)
     if a.icon.is_empty() {
         apps::ensure_icon(a, (d().large * sc()).min(256.0).round() as i32);
     }
+    if a.icon.is_empty() {
+        return None;
+    }
     let jail_on = tahoe() && !a.mac && !a.finder && shell::setting("dock_icones_cinza", "1") == "1";
-    let st = ui::icon_style();
-    let key = format!("{}{}{}", ui::icon_style_key(), if jail_on { "|j:" } else { ":" }, a.id);
-    if let Some(b) = d().bmps.get(&key) {
-        return b.clone();
-    }
-    let mut base = a.icon.clone();
-    if jail_on && !is_tile_shaped(a.iw, a.ih, &base) {
-        base = jail(a.iw, a.ih, &base, st == "escuro");
-    }
-    if st != "padrao" {
-        ui::style_icon(a.iw, a.ih, &mut base, &st);
-    }
-    let b = if base.is_empty() { None } else { ui::bitmap(rt, a.iw, a.ih, &base) };
-    d().bmps.insert(key, b.clone());
-    b
+    let style = ui::icon_style();
+    let px = if jail_on && !is_tile_shaped(a.iw, a.ih, &a.icon) {
+        jail(a.iw, a.ih, &a.icon, style == "escuro")
+    } else {
+        a.icon.clone()
+    };
+    let icon = make_dock_icon(rt, ui::Img { w: a.iw, h: a.ih, px }, &style, a.mac)?;
+    d().app_bmps.insert(a.id.clone(), (style_key, icon.clone()));
+    Some(icon)
 }
 /// pulo do Mac: cada salto é uma parábola (sobe freando e desce acelerando)
 fn bounce_offset(a: &App) -> f32 {
@@ -1950,15 +2081,14 @@ fn w_str(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 unsafe fn draw_badge(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, ib: RectF, n: i32) {
-    let body = ib.right - ib.left;
-    let (cx, cy) = ((ib.left + ib.right) / 2.0, (ib.top + ib.bottom) / 2.0);
+    let body = (ib.right - ib.left).max(ib.bottom - ib.top);
     // medidas da referência do Mac: círculo de ~44% do ícone, passando ~13% da borda à direita e ~10% para cima
     let dd = body * 0.44;
     let t = if n > 99 { "99+".to_string() } else { n.to_string() };
     let tf = ui::format(dd * 0.60, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_CENTER);
     let tw = ui::text_width(&tf, &t);
     let w = dd.max(tw + dd * 0.55);
-    let (bx, by) = (cx + body / 2.0 + body * 0.13 - w / 2.0, cy - body / 2.0 - body * 0.10 + dd / 2.0);
+    let (bx, by) = (ib.right + body * 0.13 - w / 2.0, ib.top - body * 0.10 + dd / 2.0);
     let r = rf(bx - w / 2.0, by - dd / 2.0, bx + w / 2.0, by + dd / 2.0);
     br.SetColor(&col(0.0, 0.0, 0.0, 0.18));
     rt.FillRoundedRectangle(&comum::rr(rf(r.left, r.top + dd * 0.04, r.right, r.bottom + dd * 0.06), dd / 2.0, dd / 2.0), br);
@@ -2247,23 +2377,26 @@ unsafe fn paint_app_stack(
         }
         let index = (front_index as i32 + offset).rem_euclid(count) as usize;
         let Some(app) = apps.iter_mut().find(|app| app.stack_id() == stack.members[index]) else { continue };
-        let bitmap = icon_bitmap(rt, app);
-        let mac = app.mac || st.custom_icon.get(&app.id) == Some(&true);
-        let art = size * (1.0 - 0.10 * rear) * if mac { art_pack() } else { art_win() };
+        let icon = icon_bitmap(rt, app);
+        let card = size * (1.0 - 0.10 * rear);
+        let art = card * art_win();
         let cx = first_cx + depth * spacing;
         let rect = rf(cx - art / 2.0, cy - art / 2.0, cx + art / 2.0, cy + art / 2.0);
-        if let (Some(reflect), Some(bitmap)) = (reflect, &bitmap) {
+        if let (Some(reflect), Some(icon)) = (reflect, &icon) {
             reflect(baseline + bounce, &|| {
-                rt.DrawBitmap(bitmap, Some(&rect), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                rt.DrawBitmap(&icon.bitmap, Some(&icon.frame.canvas(cx, cy, card)), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
             });
         }
         let upright = up(rect);
+        let c = to_win(cx, cy);
+        let body = icon.as_ref().map_or(upright, |icon| icon.frame.body(c.x, c.y, card));
         rt.SetTransform(base);
-        if let Some(bitmap) = &bitmap {
+        if let Some(icon) = &icon {
+            let canvas = icon.frame.canvas(c.x, c.y, card);
             if let Some(dc) = &device {
-                dc.DrawBitmap(bitmap, Some(&upright), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+                dc.DrawBitmap(&icon.bitmap, Some(&canvas), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
             } else {
-                rt.DrawBitmap(bitmap, Some(&upright), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                rt.DrawBitmap(&icon.bitmap, Some(&canvas), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
             }
         } else if app.finder && opacity >= 0.95 {
             ui::draw_folder(rt, upright, 0xE8B7);
@@ -2282,18 +2415,19 @@ unsafe fn paint_app_stack(
             rt.DrawLine(pt(window.left, y), pt(window.right, y), brush, (art * 0.04).max(0.75), None);
         }
         if offset == 0 && opacity >= 0.9 {
-            if bitmap.is_some() && mac && !leo() && is_calendar_app(app) {
-                draw_calendar_date(rt, brush, upright);
+            if let Some(icon) = icon.as_ref().filter(|icon| icon.packed && !leo() && is_calendar_app(app)) {
+                draw_calendar_date(rt, brush, icon.frame.canvas(c.x, c.y, card));
             }
             let n = badge_count(app);
             if n > 0 {
-                let margin = if mac { art * 0.10 } else { 0.0 };
-                draw_badge(rt, brush, rf(upright.left + margin, upright.top + margin, upright.right - margin, upright.bottom - margin), n);
+                draw_badge(rt, brush, body, n);
             }
         }
         if pressed {
             brush.SetColor(&col(0.0, 0.0, 0.0, 0.30 * opacity));
-            rt.FillRoundedRectangle(&comum::rr(upright, art * 0.22, art * 0.22), brush);
+            let highlight = icon.as_ref().filter(|icon| icon.packed).map_or(body, |icon| icon.frame.canvas(c.x, c.y, card));
+            let radius = (highlight.right - highlight.left) * 0.22;
+            rt.FillRoundedRectangle(&comum::rr(highlight, radius, radius), brush);
         }
         rt.SetTransform(dock_t);
     }
@@ -2407,12 +2541,12 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             let bs = it.size * 0.40;
             let br2 = rf(tr_.right - bs * 0.78, tr_.bottom - bs * 0.78, tr_.right + bs * 0.22, tr_.bottom + bs * 0.22);
             rt.SetTransform(&base);
-            if a.finder {
+            if let Some(icon) = icon_bitmap(rt, a) {
+                let (cx, cy) = ((br2.left + br2.right) / 2.0, (br2.top + br2.bottom) / 2.0);
+                let canvas = icon.frame.canvas(cx, cy, bs);
+                rt.DrawBitmap(&icon.bitmap, Some(&canvas), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            } else if a.finder {
                 ui::draw_folder(rt, br2, 0xE8B7);
-            } else if let Some(b) = icon_bitmap(rt, a) {
-                let art2 = (br2.right - br2.left) * if a.mac { art_pack() } else { art_win() };
-                let (cx2, cy2) = ((br2.left + br2.right) / 2.0, (br2.top + br2.bottom) / 2.0);
-                rt.DrawBitmap(&b, Some(&rf(cx2 - art2 / 2.0, cy2 - art2 / 2.0, cx2 + art2 / 2.0, cy2 + art2 / 2.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
             }
             rt.SetTransform(&dock_t);
             continue;
@@ -2423,11 +2557,10 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             if s < 1.0 {
                 continue;
             }
-            let art = s * if gh.mac { art_pack() } else { art_win() };
-            let ir = rf(it.cx - art / 2.0, baseline - (s + art) / 2.0, it.cx + art / 2.0, baseline - (s - art) / 2.0);
             rt.SetTransform(&base);
-            if let Some(Some(b)) = st.bmps.get(&gh.id) {
-                rt.DrawBitmap(b, Some(&up(ir)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            if let Some((_, icon)) = st.app_bmps.get(&gh.id) {
+                let c = to_win(it.cx, baseline - s / 2.0);
+                rt.DrawBitmap(&icon.bitmap, Some(&icon.frame.canvas(c.x, c.y, s)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
             }
             rt.SetTransform(&dock_t);
             continue;
@@ -2458,10 +2591,10 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
         }
         let mut b: Option<ID2D1Bitmap> = None;
         let mut mac = false;
+        let mut icon = None;
         if it.kind == Kind::App {
             let a = &mut l[it.app as usize];
-            b = icon_bitmap(rt, a);
-            mac = a.mac || st.custom_icon.get(&a.id) == Some(&true);
+            icon = icon_bitmap(rt, a);
         } else if it.kind == Kind::Downloads && stack_mode() {
             // Downloads como Pilha: os arquivos mais novos empilhados
             refresh_stack((st.large * k).min(256.0).round() as i32);
@@ -2479,10 +2612,9 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             b = pack_bitmap(rt, "folder downloads");
             mac = b.is_some();
         } else if it.kind == Kind::Launchpad && !leo && {
-            b = launchpad_proprio(rt);
-            b.is_some()
+            icon = launchpad_proprio(rt);
+            icon.is_some()
         } {
-            mac = true;
         } else {
             let n = match it.kind {
                 Kind::Launchpad => "Launchpad",
@@ -2494,16 +2626,20 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             b = pack_bitmap(rt, n);
             mac = b.is_some();
         }
-        // ícones do pacote já têm a margem do Mac; os do Windows (recortados) ficam com o mesmo corpo visual
         let art = s * if mac { art_pack() } else { art_win() };
-        let ir = rf(it.cx - art / 2.0, baseline - (s + art) / 2.0 + dy, it.cx + art / 2.0, baseline - (s - art) / 2.0 + dy);
-        if let Some(bb) = &b {
+        let cy = baseline - s / 2.0 + dy;
+        let fallback = rf(it.cx - art / 2.0, cy - art / 2.0, it.cx + art / 2.0, cy + art / 2.0);
+        let bitmap = icon.as_ref().map(|icon| &icon.bitmap).or(b.as_ref());
+        if let Some(bb) = bitmap {
+            let ir = icon.as_ref().map_or(fallback, |icon| icon.frame.canvas(it.cx, cy, s));
             reflect(baseline + dy, &|| rt.DrawBitmap(bb, Some(&ir), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None));
         }
         {
-            let iw = up(ir);
+            let c = to_win(it.cx, cy);
+            let iw = icon.as_ref().map_or_else(|| up(fallback), |icon| icon.frame.canvas(c.x, c.y, s));
+            let body = icon.as_ref().map_or(iw, |icon| icon.frame.body(c.x, c.y, s));
             rt.SetTransform(&base);
-            if let Some(bb) = &b {
+            if let Some(bb) = bitmap {
                 if let Ok(dc) = rt.cast::<ID2D1DeviceContext>() {
                     dc.DrawBitmap(bb, Some(&iw), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
                 } else {
@@ -2520,19 +2656,20 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             } else if it.kind == Kind::Trash {
                 ui::draw_trash(rt, iw, st.trash_full);
             }
-            if b.is_some() && mac && !leo && it.kind == Kind::App && is_calendar_app(&l[it.app as usize]) {
+            if icon.as_ref().is_some_and(|icon| icon.packed) && !leo && it.kind == Kind::App && is_calendar_app(&l[it.app as usize]) {
                 draw_calendar_date(rt, &br, iw); // issue #357
             }
             if it.kind == Kind::App {
                 let n = badge_count(&l[it.app as usize]);
                 if n > 0 {
-                    let m = if mac { (iw.right - iw.left) * 0.10 } else { 0.0 };
-                    draw_badge(rt, &br, rf(iw.left + m, iw.top + m, iw.right - m, iw.bottom - m), n);
+                    draw_badge(rt, &br, body, n);
                 }
             }
             if (i as i32 == st.press && !st.dragging && GetKeyState(VK_LBUTTON.0 as i32) < 0) || i as i32 == st.drop_hit {
                 br.SetColor(&col(0.0, 0.0, 0.0, if i as i32 == st.drop_hit { 0.25 } else { 0.35 }));
-                rt.FillRoundedRectangle(&comum::rr(iw, art * 0.22, art * 0.22), &br);
+                let highlight = icon.as_ref().filter(|icon| !icon.packed).map_or(iw, |_| body);
+                let radius = (highlight.right - highlight.left) * 0.22;
+                rt.FillRoundedRectangle(&comum::rr(highlight, radius, radius), &br);
             }
             rt.SetTransform(&dock_t);
         }
@@ -2616,12 +2753,14 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             return;
         }
         let a = &mut l[item.app as usize];
-        let art = tile * if a.mac { art_pack() } else { art_win() };
-        let ir = rf(mx - art / 2.0, my - art / 2.0, mx + art / 2.0, my + art / 2.0);
-        if a.finder {
+        let art = tile * art_win();
+        let mut ir = rf(mx - art / 2.0, my - art / 2.0, mx + art / 2.0, my + art / 2.0);
+        if let Some(icon) = icon_bitmap(rt, a) {
+            let canvas = icon.frame.canvas(mx, my, tile);
+            ir = icon.frame.body(mx, my, tile);
+            rt.DrawBitmap(&icon.bitmap, Some(&canvas), if st.drag_out { 0.5 } else { 1.0 }, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        } else if a.finder {
             ui::draw_folder(rt, ir, 0xE8B7);
-        } else if let Some(b) = icon_bitmap(rt, a) {
-            rt.DrawBitmap(&b, Some(&ir), if st.drag_out { 0.5 } else { 1.0 }, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
         }
         if st.drag_out && !a.finder {
             if let Some(tfl) = &tfl {
@@ -3926,6 +4065,7 @@ pub fn icons_changed() {
 }
 fn icons_changed_v() {
     d().bmps.clear();
+    d().app_bmps.clear();
     d().custom_icon.clear();
     if !d().icons.0.is_null() {
         // apps::refresh calls this before its caller rebuilds the Dock (dock::update): when the same refresh also
@@ -3975,6 +4115,7 @@ fn reload_settings_v() {
     st.win = RECT::default();
     st.last_bg = rf(0.0, 0.0, 0.0, 0.0);
     st.bmps.clear();
+    st.app_bmps.clear();
     build_items();
     paint();
     if pos0 != d().pos || reserva != reserved_height() {

@@ -854,15 +854,15 @@ fn glass_icon(w: u32, h: u32, px: &mut [u8], tinted: bool, tr: f32, tg: f32, tb:
         sr += q[2] as f64 / 255.0 / a;
         cnt += 1;
     };
-    let m = (w_ * 14 / 100).max(2);
+    let m = (w_.min(h_) * 14 / 100).max(2);
     let mut k = m;
-    while k + m < w_ {
+    while 2 * m < h_ && k + m < w_ {
         at(k, m);
         at(k, h_ - 1 - m);
         k += 1;
     }
     k = m;
-    while k + m < h_ {
+    while 2 * m < w_ && k + m < h_ {
         at(m, k);
         at(w_ - 1 - m, k);
         k += 1;
@@ -1099,15 +1099,15 @@ pub fn style_icon(w: u32, h: u32, px: &mut [u8], style: &str) {
             sum += (0.2126 * q[2] as f64 + 0.7152 * q[1] as f64 + 0.0722 * q[0] as f64) / q[3] as f64;
             n += 1;
         };
-        let m = (w_ * 12 / 100).max(2);
+        let m = (w_.min(h_) * 12 / 100).max(2);
         let mut k = m;
-        while k + m < w_ {
+        while 2 * m < h_ && k + m < w_ {
             at(k, m);
             at(k, h_ - 1 - m);
             k += 1;
         }
         k = m;
-        while k + m < h_ {
+        while 2 * m < w_ && k + m < h_ {
             at(m, k);
             at(w_ - 1 - m, k);
             k += 1;
