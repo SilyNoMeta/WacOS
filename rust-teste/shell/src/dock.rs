@@ -3160,16 +3160,16 @@ fn stack_menu(i: usize, manage: bool) {
         let select = MEMBER_START + n as i32 * MEMBER_ACTIONS;
         if manage {
             let mut item = mi(&name, 0);
+            item.sub.push(mi(&tr("Trazer para a Frente"), select + FRONT).disabled(id == &stack.front));
+            item.sub.push(mi(&tr("Remover da Pilha"), select + REMOVE));
+            item.sub.push(mi(&tr("Mostrar no Finder"), select + REVEAL));
             if !a.finder && !a.wins.is_empty() {
-                item.sub.push(mi(&tr("Encerrar"), select + QUIT));
                 item.sub.push(MItem::sep());
+                item.sub.push(mi(&tr("Encerrar"), select + QUIT));
                 if id == &stack.front {
                     front_quit = Some(mi(&format!("{}{name}", tr("Encerrar ")), select + QUIT));
                 }
             }
-            item.sub.push(mi(&tr("Trazer para a Frente"), select + FRONT).disabled(id == &stack.front));
-            item.sub.push(mi(&tr("Remover da Pilha"), select + REMOVE));
-            item.sub.push(mi(&tr("Mostrar no Finder"), select + REVEAL));
             menu.push(item);
         } else {
             menu.push(mi(&name, select));
@@ -3179,8 +3179,8 @@ fn stack_menu(i: usize, manage: bool) {
         menu.push(MItem::sep());
         menu.push(mi(&tr("Desagrupar Pilha"), UNGROUP));
         if let Some(item) = front_quit {
-            menu.insert(0, MItem::sep());
-            menu.insert(0, item);
+            menu.push(MItem::sep());
+            menu.push(item);
         }
     }
     let choice = show_menu(i, &menu);
@@ -3309,12 +3309,7 @@ fn context_menu(i: usize) {
     }
     let a = apps::list()[it.app as usize].clone();
     const QUIT: i32 = 15;
-    let mut m = Vec::new();
-    if !a.finder && !a.wins.is_empty() {
-        m.push(mi(&tr("Encerrar"), QUIT));
-        m.push(MItem::sep());
-    }
-    m.extend(a.wins.iter().take(15).enumerate().map(|(k, w)| mi(&w.title, 3000 + k as i32)));
+    let mut m: Vec<MItem> = a.wins.iter().take(15).enumerate().map(|(k, w)| mi(&w.title, 3000 + k as i32)).collect();
     if !a.wins.is_empty() {
         m.push(MItem::sep());
     }
@@ -3393,6 +3388,10 @@ fn context_menu(i: usize) {
     if !a.wins.is_empty() {
         m.push(mi(&tr("Mostrar Todas as Janelas"), 13));
         m.push(mi(&tr("Ocultar"), 14));
+        if !a.finder {
+            m.push(MItem::sep());
+            m.push(mi(&tr("Encerrar"), QUIT));
+        }
     } else {
         m.push(mi(&tr("Abrir"), 16));
     }
