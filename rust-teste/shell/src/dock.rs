@@ -1487,15 +1487,19 @@ fn animating() -> bool {
 }
 fn label(it: &It) -> String {
     let l = apps::list();
+    // the index stored in the item can outlive the app list: when an app closes or is uninstalled,
+    // `l` shrinks and `l[it.app]` panicked with "index out of bounds" (dock.rs:1486, exit 0xC0000409)
+    let nome = |i: usize| -> String {
+        match l.get(i) {
+            Some(a) => apps::nome_visivel(&icon_name(a), &icon_exe(a)),
+            None => String::new(),
+        }
+    };
     match it.kind {
-        Kind::App => apps::nome_visivel(&icon_name(&l[it.app as usize]), &icon_exe(&l[it.app as usize])),
+        Kind::App => nome(it.app as usize),
         Kind::MinWin => {
             let t = shell::window_text(it.win);
-            if t.is_empty() {
-                apps::nome_visivel(&icon_name(&l[it.app as usize]), &icon_exe(&l[it.app as usize]))
-            } else {
-                t
-            }
+            if t.is_empty() { nome(it.app as usize) } else { t }
         }
         Kind::Downloads => "Downloads".into(),
         Kind::Folder => folder_at(&it).map(|p| folder_name(&p)).unwrap_or_default(),
