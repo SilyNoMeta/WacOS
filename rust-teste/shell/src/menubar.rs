@@ -9,6 +9,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::sync::Mutex;
 
+use comum::capture_destination::{self, CaptureKind};
 use comum::ctxmenu::Item;
 use comum::monitor::MonitorTab;
 use comum::windows::core::*;
@@ -112,6 +113,7 @@ enum Kind {
     Bt,
     Input,
     Siri,
+    Capture,
     Stats(MonitorTab),
 }
 #[derive(Clone, Copy)]
@@ -615,6 +617,7 @@ struct Status {
     disk: i32,
     rede: Option<TaxasRede>,
     energia: Option<f64>,
+    gravando: bool,
 }
 /// o Wi-Fi está conectado? (o nome da rede só sai com a permissão de localização; issue #40)
 fn wifi_name() -> Option<String> {
@@ -844,6 +847,7 @@ struct Leitor {
     uso: Uso,
 }
 fn ler_status(st: &mut Status, l: &mut Leitor) {
+    st.gravando = gravacao_ativa();
     unsafe {
         let now = GetTickCount();
         // Wi-Fi: existe placa? está conectada? (a cada 5 s)
@@ -1599,6 +1603,20 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         br.SetColor(&fg_or_lit());
         txt(rt, &t, &tf_n, rf(r - w_ + padd, 0.0, r, hh), &br);
         r -= w_;
+    }
+    let gravando = s().st.gravando;
+    if gravando || shell::setting("barra_captura", "0") == "1" {
+        let bx = slot(16.0, Kind::Capture, 0, &mut r);
+        if gravando {
+            let antes = br.GetColor();
+            let centro = pt((bx.left + bx.right) / 2.0, hh / 2.0);
+            br.SetColor(&col(0.94, 0.19, 0.23, 1.0));
+            rt.DrawEllipse(&ell(centro, 6.0, 6.0), &br, 1.3, None);
+            rt.FillEllipse(&ell(centro, 3.5, 3.5), &br);
+            br.SetColor(&antes);
+        } else if !sym("camera.fill", bx, 14.0) {
+            glyph(0xE722, bx);
+        }
     }
     // #342: a letra da música à esquerda do relógio (a linha que está tocando, cortada se for longa). Sem faixa ou sem
     // letra nada ocupa o lugar; barra_letra=0 tira
@@ -2389,6 +2407,88 @@ fn open_tray_drawer(hit: i32) {
         Drop(_, _) => {}
     }
 }
+fn gravacao_ativa() -> bool {
+    find_window("WacOSIndicadorGravacao").is_some_and(|wnd| unsafe { IsWindowVisible(wnd).as_bool() })
+}
+
+fn menu_captura(hit: i32) {
+    let exe = std::path::PathBuf::from(shell::dir()).join(nomes::EXE_SCREENSHOT);
+    let exe = exe.to_string_lossy();
+    let gravando = gravacao_ativa();
+    let pasta = |nome, id, padrao| {
+        it(&tr(nome), 0).sub(vec![
+            it(&tr("Abrir pasta de destino"), id),
+            it(&tr("Alterar pasta de destino…"), id + 1),
+            it(&tr("Restaurar pasta padrão"), id + 2).disabled(padrao),
+        ])
+    };
+    let mut itens = Vec::new();
+    if gravando {
+        itens.extend([it(&tr("Parar gravação"), 6), sep()]);
+    }
+    itens.extend([
+        it(&tr("Capturar a tela inteira"), 1),
+        it(&tr("Capturar uma janela"), 2),
+        it(&tr("Capturar uma região"), 3),
+        sep(),
+        it(&tr("Gravar a tela inteira"), 4).disabled(gravando),
+        it(&tr("Gravar uma região"), 5).disabled(gravando),
+        sep(),
+        pasta("Pasta das capturas PNG", 10, capture_destination::png_destination().0 == 3),
+        pasta("Pasta das gravações MP4", 20, shell::setting(capture_destination::VIDEO_FOLDER_SETTING, "").is_empty()),
+    ]);
+    let op = show_at(hit, &itens);
+    let comando = match op {
+        1 => "--tela --pasta-capturas",
+        2 => "--janela --pasta-capturas",
+        3 => "--regiao --pasta-capturas",
+        4 => "--gravar-tela",
+        5 => "--gravar-regiao",
+        6 => "--parar-gravacao",
+        10..=12 | 20..=22 => {
+            let tipo = if op < 20 { CaptureKind::Screenshot } else { CaptureKind::Recording };
+            if let Err(erro) = pasta_captura(tipo, op % 10) {
+                alertas::informar(&tr("Não foi possível acessar a pasta de destino."), &erro.to_string(), &exe);
+            }
+            return;
+        }
+        _ => return,
+    };
+    shell::abrir_simples(&exe, comando);
+}
+
+fn pasta_captura(tipo: CaptureKind, op: i32) -> std::io::Result<()> {
+    match op {
+        0 => {
+            let pasta = capture_destination::capture_folder(tipo)?;
+            open(&pasta.to_string_lossy(), "");
+        }
+        1 => {
+            let atual = capture_destination::capture_folder(tipo).ok();
+            if let Some(pasta) = capture_destination::pick_folder(cur(), atual.as_deref()) {
+                capture_destination::validate_folder(&pasta)?;
+                match tipo {
+                    CaptureKind::Screenshot => capture_destination::set_png_destination(4, Some(&pasta))?,
+                    CaptureKind::Recording => {
+                        let valor = pasta.to_str().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+                        shell::set_setting(capture_destination::VIDEO_FOLDER_SETTING, valor);
+                        shell::espera_ajustes();
+                    }
+                }
+            }
+        }
+        2 => match tipo {
+            CaptureKind::Screenshot => capture_destination::set_png_destination(3, None)?,
+            CaptureKind::Recording => {
+                shell::set_setting(capture_destination::VIDEO_FOLDER_SETTING, "");
+                shell::espera_ajustes();
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn click(p: Ponto, right: bool) {
     let achado = bs().hits.iter().position(|h| p.x >= h.r.left && p.x < h.r.right);
     // PR #552 (Enesuygurs): clicar na barra fecha os painéis abertos pelos outros botões (Som, Central de Controle,
@@ -2536,6 +2636,7 @@ fn click(p: Ponto, right: bool) {
         Kind::Cc => central::toggle(),
         Kind::Spot => spotlight::toggle(),
         Kind::Siri => siri::abrir(false),
+        Kind::Capture => menu_captura(hit),
         Kind::Stats(aba) => shell::open_monitor_tab(aba),
         Kind::Net => {
             let st = s().st.clone();

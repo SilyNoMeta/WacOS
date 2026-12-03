@@ -907,66 +907,35 @@ pub fn nuvem() -> Page {
 
 // ================= Teclado, Mouse, Trackpad, Impressoras
 // Captura de Tela: onde as capturas vão (issue #8). O app de captura guarda as opções em %APPDATA%\Shell\captura.txt
-// (destino=0 Mesa, 1 Documentos, 2 Área de Transferência, 3 Imagens › Capturas de Tela (o padrão), 4 Outro Local)
-fn captura_txt() -> std::path::PathBuf {
-    data_path("captura.txt")
-}
-fn captura_linhas() -> Vec<String> {
-    app2d::read_lines(&captura_txt()).into_iter().map(|l| l.trim_start_matches('\u{feff}').to_string()).filter(|l| !l.is_empty()).collect()
-}
-fn captura_valor(k: &str, d: &str) -> String {
-    let k = format!("{k}=");
-    captura_linhas().iter().find_map(|l| l.strip_prefix(&k).map(|v| v.to_string())).unwrap_or(d.to_string())
-}
-fn captura_gravar(dest: i32, outro: Option<&str>) {
-    let mut v: Vec<String> = captura_linhas().into_iter().filter(|l| !l.starts_with("destino=") && !(outro.is_some() && l.starts_with("outro="))).collect();
-    v.push(format!("destino={dest}"));
-    if let Some(o) = outro {
-        v.push(format!("outro={o}"));
-    }
-    let p = captura_txt();
-    if let Some(d) = p.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    app2d::write_lines(&p, &v);
-}
-fn escolher_pasta_captura() -> Option<String> {
-    unsafe {
-        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let o = d.GetOptions().unwrap_or_default();
-        let _ = d.SetOptions(o | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-        let t = wz(&tr("Salvar Capturas de Tela em"));
-        let _ = d.SetTitle(pc(&t));
-        d.Show(window()).ok()?;
-        let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let s = from_w(p.as_wide());
-        CoTaskMemFree(Some(p.0 as *const c_void));
-        Some(s)
-    }
-}
 pub fn teclado() -> Page {
+    use comum::capture_destination::{self, CaptureKind};
+
     let mut p = Page::default();
     {
         // ordem do menu: Mesa, Documentos, Imagens › Capturas de Tela, Área de Transferência, Outro Local
         const K_DEST: [i32; 5] = [0, 1, 3, 2, 4];
-        let outro = captura_valor("outro", "");
+        let (_, outro) = capture_destination::png_destination();
         let outro_nome = if outro.is_empty() { tr("Outro Local…") } else { std::path::Path::new(&outro).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or(outro.clone()) };
         p.groups.push(g(vec![
             popup_v("Salvar em", vec!["Mesa".into(), "Documentos".into(), "Imagens › Capturas de Tela".into(), "Área de Transferência".into(), outro_nome], || {
-                let d: i32 = captura_valor("destino", "3").trim().parse().unwrap_or(3);
+                let (d, _) = capture_destination::png_destination();
                 K_DEST.iter().position(|x| *x == d).unwrap_or(2) as i32
             }, |i| {
                 let d = K_DEST[i.clamp(0, 4) as usize];
-                if d == 4 {
-                    match escolher_pasta_captura() {
-                        Some(pasta) => captura_gravar(4, Some(&pasta)),
-                        None => {
-                            rebuild();
-                            return;
-                        }
-                    }
+                let resultado = if d == 4 {
+                    let atual = capture_destination::capture_folder(CaptureKind::Screenshot).ok();
+                    let Some(pasta) = capture_destination::pick_folder(window(), atual.as_deref()) else {
+                        rebuild();
+                        return;
+                    };
+                    capture_destination::validate_folder(&pasta).and_then(|_| capture_destination::set_png_destination(4, Some(&pasta)))
                 } else {
-                    captura_gravar(d, None);
+                    capture_destination::set_png_destination(d, None)
+                };
+                if let Err(erro) = resultado {
+                    let titulo = wz(&tr("Não foi possível acessar a pasta de destino."));
+                    let texto = wz(&erro.to_string());
+                    unsafe { MessageBoxW(window(), pc(&texto), pc(&titulo), MB_OK | MB_ICONWARNING); }
                 }
                 rebuild();
             }),

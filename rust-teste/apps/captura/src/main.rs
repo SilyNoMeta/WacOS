@@ -7,9 +7,15 @@
 //! --foto-sombra saida.png grava uma janela sintética com os cantos e a sombra.
 #![windows_subsystem = "windows"]
 
+mod recording;
+
 use std::ffi::c_void;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use comum::app2d::{self, d2d, dw, salvar_png};
+use comum::capture_destination::{self, CaptureKind};
+use recording::{RecordingAudio, RecordingQuality};
 use comum::windows::core::*;
 use comum::windows::Graphics::Capture::*;
 use comum::windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
@@ -45,6 +51,17 @@ use comum::*;
 
 const WM_APP_KEY: u32 = WM_APP + 1;
 const T_COUNT: usize = 7;
+const T_RECORDING: usize = 8;
+const CAPTURE_WINDOW: i32 = 6;
+const RECORD_SCREEN: i32 = 7;
+const RECORD_REGION: i32 = 8;
+const STOP_RECORDING: i32 = 9;
+const FLAG_CLIPBOARD: isize = 1;
+const FLAG_FILE: isize = 2;
+
+fn localized(pt: &str, en: &str, fr: &str) -> String {
+    if idioma::current() == idioma::FR { fr.to_string() } else { tr_pick(pt, en) }
+}
 
 // ---------------------------------------------------------------- opções (Shell\captura.txt)
 #[derive(Clone)]
@@ -95,29 +112,29 @@ fn load_cfg() -> Cfg {
     }
     c
 }
-fn save_cfg() {
+fn save_cfg(update_destination: bool) {
     if a().foto {
         return;
     }
     let c = &a().cfg;
     let b = |x: bool| x as i32;
-    let mut l = vec![
-        "# Captura de Tela (WacOSScreenshot.exe): opções do menu Opções da barra (Win+Shift+5)".to_string(),
-        format!("destino={}", c.dest),
-        format!("temporizador={}", c.timer),
-        format!("modo={}", c.mode),
-        format!("miniatura={}", b(c.thumb)),
-        format!("lembrar={}", b(c.remember)),
-        format!("ponteiro={}", b(c.pointer)),
-        format!("copiar={}", b(c.copiar)),
-    ];
-    if c.has_sel {
-        l.push(format!("selecao={},{},{},{}", c.sel.left, c.sel.top, c.sel.right, c.sel.bottom));
+    if let Err(error) = capture_destination::update_capture_settings(|settings| {
+        for (key, value) in [
+            ("temporizador", c.timer), ("modo", c.mode), ("miniatura", b(c.thumb)),
+            ("lembrar", b(c.remember)), ("ponteiro", b(c.pointer)), ("copiar", b(c.copiar)),
+        ] {
+            settings.insert(key.into(), value.to_string());
+        }
+        if c.has_sel {
+            settings.insert("selecao".into(), format!("{},{},{},{}", c.sel.left, c.sel.top, c.sel.right, c.sel.bottom));
+        }
+        if update_destination {
+            settings.insert("destino".into(), c.dest.to_string());
+            settings.insert("outro".into(), c.other.clone());
+        }
+    }) {
+        capture_error(&localized("Não foi possível salvar as opções.", "Couldn’t save capture options.", "Impossible d’enregistrer les options de capture."), &error.to_string());
     }
-    if !c.other.is_empty() {
-        l.push(format!("outro={}", c.other));
-    }
-    app2d::write_lines(&data_path("captura.txt"), &l);
 }
 
 // ---------------------------------------------------------------- monitores
@@ -188,6 +205,7 @@ fn snap(s: &mut Shot) -> bool {
         if let Some(v) = vidro {
             let _ = SendMessageTimeoutW(v, vis, WPARAM(1), LPARAM(0), SMTO_ABORTIFHUNG, 300, None);
         }
+        let _ = DwmFlush();
         let sdc = GetDC(None);
         let mdc = CreateCompatibleDC(sdc);
         let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w_, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
@@ -214,7 +232,7 @@ fn snap(s: &mut Shot) -> bool {
         ReleaseDC(None, sdc);
         let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
         s.cur = if GetCursorInfo(&mut ci).is_ok() && ci.flags == CURSOR_SHOWING { ci.hCursor } else { HCURSOR::default() };
-        s.cur_pt = ci.ptScreenPos;
+        let _ = GetCursorPos(&mut s.cur_pt);
         ok
     }
 }
@@ -766,53 +784,28 @@ fn known(id: &GUID, flags: KNOWN_FOLDER_FLAG) -> String {
         }
     }
 }
-fn shots_folder() -> String {
-    let d = known(&FOLDERID_Screenshots, KF_FLAG_CREATE);
-    if !d.is_empty() {
-        return d;
-    }
-    let p = known(&FOLDERID_Pictures, KNOWN_FOLDER_FLAG(0));
-    if p.is_empty() {
-        return p;
-    }
-    let d = format!("{p}\\Screenshots");
-    let _ = std::fs::create_dir_all(&d);
-    d
-}
 fn dest_folder() -> String {
     let c = &a().cfg;
     if c.dest == 4 && !c.other.is_empty() && std::path::Path::new(&c.other).is_dir() {
         return c.other.clone();
     }
     if c.dest == 3 || c.dest == 4 {
-        let d = shots_folder();
-        if !d.is_empty() {
-            return d;
+        if let Ok(path) = capture_destination::default_folder(CaptureKind::Screenshot) {
+            return path.to_string_lossy().into_owned();
         }
     }
     known(if c.dest == 1 { &FOLDERID_Documents } else { &FOLDERID_Desktop }, KNOWN_FOLDER_FLAG(0))
 }
 /// "Outro Local…": escolher a pasta
 fn pick_other_folder(owner: HWND) -> bool {
-    unsafe {
-        let Ok(d) = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) else { return false };
-        let o = d.GetOptions().unwrap_or_default();
-        let _ = d.SetOptions(o | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-        let t = wz(&tr("Salvar Capturas de Tela em"));
-        let _ = d.SetTitle(pc(&t));
-        let cur = wz(&dest_folder());
-        if let Ok(it) = SHCreateItemFromParsingName::<_, _, IShellItem>(pc(&cur), None) {
-            let _ = d.SetFolder(&it);
-        }
-        if d.Show(owner).is_err() {
-            return false;
-        }
-        let Ok(it) = d.GetResult() else { return false };
-        let Ok(p) = it.GetDisplayName(SIGDN_FILESYSPATH) else { return false };
-        a().cfg.other = from_w(p.as_wide());
-        CoTaskMemFree(Some(p.0 as *const c_void));
-        true
+    let current = dest_folder();
+    let Some(folder) = capture_destination::pick_folder(owner, Some(std::path::Path::new(&current))) else { return false };
+    if let Err(error) = capture_destination::validate_folder(&folder) {
+        capture_error(&localized("Pasta indisponível.", "Folder unavailable.", "Dossier indisponible."), &error.to_string());
+        return false;
     }
+    a().cfg.other = folder.to_string_lossy().into_owned();
+    true
 }
 /// a pasta da instalação atual (a do Shell, se estiver rodando), para abrir a Pré-Visualização e o Finder certos
 fn app_dir() -> std::path::PathBuf {
@@ -845,11 +838,12 @@ fn app_dir() -> std::path::PathBuf {
     }
     me
 }
-fn open_shot(path: &str) {
+fn open_shot(path: &str, annotate: bool) {
     let pv = app_dir().join("WacOSPreview.exe");
     if pv.exists() {
         unsafe {
-            let mut cmd = wz(&format!("\"{}\" \"{path}\"", pv.display()));
+            let mode = if annotate { "--marcar " } else { "" };
+            let mut cmd = wz(&format!("\"{}\" {mode}\"{path}\"", pv.display()));
             let (exe, dir) = (wz(&pv.to_string_lossy()), wz(&pv.parent().unwrap().to_string_lossy()));
             let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
             let mut pi = PROCESS_INFORMATION::default();
@@ -871,7 +865,7 @@ fn avisa_shell(clip: bool) {
         }
     }
 }
-fn deliver(ims: &mut [Img], dpis: &[f32], clip: bool, wh: &Mon) {
+fn deliver(ims: &mut [Img], dpis: &[f32], clip: bool, wh: &Mon, retake: i32) {
     if ims.is_empty() || ims[0].w <= 0 {
         return;
     }
@@ -882,27 +876,29 @@ fn deliver(ims: &mut [Img], dpis: &[f32], clip: bool, wh: &Mon) {
         }
         return;
     }
-    let folder = dest_folder();
-    let st = app2d::local_now();
-    let base = cf!(tr("Captura de Tela %04d-%02d-%02d às %02d.%02d.%02d"), st.wYear as i32, st.wMonth as i32, st.wDay as i32, st.wHour as i32, st.wMinute as i32, st.wSecond as i32);
     let mut first = String::new();
-    for (i, im) in ims.iter().enumerate() {
+    for (im, dpi) in ims.iter().zip(dpis) {
         if im.w <= 0 {
             continue;
         }
-        let name = if ims.len() > 1 { format!("{base} ({})", i + 1) } else { base.clone() };
-        let mut path = format!("{folder}\\{name}.png");
-        let mut n = 2;
-        while std::path::Path::new(&path).exists() {
-            path = format!("{folder}\\{name} {n}.png");
-            n += 1;
-        }
-        if save_png(im, dpis[i], &path) {
+        let file = match capture_destination::unique_capture_path(CaptureKind::Screenshot) {
+            Ok(file) => file,
+            Err(error) => {
+                capture_error(&localized("Não foi possível salvar a captura.", "Couldn’t save the screenshot.", "Impossible d’enregistrer la capture d’écran."), &error.to_string());
+                break;
+            }
+        };
+        let path = file.to_string_lossy();
+        if save_png(im, *dpi, &path) {
             let p = wz(&path);
             unsafe { SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, Some(p.as_ptr() as *const c_void), None) };
             if first.is_empty() {
-                first = path;
+                first = path.into_owned();
             }
+        } else {
+            let _ = std::fs::remove_file(&file);
+            capture_error(&localized("Não foi possível salvar a captura.", "Couldn’t save the screenshot.", "Impossible d’enregistrer la capture d’écran."), &path);
+            break;
         }
     }
     if !first.is_empty() && a().cfg.copiar {
@@ -912,7 +908,7 @@ fn deliver(ims: &mut [Img], dpis: &[f32], clip: bool, wh: &Mon) {
         avisa_shell(false);
     }
     if a().cfg.thumb && !first.is_empty() {
-        show_thumb(&ims[0], &first, wh);
+        show_preview(&ims[0], &first, wh, retake);
     }
 }
 
@@ -922,6 +918,7 @@ enum JobKind {
     Screens,
     Region,
     Window,
+    Recording,
 }
 #[derive(Clone, Copy)]
 struct Job {
@@ -931,13 +928,19 @@ struct Job {
     mon: i32,
     clip: bool,
     shadow: bool,
+    audio: RecordingAudio,
+    quality: RecordingQuality,
 }
 impl Default for Job {
     fn default() -> Self {
-        Job { kind: JobKind::Screens, r: RECT::default(), w: HWND::default(), mon: -1, clip: false, shadow: true }
+        Job { kind: JobKind::Screens, r: RECT::default(), w: HWND::default(), mon: -1, clip: false, shadow: true, audio: RecordingAudio::Off, quality: RecordingQuality::Efficient }
     }
 }
 fn run(j: Job, frozen: Option<&Shot>) {
+    if j.kind == JobKind::Recording {
+        start_recording(j.r, j.audio, j.quality);
+        return;
+    }
     let mut fresh = Shot::default();
     let mons = monitors();
     let shot: &Shot = match frozen {
@@ -998,9 +1001,16 @@ fn run(j: Job, frozen: Option<&Shot>) {
             ims.push(window_image(j.w, efb, frozen, j.shadow, sc));
             dpis.push(96.0 * sc);
         }
+        JobKind::Recording => unreachable!(),
     }
-    let Some(wh) = wh else { return };
-    deliver(&mut ims, &dpis, j.clip, &mons[wh]);
+    let Some(wh) = wh.and_then(|i| mons.get(i)) else { return };
+    let retake = match j.kind {
+        JobKind::Screens => 3,
+        JobKind::Region => 4,
+        JobKind::Window => CAPTURE_WINDOW,
+        JobKind::Recording => unreachable!(),
+    };
+    deliver(&mut ims, &dpis, j.clip, wh, retake);
 }
 
 // ---------------------------------------------------------------- sessão interativa (Win+Shift+4 / 5)
@@ -1042,6 +1052,10 @@ struct Sess {
     on: bool,
     bar: bool,
     clip: bool,
+    force_file: bool,
+    record: bool,
+    audio: RecordingAudio,
+    quality: RecordingQuality,
     mode: Mode,
     shot: Shot,
     mons: Vec<Mon>,
@@ -1071,6 +1085,10 @@ impl Default for Sess {
             on: false,
             bar: false,
             clip: false,
+            force_file: false,
+            record: false,
+            audio: RecordingAudio::Off,
+            quality: RecordingQuality::Efficient,
             mode: Mode::Region,
             shot: Shot::default(),
             mons: Vec::new(),
@@ -1108,6 +1126,8 @@ struct Count {
 struct Thumb {
     l: Layer,
     path: String,
+    video: bool,
+    retake: i32,
     sc: f32,
     home: POINT,
     phase: i32,
@@ -1140,6 +1160,8 @@ struct App {
     camera: HCURSOR,
     cursor_sc: f32,
     count: Option<Box<Count>>,
+    recording: Option<ActiveRecording>,
+    exit_after_recording: bool,
     thumb: Option<Box<Thumb>>,
     foto: bool,
 }
@@ -1278,7 +1300,7 @@ fn layout_bar(m: &Mon) {
     let (bh, pad, bw, ih, cw, sep) = (52.0 * sc, 8.0 * sc, 44.0 * sc, 38.0 * sc, 34.0 * sc, 17.0 * sc);
     let f = fmt(13.0 * sc, DWRITE_FONT_WEIGHT_NORMAL);
     let opt_w = text_w(&tr("Opções"), &f) + 34.0 * sc;
-    let cap_w = text_w(&tr("Capturar"), &f) + 30.0 * sc;
+    let cap_w = text_w(&tr("Capturar"), &f).max(text_w(&record_label(), &f)) + 30.0 * sc;
     let total = pad + cw + sep + 3.0 * bw + sep + 2.0 * bw + sep + opt_w + 4.0 * sc + cap_w + pad;
     let cx = (m.rc.left + m.rc.right) as f32 / 2.0;
     let bottom = (m.rc.bottom as f32 - 120.0 * sc).min(m.work.bottom as f32 - 24.0 * sc);
@@ -1306,10 +1328,27 @@ fn layout_bar(m: &Mon) {
 }
 fn btn_enabled(b: usize) -> bool {
     match b {
-        B_RSCREEN | B_RREGION => false, // gravar a tela: ainda não
-        B_CAPTURE => ss().mode != Mode::Window,
+        B_CAPTURE => match ss().mode {
+            Mode::Screen => true,
+            Mode::Region => ss().has_sel,
+            Mode::Window => false,
+        },
         _ => true,
     }
+}
+fn record_label() -> String {
+    localized("Gravar", "Record", "Enregistrer")
+}
+fn mode_label(button: usize) -> Option<String> {
+    let (pt, en, fr) = match button {
+        B_SCREEN => ("Capturar a tela", "Capture screen", "Capturer l’écran"),
+        B_WINDOW => ("Capturar uma janela", "Capture a window", "Capturer une fenêtre"),
+        B_REGION => ("Capturar uma região", "Capture a region", "Capturer une zone"),
+        B_RSCREEN => ("Gravar a tela", "Record screen", "Enregistrer l’écran"),
+        B_RREGION => ("Gravar uma região", "Record a region", "Enregistrer une zone"),
+        _ => return None,
+    };
+    Some(localized(pt, en, fr))
 }
 /// -1 fora da barra, -2 o fundo dela, senão o botão
 fn bar_hit(p: POINT) -> i32 {
@@ -1413,7 +1452,13 @@ unsafe fn draw_bar(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, o: &Ov) {
     for b in 0..B_COUNT {
         let r = l(&s.btn[b]);
         let en = btn_enabled(b);
-        let selected = (b == B_SCREEN && s.mode == Mode::Screen) || (b == B_WINDOW && s.mode == Mode::Window) || (b == B_REGION && s.mode == Mode::Region);
+        let selected = b == match (s.mode, s.record) {
+            (Mode::Screen, false) => B_SCREEN,
+            (Mode::Window, _) => B_WINDOW,
+            (Mode::Region, false) => B_REGION,
+            (Mode::Screen, true) => B_RSCREEN,
+            (Mode::Region, true) => B_RREGION,
+        };
         let hot = en && s.hot == b as i32;
         let down = en && s.press == b as i32 && hot;
         let mut al = if selected {
@@ -1454,9 +1499,31 @@ unsafe fn draw_bar(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, o: &Ov) {
                 rt.DrawLine(pt(x - k, c.y - k / 2.0), pt(x, c.y + k / 2.0), br, 1.4 * sc, None);
                 rt.DrawLine(pt(x, c.y + k / 2.0), pt(x + k, c.y - k / 2.0), br, 1.4 * sc, None);
             }
-            B_CAPTURE => text(rt, br, &tr("Capturar"), &f13, r, col(0.95, 0.95, 0.96, if en { 1.0 } else { 0.32 }), DWRITE_TEXT_ALIGNMENT_CENTER),
+            B_CAPTURE => {
+                let label = if s.record { record_label() } else { tr("Capturar") };
+                text(rt, br, &label, &f13, r, col(0.95, 0.95, 0.96, if en { 1.0 } else { 0.32 }), DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
             _ => draw_icon(rt, br, o.dash.as_ref(), b, c, sc, a_),
         }
+    }
+    let shown_mode = if s.hot >= B_SCREEN as i32 && s.hot <= B_RREGION as i32 {
+        s.hot as usize
+    } else {
+        match (s.mode, s.record) {
+            (Mode::Screen, false) => B_SCREEN,
+            (Mode::Window, _) => B_WINDOW,
+            (Mode::Region, false) => B_REGION,
+            (Mode::Screen, true) => B_RSCREEN,
+            (Mode::Region, true) => B_RREGION,
+        }
+    };
+    if let Some(label) = mode_label(shown_mode) {
+        let w = text_w(&label, &f13) + 22.0 * sc;
+        let center = (bar.left + bar.right) / 2.0;
+        let area = rf(center - w / 2.0, bar.top - 37.0 * sc, center + w / 2.0, bar.top - 9.0 * sc);
+        br.SetColor(&col(0.12, 0.12, 0.14, 0.93));
+        rt.FillRoundedRectangle(&rr(area, 7.0 * sc, 7.0 * sc), br);
+        text(rt, br, &label, &f13, area, col(0.96, 0.96, 0.97, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 }
 unsafe fn draw_label(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, o: &Ov) {
@@ -1547,6 +1614,15 @@ unsafe fn render_into(rt: &ID2D1RenderTarget, o: &Ov, is_bar: bool) {
         return;
     }
     let Ok(br) = rt.CreateSolidColorBrush(&col(1.0, 1.0, 1.0, 1.0), None) else { return };
+    if s.record && s.mode == Mode::Screen {
+        if in_rc(&o.m.rc, s.cur) {
+            br.SetColor(&col(1.0, 0.30, 0.34, 0.95));
+            rt.DrawRectangle(&rf(2.0 * sc, 2.0 * sc, ww - 2.0 * sc, hh - 2.0 * sc), &br, 3.0 * sc, None);
+        } else {
+            br.SetColor(&col(0.0, 0.0, 0.0, 0.37));
+            rt.FillRectangle(&rf(0.0, 0.0, ww, hh), &br);
+        }
+    }
     let show_sel = s.mode == Mode::Region && ((s.drag == Drag::New && s.moved) || (s.bar && s.has_sel));
     if show_sel {
         let r = sel_now();
@@ -1687,19 +1763,28 @@ fn end_session() {
 }
 fn launch(mut j: Job) {
     let s = ss();
-    j.clip = j.clip || s.clip || unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0 || a().cfg.dest == 2;
+    if s.record {
+        j.kind = JobKind::Recording;
+        j.audio = s.audio;
+        j.quality = s.quality;
+    } else {
+        let destination = capture_destination::png_destination().0;
+        j.clip = j.clip || s.clip || (!s.force_file && (unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0 || destination == 2));
+    }
     let timer = if s.bar { a().cfg.timer } else { 0 };
     if s.bar {
-        a().cfg.mode = match s.mode {
-            Mode::Screen => 0,
-            Mode::Window => 1,
-            Mode::Region => 2,
-        };
+        if !s.record {
+            a().cfg.mode = match s.mode {
+                Mode::Screen => 0,
+                Mode::Window => 1,
+                Mode::Region => 2,
+            };
+        }
         if s.has_sel {
             a().cfg.sel = s.sel;
             a().cfg.has_sel = true;
         }
-        save_cfg();
+        save_cfg(false);
     }
     let shot = std::mem::take(&mut s.shot);
     end_session();
@@ -1713,13 +1798,15 @@ fn capture_now() {
     let s = ss();
     let j = match s.mode {
         Mode::Region if s.has_sel => Job { kind: JobKind::Region, r: s.sel, ..Default::default() },
+        Mode::Screen if s.record => Job { kind: JobKind::Recording, r: a().ov[s.bar_ov].m.rc, ..Default::default() },
         Mode::Screen => Job { kind: JobKind::Screens, mon: -1, ..Default::default() },
         _ => return,
     };
     launch(j);
 }
 fn default_sel() -> RECT {
-    ss().mons.iter().find(|m| m.primary).map(|m| {
+    let s = ss();
+    mon_index_at(&s.mons, s.cur).and_then(|i| s.mons.get(i)).or_else(|| s.mons.iter().find(|m| m.primary)).map(|m| {
         let (w_, h) = ((m.rc.right - m.rc.left) / 2, (m.rc.bottom - m.rc.top) / 2);
         let (x, y) = ((m.rc.left + m.rc.right - w_) / 2, (m.rc.top + m.rc.bottom - h) / 2 - h / 6);
         RECT { left: x, top: y, right: x + w_, bottom: y + h }
@@ -1728,33 +1815,57 @@ fn default_sel() -> RECT {
 }
 fn show_options() {
     use ctxmenu::Item;
+    (a().cfg.dest, a().cfg.other) = capture_destination::png_destination();
     let c = a().cfg.clone();
-    let mut items = vec![
-        Item::new(tr("Salvar em"), 0).disabled(true),
-        Item::new(tr("Mesa"), 101).checked(c.dest == 0),
-        Item::new(tr("Documentos"), 102).checked(c.dest == 1),
-        Item::new(tr("Imagens › Capturas de Tela"), 104).checked(c.dest == 3),
-        Item::new(tr("Área de Transferência"), 103).checked(c.dest == 2),
-    ];
+    let mut items = if ss().record {
+        let sound = ss().audio;
+        let quality = ss().quality;
+        vec![
+            Item::new(localized("Áudio", "Audio", "Audio"), 0).disabled(true),
+            Item::new(localized("Sem áudio", "No audio", "Sans audio"), 401).checked(sound == RecordingAudio::Off),
+            Item::new(localized("Microfone", "Microphone", "Microphone"), 402).checked(sound == RecordingAudio::Microphone),
+            Item::new(localized("Som do sistema", "System audio", "Son du système"), 403).checked(sound == RecordingAudio::System),
+            Item::sep(),
+            Item::new(localized("Qualidade", "Quality", "Qualité"), 0).disabled(true),
+            Item::new(localized("Até 1080p", "Up to 1080p", "Jusqu’à 1080p"), 405).checked(quality == RecordingQuality::Efficient),
+            Item::new(localized("Original (até 4K)", "Original (up to 4K)", "Originale (jusqu’en 4K)"), 406).checked(quality == RecordingQuality::Original),
+            Item::sep(),
+            Item::new(localized("Pasta das gravações…", "Recording folder…", "Dossier des enregistrements…"), 404),
+        ]
+    } else {
+        vec![
+            Item::new(tr("Salvar em"), 0).disabled(true),
+            Item::new(tr("Mesa"), 101).checked(c.dest == 0),
+            Item::new(tr("Documentos"), 102).checked(c.dest == 1),
+            Item::new(tr("Imagens › Capturas de Tela"), 104).checked(c.dest == 3),
+            Item::new(tr("Área de Transferência"), 103).checked(c.dest == 2),
+        ]
+    };
     // a pasta escolhida em "Outro Local…" aparece com o nome dela, como no Mac
     let other = c.other.rsplit('\\').next().filter(|x| !x.is_empty()).map(|x| x.to_string()).unwrap_or(c.other.clone());
-    if !other.is_empty() {
+    if !ss().record && !other.is_empty() {
         items.push(Item::new(other, 106).checked(c.dest == 4));
     }
+    if !ss().record {
+        items.push(Item::new(tr("Outro Local…"), 105));
+    }
     items.extend([
-        Item::new(tr("Outro Local…"), 105),
         Item::sep(),
         Item::new(tr("Temporizador"), 0).disabled(true),
         Item::new(tr("Nenhum"), 201).checked(c.timer == 0),
         Item::new(tr("5 Segundos"), 202).checked(c.timer == 5),
         Item::new(tr("10 Segundos"), 203).checked(c.timer == 10),
-        Item::sep(),
-        Item::new(tr("Opções"), 0).disabled(true),
-        Item::new(tr("Mostrar Miniatura Flutuante"), 301).checked(c.thumb),
-        Item::new(tr("Lembrar Última Seleção"), 302).checked(c.remember),
-        Item::new(tr("Mostrar Ponteiro do Mouse"), 303).checked(c.pointer),
-        Item::new(tr("Copiar Também para a Área de Transferência"), 304).checked(c.copiar),
     ]);
+    if !ss().record {
+        items.extend([
+            Item::sep(),
+            Item::new(tr("Opções"), 0).disabled(true),
+            Item::new(tr("Mostrar Miniatura Flutuante"), 301).checked(c.thumb),
+            Item::new(tr("Lembrar Última Seleção"), 302).checked(c.remember),
+            Item::new(tr("Mostrar Ponteiro do Mouse"), 303).checked(c.pointer),
+            Item::new(tr("Copiar Também para a Área de Transferência"), 304).checked(c.copiar),
+        ]);
+    }
     let o = &a().ov[ss().bar_ov];
     let oh = o.h;
     let p = POINT { x: ss().btn[B_OPTIONS].left, y: ss().btn[B_OPTIONS].top - (6.0 * o.m.sc) as i32 };
@@ -1786,10 +1897,24 @@ fn show_options() {
         302 => cfg.remember = !cfg.remember,
         303 => cfg.pointer = !cfg.pointer,
         304 => cfg.copiar = !cfg.copiar,
+        401 => ss().audio = RecordingAudio::Off,
+        402 => ss().audio = RecordingAudio::Microphone,
+        403 => ss().audio = RecordingAudio::System,
+        404 => {
+            let current = capture_destination::capture_folder(CaptureKind::Recording).ok();
+            if let Some(folder) = capture_destination::pick_folder(oh, current.as_deref()) {
+                match capture_destination::validate_folder(&folder) {
+                    Ok(()) => app2d::set_app_setting(capture_destination::VIDEO_FOLDER_SETTING, &folder.to_string_lossy()),
+                    Err(error) => recording_error(&error.to_string()),
+                }
+            }
+        }
+        405 => ss().quality = RecordingQuality::Efficient,
+        406 => ss().quality = RecordingQuality::Original,
         _ => {}
     }
-    if id > 0 {
-        save_cfg();
+    if matches!(id, 101..=106 | 201..=203 | 301..=304) {
+        save_cfg(matches!(id, 101..=106));
     }
     ss().hot = -1;
     ss().press = -1;
@@ -1799,13 +1924,18 @@ fn bar_click(b: usize) {
     let s = ss();
     match b {
         B_CLOSE => end_session(),
-        B_SCREEN => s.mode = Mode::Screen,
+        B_SCREEN | B_RSCREEN => {
+            s.mode = Mode::Screen;
+            s.record = b == B_RSCREEN;
+        }
         B_WINDOW => {
             s.mode = Mode::Window;
+            s.record = false;
             s.hover = window_at(s.cur);
         }
-        B_REGION => {
+        B_REGION | B_RREGION => {
             s.mode = Mode::Region;
+            s.record = b == B_RREGION;
             if !s.has_sel {
                 s.sel = default_sel();
                 s.has_sel = true;
@@ -1817,10 +1947,13 @@ fn bar_click(b: usize) {
     }
     invalidate_all();
 }
-fn start_session(kind: i32, clip: bool) {
+fn start_session(kind: i32, flags: isize) {
     if ss().on {
         return;
     }
+    a().cfg = load_cfg();
+    let clip = flags & FLAG_CLIPBOARD != 0;
+    let force_file = flags & FLAG_FILE != 0;
     let had = a().thumb.is_some();
     destroy_thumb();
     if had {
@@ -1833,25 +1966,36 @@ fn start_session(kind: i32, clip: bool) {
         if !snap(&mut sh) {
             return;
         }
-        run(Job { kind: JobKind::Screens, clip: clip || a().cfg.dest == 2, ..Default::default() }, Some(&sh));
+        let mon = if force_file { mon_index_at(&monitors(), sh.cur_pt).map(|i| i as i32).unwrap_or(-1) } else { -1 };
+        run(Job { kind: JobKind::Screens, mon, clip: clip || (!force_file && a().cfg.dest == 2), ..Default::default() }, Some(&sh));
         return;
     }
     a().s = Sess::default();
     let s = ss();
     s.mons = monitors();
+    if s.mons.is_empty() {
+        return;
+    }
     if !snap(&mut s.shot) {
         return;
     }
     s.on = true;
-    s.bar = kind == 5;
+    s.bar = matches!(kind, 5 | RECORD_SCREEN | RECORD_REGION);
     s.clip = clip;
+    s.force_file = force_file;
+    s.record = matches!(kind, RECORD_SCREEN | RECORD_REGION);
     s.wins = list_windows();
     unsafe {
         let _ = GetCursorPos(&mut s.cur);
     }
     s.last = s.cur;
+    s.mode = match kind {
+        5 => [Mode::Screen, Mode::Window, Mode::Region][a().cfg.mode as usize],
+        CAPTURE_WINDOW => Mode::Window,
+        RECORD_SCREEN => Mode::Screen,
+        _ => Mode::Region,
+    };
     if s.bar {
-        s.mode = [Mode::Screen, Mode::Window, Mode::Region][a().cfg.mode as usize];
         let c = &a().cfg;
         let vr = s.shot.vr;
         let dentro = c.sel.left >= vr.left && c.sel.top >= vr.top && c.sel.right <= vr.right && c.sel.bottom <= vr.bottom;
@@ -1865,7 +2009,7 @@ fn start_session(kind: i32, clip: bool) {
         upload(o);
     }
     if s.bar {
-        s.bar_ov = a().ov.iter().position(|o| o.m.primary).unwrap_or(0);
+        s.bar_ov = mon_index_at(&mons, s.cur).unwrap_or_else(|| a().ov.iter().position(|o| o.m.primary).unwrap_or(0));
         let m = a().ov[s.bar_ov].m;
         layout_bar(&m);
     }
@@ -2140,13 +2284,27 @@ fn paint_count() {
         br.SetColor(&col(0.1, 0.1, 0.11, 0.72));
         rt.FillRoundedRectangle(&rr(rf(0.0, 0.0, wd, wd), 22.0 * c.sc, 22.0 * c.sc), &br);
         let f = fmt(54.0 * c.sc, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-        text(&rtb, &br, &c.left.to_string(), &f, rf(0.0, 0.0, wd, wd), col(1.0, 1.0, 1.0, 0.95), DWRITE_TEXT_ALIGNMENT_CENTER);
+        let recording = c.j.kind == JobKind::Recording;
+        text(&rtb, &br, &c.left.to_string(), &f, rf(0.0, 0.0, wd, wd - if recording { 18.0 * c.sc } else { 0.0 }), col(1.0, 1.0, 1.0, 0.95), DWRITE_TEXT_ALIGNMENT_CENTER);
+        if recording {
+            let f = fmt(13.0 * c.sc, DWRITE_FONT_WEIGHT_MEDIUM);
+            text(&rtb, &br, &localized("Cancelar", "Cancel", "Annuler"), &f, rf(0.0, wd - 31.0 * c.sc, wd, wd), col(1.0, 1.0, 1.0, 0.9), DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
         let _ = rt.EndDraw(None, None);
     }
     c.l.show(c.pos, 255);
 }
-extern "system" fn def_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
-    unsafe { DefWindowProcW(h, m, w_, l) }
+extern "system" fn count_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        match m {
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_LBUTTONUP if a().count.as_ref().is_some_and(|c| c.j.kind == JobKind::Recording) => {
+                cancel_countdown();
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(h, m, w_, l),
+        }
+    }
 }
 fn start_countdown(j: Job, secs: i32) {
     let ms = monitors();
@@ -2159,11 +2317,21 @@ fn start_countdown(j: Job, secs: i32) {
     let sc = ms[mi].sc;
     let n = (110.0 * sc).round() as i32;
     let mut c = Box::new(Count { l: Layer::default(), j, left: secs, sc, pos: POINT { x: ctr.x - n / 2, y: ctr.y - n / 2 } });
-    c.l.create(w!("SequoiaCapturaContagem"), Some(def_proc), n, n, WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
+    let style = if j.kind == JobKind::Recording { WS_EX_NOACTIVATE } else { WS_EX_TRANSPARENT | WS_EX_NOACTIVATE };
+    if !c.l.create(w!("SequoiaCapturaContagem"), Some(count_proc), n, n, style) {
+        c.l.destroy();
+        return;
+    }
     a().count = Some(c);
     paint_count();
     unsafe {
         SetTimer(a().msg, T_COUNT, 1000, None);
+    }
+}
+fn cancel_countdown() {
+    if let Some(mut c) = a().count.take() {
+        unsafe { let _ = KillTimer(a().msg, T_COUNT); }
+        c.l.destroy();
     }
 }
 fn tick_count() {
@@ -2184,6 +2352,189 @@ fn tick_count() {
         c.j
     };
     run(j, None); // foto nova: o temporizador existe para pegar a tela de agora
+}
+
+// ---------------------------------------------------------------- gravação
+#[derive(Clone, Copy, PartialEq)]
+enum RecordingState {
+    Recording,
+    Saving,
+    Cancelling,
+}
+
+struct ActiveRecording {
+    encoder: recording::Recording,
+    path: PathBuf,
+    started: Instant,
+    monitor: Mon,
+    badge: Layer,
+    state: RecordingState,
+    retake: i32,
+}
+
+fn capture_error(message: &str, detail: &str) {
+    unsafe {
+        let title = wz(&tr("Captura de Tela"));
+        let message = wz(&format!("{message}\r\n\r\n{detail}"));
+        MessageBoxW(None, pc(&message), pc(&title), MB_OK | MB_ICONERROR);
+    }
+}
+
+fn recording_error(detail: &str) {
+    capture_error(&localized("Não foi possível gravar a tela.", "Couldn’t record the screen.", "Impossible d’enregistrer l’écran."), detail);
+}
+
+fn paint_recording() {
+    let Some(r) = a().recording.as_ref() else { return };
+    let Some(rt) = r.badge.rt.as_ref() else { return };
+    let (sc, w, h) = (r.monitor.sc, r.badge.w as f32, r.badge.hh as f32);
+    let (stop, cancel) = (w - 148.0 * sc, w - 76.0 * sc);
+    let elapsed = r.started.elapsed().as_secs();
+    let label = match r.state {
+        RecordingState::Recording => format!("{:02}:{:02}:{:02}", elapsed / 3600, elapsed / 60 % 60, elapsed % 60),
+        RecordingState::Saving => localized("Salvando…", "Saving…", "Enregistrement…"),
+        RecordingState::Cancelling => localized("Cancelando…", "Cancelling…", "Annulation…"),
+    };
+    unsafe {
+        let Ok(draw) = rt.cast::<ID2D1RenderTarget>() else { return };
+        let Ok(br) = rt.CreateSolidColorBrush(&col(0.13, 0.13, 0.15, 0.98), None) else { return };
+        let font = fmt(13.0 * sc, DWRITE_FONT_WEIGHT_MEDIUM);
+        rt.BeginDraw();
+        rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+        rt.FillRoundedRectangle(&rr(rf(0.0, 0.0, w, h), 12.0 * sc, 12.0 * sc), &br);
+        let white = col(0.97, 0.97, 0.98, 1.0);
+        if r.state == RecordingState::Recording {
+            br.SetColor(&col(1.0, 0.27, 0.31, 1.0));
+            rt.FillEllipse(&ell(pt(17.0 * sc, h / 2.0), 4.5 * sc, 4.5 * sc), &br);
+            text(&draw, &br, &label, &font, rf(30.0 * sc, 0.0, stop, h), white, LEAD);
+            for (x1, x2, caption, fill) in [
+                (stop, cancel - 3.0 * sc, localized("Parar", "Stop", "Arrêter"), col(0.78, 0.15, 0.21, 1.0)),
+                (cancel, w - 6.0 * sc, localized("Cancelar", "Cancel", "Annuler"), col(1.0, 1.0, 1.0, 0.13)),
+            ] {
+                let area = rf(x1, 5.0 * sc, x2, h - 5.0 * sc);
+                br.SetColor(&fill);
+                rt.FillRoundedRectangle(&rr(area, 7.0 * sc, 7.0 * sc), &br);
+                text(&draw, &br, &caption, &font, area, white, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+        } else {
+            text(&draw, &br, &label, &font, rf(0.0, 0.0, w, h), white, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        let _ = rt.EndDraw(None, None);
+        let mut rwin = RECT::default();
+        if GetWindowRect(r.badge.h, &mut rwin).is_ok() {
+            r.badge.show(POINT { x: rwin.left, y: rwin.top }, 255);
+        }
+    }
+}
+
+fn finish_recording(cancel: bool) {
+    let Some(r) = a().recording.as_mut() else { return };
+    if r.state != RecordingState::Recording {
+        return;
+    }
+    if cancel {
+        r.state = RecordingState::Cancelling;
+        r.encoder.cancel();
+    } else {
+        r.state = RecordingState::Saving;
+        r.encoder.stop();
+    }
+    paint_recording();
+}
+
+extern "system" fn recording_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        match m {
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_LBUTTONUP => {
+                if let Some(r) = a().recording.as_ref() {
+                    let x = get_x_lparam(l) as f32;
+                    let w = r.badge.w as f32;
+                    let y = get_y_lparam(l) as f32;
+                    if x >= w - 148.0 * r.monitor.sc && y >= 5.0 * r.monitor.sc && y <= r.badge.hh as f32 - 5.0 * r.monitor.sc {
+                        finish_recording(x >= w - 76.0 * r.monitor.sc);
+                    }
+                }
+            }
+            WM_CLOSE => finish_recording(false),
+            _ => return DefWindowProcW(h, m, w_, l),
+        }
+    }
+    LRESULT(0)
+}
+
+fn start_recording(rect: RECT, audio: RecordingAudio, quality: RecordingQuality) {
+    if a().recording.is_some() {
+        return;
+    }
+    let mons = monitors();
+    let Some(mon) = mon_index_at(&mons, center(&rect)).or_else(|| mons.iter().position(|m| m.primary)) else { return };
+    let monitor = mons[mon];
+    let path = match capture_destination::unique_capture_path(CaptureKind::Recording) {
+        Ok(path) => path,
+        Err(error) => {
+            recording_error(&error.to_string());
+            return;
+        }
+    };
+    let (w, h) = ((250.0 * monitor.sc).round() as i32, (42.0 * monitor.sc).round() as i32);
+    let mut badge = Layer::default();
+    if !badge.create(w!("WacOSIndicadorGravacao"), Some(recording_proc), w, h, WS_EX_NOACTIVATE) {
+        badge.destroy();
+        let _ = std::fs::remove_file(path);
+        recording_error(&localized("Controle de gravação indisponível.", "Recording controls are unavailable.", "Les commandes d’enregistrement sont indisponibles."));
+        return;
+    }
+    unsafe {
+        let _ = SetWindowDisplayAffinity(badge.h, WDA_EXCLUDEFROMCAPTURE);
+        let y = monitor.work.top.max(monitor.rc.top + (34.0 * monitor.sc) as i32);
+        let _ = SetWindowPos(badge.h, HWND_TOPMOST, monitor.work.right - w - (16.0 * monitor.sc) as i32,
+            y + (12.0 * monitor.sc) as i32, w, h, SWP_NOACTIVATE);
+        let _ = DwmFlush();
+    }
+    let encoder = match recording::Recording::start_with_options(rect, path.clone(), audio, quality) {
+        Ok(encoder) => encoder,
+        Err(error) => {
+            badge.destroy();
+            let _ = std::fs::remove_file(path);
+            recording_error(&error);
+            return;
+        }
+    };
+    let retake = if rect == monitor.rc { RECORD_SCREEN } else { RECORD_REGION };
+    a().recording = Some(ActiveRecording { encoder, path, started: Instant::now(), monitor, badge, state: RecordingState::Recording, retake });
+    paint_recording();
+    unsafe { SetTimer(a().msg, T_RECORDING, 200, None) };
+}
+
+fn tick_recording() {
+    let Some(r) = a().recording.as_mut() else { return };
+    let Some(result) = r.encoder.result() else {
+        paint_recording();
+        return;
+    };
+    unsafe { let _ = KillTimer(a().msg, T_RECORDING); }
+    let mut r = a().recording.take().unwrap();
+    r.badge.destroy();
+    if a().exit_after_recording {
+        unsafe { PostQuitMessage(0); }
+        return;
+    }
+    if r.state == RecordingState::Cancelling {
+        return;
+    }
+    match result {
+        Ok(()) => {
+            let path = r.path.to_string_lossy();
+            let p = wz(&path);
+            unsafe { SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, Some(p.as_ptr().cast()), None) };
+            let poster = r.encoder.poster().map(|(w, h, px)| Img { w, h, px, alpha: false }).unwrap_or_else(|| {
+                Img { w: 230, h: 130, px: [36, 34, 33, 255].repeat(230 * 130), alpha: false }
+            });
+            show_preview(&poster, &path, &r.monitor, r.retake);
+        }
+        Err(detail) => recording_error(&detail),
+    }
 }
 
 // ---------------------------------------------------------------- miniatura flutuante
@@ -2244,7 +2595,19 @@ fn thumb_tick() {
 }
 fn thumb_menu(h: HWND) {
     use ctxmenu::Item;
-    let items = [Item::new(tr("Abrir"), 1), Item::new(tr("Editar"), 2), Item::sep(), Item::new(tr("Mostrar no Finder"), 3), Item::new(tr("Copiar"), 4), Item::sep(), Item::new(tr("Apagar"), 5), Item::new(tr("Fechar"), 6)];
+    let video = a().thumb.as_ref().is_some_and(|t| t.video);
+    let mut items = vec![Item::new(tr("Abrir"), 1)];
+    if !video {
+        items.push(Item::new(localized("Marcar", "Annotate", "Annoter"), 2));
+        items.push(Item::new(tr("Copiar"), 4));
+    }
+    items.extend([
+        Item::new(tr("Mostrar no Finder"), 3),
+        Item::new(localized("Refazer", "Retake", "Reprendre"), 7),
+        Item::sep(),
+        Item::new(tr("Apagar"), 5),
+        Item::new(tr("Fechar"), 6),
+    ]);
     {
         let t = a().thumb.as_mut().unwrap();
         t.down = false;
@@ -2264,19 +2627,20 @@ fn thumb_menu(h: HWND) {
         let _ = GetCursorPos(&mut p);
     }
     let id = ctxmenu::show_items(h, p, &items);
-    let Some(path) = a().thumb.as_ref().map(|t| t.path.clone()) else { return };
+    let Some((path, retake)) = a().thumb.as_ref().map(|t| (t.path.clone(), t.retake)) else { return };
     match id {
         1 | 2 => {
-            open_shot(&path); // Editar: a marcação é da Pré-Visualização, como no Mac
+            open_preview(&path, video, id == 2);
             destroy_thumb();
         }
         3 => {
-            let folder = std::path::Path::new(&path).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-            let finder = app_dir().join("WacOSFinder.exe");
-            if finder.exists() {
-                shell_open(&finder.to_string_lossy(), Some(&format!("\"{folder}\"")));
-            } else {
-                shell_open(&folder, None);
+            let p = wz(&path);
+            unsafe {
+                let mut item = std::ptr::null_mut();
+                if SHParseDisplayName(pc(&p), None, &mut item, 0, None).is_ok() {
+                    let _ = SHOpenFolderAndSelectItems(item, None, 0);
+                    CoTaskMemFree(Some(item.cast()));
+                }
             }
             thumb_out();
         }
@@ -2312,7 +2676,19 @@ fn thumb_menu(h: HWND) {
             destroy_thumb();
         }
         6 => thumb_out(),
+        7 => unsafe {
+            destroy_thumb();
+            let _ = DwmFlush();
+            let _ = PostMessageW(a().msg, a().wm_captura, WPARAM(retake as usize), LPARAM(FLAG_FILE));
+        },
         _ => {}
+    }
+}
+fn open_preview(path: &str, video: bool, annotate: bool) {
+    if video {
+        shell_open(path, None);
+    } else {
+        open_shot(path, annotate);
     }
 }
 fn thumb_drag(h: HWND) {
@@ -2408,8 +2784,8 @@ extern "system" fn thumb_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT
                     thumb_place();
                 } else if !t.decided {
                     // clique: abre na Pré-Visualização (como no Mac) e a miniatura some
-                    let p = t.path.clone();
-                    open_shot(&p);
+                    let (p, video) = (t.path.clone(), t.video);
+                    open_preview(&p, video, false);
                     destroy_thumb();
                 }
             }
@@ -2428,7 +2804,7 @@ extern "system" fn thumb_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT
         LRESULT(0)
     }
 }
-fn show_thumb(im: &Img, path: &str, m: &Mon) {
+fn show_preview(im: &Img, path: &str, m: &Mon, retake: i32) {
     destroy_thumb();
     let sc = m.sc;
     let (box_w, box_h) = (230.0 * sc, 150.0 * sc);
@@ -2436,7 +2812,8 @@ fn show_thumb(im: &Img, path: &str, m: &Mon) {
     let (img_w, img_h) = ((im.w as f32 * k).round().max(24.0 * sc), (im.h as f32 * k).round().max(24.0 * sc));
     let margin = (18.0 * sc).round();
     let (ww, hh) = ((img_w + 2.0 * margin) as i32, (img_h + 2.0 * margin) as i32);
-    let mut t = Box::new(Thumb { path: path.to_string(), sc, img_w, img_h, margin, ..Default::default() });
+    let video = matches!(retake, RECORD_SCREEN | RECORD_REGION);
+    let mut t = Box::new(Thumb { path: path.to_string(), video, retake, sc, img_w, img_h, margin, ..Default::default() });
     if !t.l.create(w!("SequoiaCapturaMiniatura"), Some(thumb_proc), ww, hh, WS_EX_NOACTIVATE) {
         t.l.destroy();
         return;
@@ -2482,6 +2859,15 @@ fn show_thumb(im: &Img, path: &str, m: &Mon) {
             br.SetColor(&col(0.0, 0.0, 0.0, 0.18));
             rt.DrawRoundedRectangle(&rr(inflate(r, 0.5), rad + 0.5, rad + 0.5), &br, 1.0, None);
         }
+        if video {
+            let c = pt((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+            br.SetColor(&col(0.0, 0.0, 0.0, 0.62));
+            rt.FillEllipse(&ell(c, 21.0 * sc, 21.0 * sc), &br);
+            let caption = fmt(20.0 * sc, DWRITE_FONT_WEIGHT_MEDIUM);
+            if let Ok(draw) = rt.cast::<ID2D1RenderTarget>() {
+                text(&draw, &br, "▶", &caption, rf(c.x - 19.0 * sc, c.y - 20.0 * sc, c.x + 23.0 * sc, c.y + 20.0 * sc), col(1.0, 1.0, 1.0, 0.98), DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+        }
         let _ = rt.EndDraw(None, None);
     }
     // canto inferior direito da área de trabalho do monitor
@@ -2505,32 +2891,40 @@ extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             return DefWindowProcW(h, m, w_, l);
         }
         if m == a().wm_captura && m != 0 {
-            let kind = w_.0 as i32;
-            let clip = l.0 & 1 != 0;
-            if matches!(kind, 3..=5) {
-                if a().count.is_some() {
-                    return LRESULT(0); // contagem em andamento
+            let Ok(kind) = i32::try_from(w_.0) else { return LRESULT(0) };
+            if l.0 & !(FLAG_CLIPBOARD | FLAG_FILE) != 0 {
+                return LRESULT(0);
+            }
+            match kind {
+                0 if a().recording.is_some() => {
+                    a().exit_after_recording = true;
+                    finish_recording(false);
                 }
-                if ss().on {
-                    if kind == 5 && !ss().bar {
+                0 => PostQuitMessage(0),
+                STOP_RECORDING if a().recording.is_some() => finish_recording(false),
+                STOP_RECORDING if a().count.as_ref().is_some_and(|c| c.j.kind == JobKind::Recording) => cancel_countdown(),
+                3..=RECORD_REGION if a().recording.is_none() && a().count.is_none() => {
+                    if ss().on {
+                        if kind == 5 && ss().bar {
+                            return LRESULT(0);
+                        }
                         end_session();
-                        start_session(5, clip);
                     }
-                    return LRESULT(0);
+                    start_session(kind, l.0);
                 }
-                start_session(kind, clip);
-            } else if kind == 0 {
-                PostQuitMessage(0);
+                _ => {}
             }
             return LRESULT(0);
         }
         match m {
             WM_APP_KEY => on_key(w_.0 as u16, l.0 != 0),
             WM_TIMER if w_.0 == T_COUNT => tick_count(),
+            WM_TIMER if w_.0 == T_RECORDING => tick_recording(),
             WM_DISPLAYCHANGE => {
-                if !ss().on {
-                    destroy_overlays();
-                }
+                end_session();
+                destroy_overlays();
+                cancel_countdown();
+                finish_recording(false);
             }
             _ => return DefWindowProcW(h, m, w_, l),
         }
@@ -2595,13 +2989,18 @@ fn foto_sombra(caminho: &str) -> bool {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mut kind, mut clip) = (0, false);
+    let (mut kind, mut flags) = (0, 0isize);
     for x in &args {
         match x.as_str() {
             "/3" | "--tela" => kind = 3,
             "/4" | "--regiao" => kind = 4,
             "/5" | "--barra" => kind = 5,
-            "/c" | "--copiar" => clip = true,
+            "--janela" => kind = CAPTURE_WINDOW,
+            "--gravar-tela" => kind = RECORD_SCREEN,
+            "--gravar-regiao" => kind = RECORD_REGION,
+            "--parar-gravacao" => kind = STOP_RECORDING,
+            "/c" | "--copiar" => flags |= FLAG_CLIPBOARD,
+            "--pasta-capturas" => flags |= FLAG_FILE,
             "/sair" | "--sair" => kind = -1,
             _ => {}
         }
@@ -2615,14 +3014,21 @@ fn main() {
             let _ = CreateMutexW(None, true, w!("SequoiaCapturaUmaInstancia"));
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 // já residente: repassa o pedido
-                if let Some(wd) = find_window("SequoiaCapturaMsg") {
-                    if kind != 0 {
-                        let _ = PostMessageW(wd, wm_captura, WPARAM(if kind == -1 { 0 } else { kind as usize }), LPARAM(clip as isize));
+                if kind != 0 {
+                    let deadline = Instant::now() + Duration::from_secs(8);
+                    while Instant::now() < deadline {
+                        if find_window("SequoiaCapturaMsg").is_some_and(|wd| {
+                            PostMessageW(wd, wm_captura, WPARAM(kind.max(0) as usize), LPARAM(flags)).is_ok()
+                        }) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(40));
                     }
+                    std::process::exit(1);
                 }
                 return;
             }
-            if kind == -1 {
+            if matches!(kind, -1 | STOP_RECORDING) {
                 return;
             }
         }
@@ -2648,6 +3054,8 @@ fn main() {
         camera: HCURSOR::default(),
         cursor_sc: 0.0,
         count: None,
+        recording: None,
+        exit_after_recording: false,
         thumb: None,
         foto: teste,
     });
@@ -2671,7 +3079,7 @@ fn main() {
         ensure_cursors();
         ensure_overlays(&monitors());
         if kind > 0 {
-            let _ = PostMessageW(msg, wm_captura, WPARAM(kind as usize), LPARAM(clip as isize));
+            let _ = PostMessageW(msg, wm_captura, WPARAM(kind as usize), LPARAM(flags));
         }
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
@@ -2679,6 +3087,7 @@ fn main() {
             DispatchMessageW(&m);
         }
         end_session();
+        cancel_countdown();
         destroy_thumb();
         destroy_overlays();
         OleUninitialize();

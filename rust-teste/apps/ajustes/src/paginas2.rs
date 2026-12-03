@@ -427,6 +427,7 @@ pub fn central_controle() -> Page {
         show_hide("Som", "barra_som", "0", 0xE767, C_PURPLE),
         show_hide("Spotlight", "barra_spotlight", "1", 0xE721, C_GRAY),
         show_hide("Siri", "barra_siri", "1", 0xE720, C_PURPLE),
+        show_hide("Captura de Tela", "barra_captura", "0", 0xE722, C_GRAY),
     ], "Módulos da Central de Controle", "Estes módulos ficam na Central de Controle. Você pode escolher quando eles também aparecem na barra de menus."));
     // ícones da bandeja: guardados, na setinha » ou todos na barra
     let tray = with_icon(popup("Ícones dos aplicativos", &["Guardados (botão direito na Central de Controle)", "Agrupados no menu »", "Sempre na barra de menus"], || {
