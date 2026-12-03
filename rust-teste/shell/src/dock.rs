@@ -1250,64 +1250,101 @@ fn is_tile_shaped(w: u32, h: u32, px: &[u8]) -> bool {
     };
     [(0.5, 0.06), (0.06, 0.5), (0.94, 0.5), (0.5, 0.94), (0.5, 0.5)].iter().all(|q| a(q.0, q.1) >= 200)
 }
-/// Tahoe (issue #45): o ícone fora do formato vai para dentro do quadrado arredondado cinza (dock_icones_cinza)
-/// ícone quadrado cheio de cantos vivos (Buzz, Affinity, capas de jogos): passava como "já no formato" e aparecia como
-/// um quadrado reto no meio dos ícones arredondados (PR #262). Os cantos opacos da caixa do desenho denunciam; aí recorta
-/// pelo mesmo quadrado arredondado do jail (raio 22,5%), com a borda suavizada.
-fn arredonda_cantos(w: u32, h: u32, px: &mut [u8]) {
-    let (w, h) = (w as i32, h as i32);
-    let a = |px: &[u8], x: i32, y: i32| px[((y * w + x) * 4 + 3) as usize];
-    let (mut x0, mut y0, mut x1, mut y1) = (w, h, -1, -1);
-    for y in 0..h {
-        for x in 0..w {
-            if a(px, x, y) > 40 {
-                x0 = x0.min(x);
-                x1 = x1.max(x);
-                y0 = y0.min(y);
-                y1 = y1.max(y);
-            }
-        }
-    }
-    if x1 < 0 {
+/// Remove só os cantos vivos de placas opacas. Silhuetas livres e placas
+/// já arredondadas conservam o contorno e as sombras do arquivo.
+fn round_tile_corners(w: u32, px: &mut [u8], bounds: RectF, radius: f32, probe: f32) {
+    let bw = bounds.right - bounds.left;
+    let bh = bounds.bottom - bounds.top;
+    if bw.min(bh) < 4.0 {
         return;
     }
-    let (bw, bh) = ((x1 - x0 + 1) as f32, (y1 - y0 + 1) as f32);
-    let r = bw.min(bh) * 0.225;
-    let d = 1.max((bw.min(bh) * 0.02) as i32); // um pouco para dentro do canto (borda serrilhada do ícone)
-    let vivos = [(x0 + d, y0 + d), (x1 - d, y0 + d), (x0 + d, y1 - d), (x1 - d, y1 - d)].iter().filter(|&&(x, y)| a(px, x, y) > 200).count();
-    if vivos < 3 {
-        return; // já arredondado (ou de formato próprio)
+    let inset = (bw.min(bh) * probe).max(1.0);
+    let alpha = |x: f32, y: f32| px[(y as usize * w as usize + x as usize) * 4 + 3];
+    let x = [bounds.left + inset, bounds.right - 1.0 - inset];
+    let y = [bounds.top + inset, bounds.bottom - 1.0 - inset];
+    let opaque = [(x[0], y[0]), (x[1], y[0]), (x[0], y[1]), (x[1], y[1])]
+        .into_iter().filter(|&(x, y)| alpha(x, y) >= 200).count();
+    if opaque < 3 {
+        return;
     }
-    let (cx, cy) = (x0 as f32 + bw / 2.0, y0 as f32 + bh / 2.0);
-    for y in 0..h {
-        for x in 0..w {
+    let r = bw.min(bh) * radius;
+    let (cx, cy) = (bounds.left + bw / 2.0, bounds.top + bh / 2.0);
+    for (y, row) in px.chunks_exact_mut(w as usize * 4).enumerate() {
+        for (x, p) in row.chunks_exact_mut(4).enumerate() {
             let qx = ((x as f32 + 0.5 - cx).abs() - (bw / 2.0 - r)).max(0.0);
             let qy = ((y as f32 + 0.5 - cy).abs() - (bh / 2.0 - r)).max(0.0);
-            let cov = (0.5 - ((qx * qx + qy * qy).sqrt() - r)).clamp(0.0, 1.0);
-            if cov >= 1.0 {
-                continue;
-            }
-            let o = ((y * w + x) * 4) as usize;
-            for c in 0..4 {
-                px[o + c] = (px[o + c] as f32 * cov).round() as u8; // pré-multiplicado: tudo junto
+            let cov = (0.5 - (qx.hypot(qy) - r)).clamp(0.0, 1.0);
+            for channel in p {
+                *channel = (*channel as f32 * cov).round() as u8; // alfa pré-multiplicado
             }
         }
     }
 }
+
+fn dock_corner_radius() -> f32 {
+    // O Finder Tahoe/Golden Gate tem cantos mais largos que no Sequoia.
+    if tahoe() { 0.25 } else { 0.22 }
+}
+
+fn dock_icon_fill() -> f32 {
+    if leo() {
+        // Corpo do Finder Leopard (114 px em um PNG de 146 px) na escala do tema.
+        art_pack() * 114.0 / 146.0
+    } else {
+        // Corpo do Finder Tahoe/Golden Gate (412/512) e Sequoia (206/256).
+        206.0 / 256.0
+    }
+}
+
+fn matches_dock_tile(w: u32, px: &[u8], bounds: RectF, cutoff: u8) -> bool {
+    let bw = bounds.right - bounds.left;
+    let bh = bounds.bottom - bounds.top;
+    if bw.min(bh) < 4.0 || !(0.95..=1.05).contains(&(bw / bh)) {
+        return false;
+    }
+    let solid = |x: f32, y: f32| {
+        let x = (bounds.left + x * (bw - 1.0)).round() as usize;
+        let y = (bounds.top + y * (bh - 1.0)).round() as usize;
+        px[(y * w as usize + x) * 4 + 3] >= cutoff
+    };
+    // Na silhueta do Finder estas amostras estão dentro do corpo.
+    // Num círculo ou num símbolo solto, pelo menos alguns cantos ficam vazios.
+    [(0.13, 0.06), (0.87, 0.06), (0.13, 0.94), (0.87, 0.94),
+     (0.06, 0.13), (0.94, 0.13), (0.06, 0.87), (0.94, 0.87)]
+        .into_iter().all(|(x, y)| solid(x, y))
+}
+
+fn fit_logo_on_tile(img: ui::Img, dark: bool, radius: f32) -> ui::Img {
+    let logo = alpha_bounds(img.w, img.h, &img.px, 1);
+    let (left, top) = (logo.left as usize, logo.top as usize);
+    let (w, h) = ((logo.right - logo.left) as usize, (logo.bottom - logo.top) as usize);
+    let side = w.max(h).max(2);
+    let (ox, oy) = ((side - w) / 2, (side - h) / 2);
+    let mut px = vec![0; side * side * 4];
+    for y in 0..h {
+        let from = ((top + y) * img.w as usize + left) * 4;
+        let to = ((oy + y) * side + ox) * 4;
+        px[to..to + w * 4].copy_from_slice(&img.px[from..from + w * 4]);
+    }
+    let side = side as u32;
+    ui::Img { w: side, h: side, px: jail(side, side, &px, dark, radius) }
+}
+
 pub fn cela(w: u32, h: u32, px: &mut Vec<u8>) {
     if !tahoe() || shell::setting("dock_icones_cinza", "1") != "1" {
         return;
     }
     if is_tile_shaped(w, h, px) {
-        arredonda_cantos(w, h, px);
+        let bounds = alpha_bounds(w, h, px, 41);
+        round_tile_corners(w, px, bounds, 0.225, 0.02);
         return;
     }
-    *px = jail(w, h, px, ui::icon_style() == "escuro");
+    *px = jail(w, h, px, ui::icon_style() == "escuro", 0.225);
 }
-fn jail(w: u32, h: u32, src: &[u8], dark: bool) -> Vec<u8> {
+fn jail(w: u32, h: u32, src: &[u8], dark: bool, radius: f32) -> Vec<u8> {
     let mut out = vec![0u8; (w * h * 4) as usize];
     let (ww, hh) = (w as f32, h as f32);
-    let r = ww * 0.225;
+    let r = ww.min(hh) * radius;
     for y in 0..h {
         for x in 0..w {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -1415,20 +1452,18 @@ struct IconFrame {
 }
 
 impl IconFrame {
-    fn new(w: u32, h: u32, bounds: RectF, visible: RectF, fill: f32, inset: f32) -> Self {
+    fn new(w: u32, h: u32, bounds: RectF, visible: RectF, fill: f32) -> Self {
         let x = (bounds.left + bounds.right) / 2.0;
         let y = (bounds.top + bounds.bottom) / 2.0;
         let reach = (x - visible.left).max(visible.right - x).max(y - visible.top).max(visible.bottom - y);
         let scale = (fill / (bounds.right - bounds.left).max(bounds.bottom - bounds.top)).min(fill.max(1.0) / (2.0 * reach));
-        let mx = inset * (bounds.right - bounds.left) * scale;
-        let my = inset * (bounds.bottom - bounds.top) * scale;
         Self {
             canvas: rf(-x * scale, -y * scale, (w as f32 - x) * scale, (h as f32 - y) * scale),
             body: rf(
-                (bounds.left - x) * scale + mx,
-                (bounds.top - y) * scale + my,
-                (bounds.right - x) * scale - mx,
-                (bounds.bottom - y) * scale - my,
+                (bounds.left - x) * scale,
+                (bounds.top - y) * scale,
+                (bounds.right - x) * scale,
+                (bounds.bottom - y) * scale,
             ),
         }
     }
@@ -1447,6 +1482,9 @@ impl IconFrame {
 }
 
 fn alpha_bounds(w: u32, h: u32, px: &[u8], cutoff: u8) -> RectF {
+    if w == 0 || h == 0 {
+        return rf(0.0, 0.0, w as f32, h as f32);
+    }
     let (mut l, mut t, mut r, mut b) = (w, h, 0, 0);
     for (y, row) in px.chunks_exact(w as usize * 4).take(h as usize).enumerate() {
         for (x, p) in row.chunks_exact(4).enumerate() {
@@ -1467,7 +1505,7 @@ fn alpha_bounds(w: u32, h: u32, px: &[u8], cutoff: u8) -> RectF {
 
 #[cfg(test)]
 mod icon_frame_tests {
-    use super::{alpha_bounds, rf, IconFrame};
+    use super::{alpha_bounds, fit_logo_on_tile, matches_dock_tile, rf, round_tile_corners, ui, IconFrame};
 
     fn near(a: f32, b: f32) {
         assert!((a - b).abs() < 0.001, "{a} ≠ {b}");
@@ -1478,7 +1516,7 @@ mod icon_frame_tests {
         let opaque = rf(0.0, 0.0, 10.0, 10.0);
         let padded = rf(1.0, 1.0, 9.0, 9.0);
         for bounds in [opaque, padded] {
-            let frame = IconFrame::new(10, 10, bounds, bounds, 0.8, 0.0);
+            let frame = IconFrame::new(10, 10, bounds, bounds, 0.8);
             for tile in [32.0, 64.0, 105.0] {
                 let body = frame.body(0.0, 0.0, tile);
                 near(body.right - body.left, tile * 0.8);
@@ -1496,7 +1534,7 @@ mod icon_frame_tests {
         }
         let bounds = alpha_bounds(20, 10, &pixels, 100);
         let visible = alpha_bounds(20, 10, &pixels, 1);
-        let frame = IconFrame::new(20, 10, bounds, visible, 0.8, 0.0);
+        let frame = IconFrame::new(20, 10, bounds, visible, 0.8);
         near(frame.canvas.right - frame.canvas.left, 1.0);
         near(frame.canvas.bottom - frame.canvas.top, 0.5);
         near(frame.body.right - frame.body.left, 0.4);
@@ -1506,13 +1544,66 @@ mod icon_frame_tests {
     #[test]
     fn an_asymmetric_alpha_body_is_centered_without_stretching_the_canvas() {
         let bounds = rf(0.0, 0.0, 8.0, 4.0);
-        let frame = IconFrame::new(20, 12, bounds, bounds, 0.8, 0.0);
+        let frame = IconFrame::new(20, 12, bounds, bounds, 0.8);
         near(frame.body.left, -0.4);
         near(frame.body.right, 0.4);
         near(frame.body.top, -0.2);
         near(frame.body.bottom, 0.2);
         near(frame.canvas.right - frame.canvas.left, 2.0);
         near(frame.canvas.bottom - frame.canvas.top, 1.2);
+    }
+
+    #[test]
+    fn opaque_tile_gets_finder_corners_without_losing_its_body() {
+        let w = 128;
+        let mut pixels = [80, 120, 160, 255].repeat((w * w) as usize);
+        let bounds = alpha_bounds(w, w, &pixels, 128);
+        assert!(matches_dock_tile(w, &pixels, bounds, 128));
+        round_tile_corners(w, &mut pixels, bounds, 0.25, 0.065);
+
+        assert_eq!(&pixels[..4], &[0, 0, 0, 0]);
+        let edge = |y: usize| pixels.chunks_exact(4).skip(y * w as usize).take(w as usize).position(|p| p[3] >= 128).unwrap();
+        assert!((24..=32).contains(&edge(0)));
+        assert!((11..=16).contains(&edge(6)));
+        assert_eq!(edge(64), 0);
+        let center = ((64 * w + 64) * 4) as usize;
+        assert_eq!(&pixels[center..center + 4], &[80, 120, 160, 255]);
+        let rounded = alpha_bounds(w, w, &pixels, 128);
+        assert!(matches_dock_tile(w, &pixels, rounded, 128));
+        near(rounded.right - rounded.left, w as f32);
+        near(rounded.bottom - rounded.top, w as f32);
+    }
+
+    #[test]
+    fn freeform_alpha_silhouette_is_preserved() {
+        let mut pixels = vec![0; 20 * 20 * 4];
+        for i in 0..20 {
+            pixels[(i * 20 + i) * 4 + 3] = 255;
+        }
+        let original = pixels.clone();
+        let bounds = alpha_bounds(20, 20, &pixels, 128);
+        assert!(!matches_dock_tile(20, &pixels, bounds, 128));
+        round_tile_corners(20, &mut pixels, bounds, 0.25, 0.065);
+        assert_eq!(pixels, original);
+    }
+
+    #[test]
+    fn rectangular_logo_fits_a_finder_tile_without_distortion() {
+        let w = 160;
+        let h = 60;
+        let red = [0, 0, 255, 255];
+        let px = red.repeat((w * h) as usize);
+        let bounds = alpha_bounds(w, h, &px, 128);
+        assert!(!matches_dock_tile(w, &px, bounds, 128));
+        let tile = fit_logo_on_tile(ui::Img { w, h, px }, false, 0.25);
+        assert_eq!((tile.w, tile.h), (w, w));
+        let bounds = alpha_bounds(w, w, &tile.px, 128);
+        assert!(matches_dock_tile(w, &tile.px, bounds, 128));
+        assert_eq!(tile.px[3], 0);
+
+        let red_mask: Vec<_> = tile.px.chunks_exact(4).flat_map(|p| [0, 0, 0, if p == red { 255 } else { 0 }]).collect();
+        let logo = alpha_bounds(w, w, &red_mask, 128);
+        assert!(((logo.right - logo.left) / (logo.bottom - logo.top) - w as f32 / h as f32).abs() < 0.1);
     }
 }
 
@@ -1527,25 +1618,28 @@ fn make_dock_icon(rt: &ID2D1RenderTarget, mut img: ui::Img, style: &str, packed:
     if img.w == 0 || img.h == 0 || img.px.is_empty() {
         return None;
     }
-    let bounds = if packed {
-        rf(0.0, 0.0, img.w as f32, img.h as f32)
-    } else {
-        // A metade do alfa máximo distingue o corpo da sombra até em ícones
-        // translúcidos. Medir antes do estilo mantém o tamanho entre estilos.
-        let peak = img.px.chunks_exact(4).map(|p| p[3]).max().unwrap_or(0);
-        alpha_bounds(img.w, img.h, &img.px, peak.div_ceil(2).max(1))
-    };
+    // Medir antes do estilo mantém o tamanho dos ícones entre estilos.
+    let peak = img.px.chunks_exact(4).map(|p| p[3]).max().unwrap_or(0);
+    let cutoff = peak.div_ceil(2);
+    if cutoff == 0 {
+        return None;
+    }
+    let mut bounds = alpha_bounds(img.w, img.h, &img.px, cutoff);
+    if !leo() {
+        let radius = dock_corner_radius();
+        if matches_dock_tile(img.w, &img.px, bounds, cutoff) {
+            round_tile_corners(img.w, &mut img.px, bounds, radius, 0.065);
+        } else if !tahoe() || shell::setting("dock_icones_cinza", "1") == "1" {
+            img = fit_logo_on_tile(img, style == "escuro", radius);
+            bounds = alpha_bounds(img.w, img.h, &img.px, 128);
+        }
+    }
     if style != "padrao" {
         ui::style_icon(img.w, img.h, &mut img.px, style);
     }
-    let frame = if packed {
-        // Os PNGs do pacote já trazem o enquadramento do tema.
-        IconFrame::new(img.w, img.h, bounds, bounds, art_pack(), 0.10)
-    } else {
-        // Inclui até as sombras que o estilo acrescentar ao limitar o desenho ao slot.
-        let visible = alpha_bounds(img.w, img.h, &img.px, 1);
-        IconFrame::new(img.w, img.h, bounds, visible, art_win(), 0.0)
-    };
+    // Limita também a sombra do bitmap estilizado ao espaço do ícone, sem recortar pixels.
+    let visible = alpha_bounds(img.w, img.h, &img.px, 1);
+    let frame = IconFrame::new(img.w, img.h, bounds, visible, dock_icon_fill());
     ui::bitmap(rt, img.w, img.h, &img.px).map(|bitmap| DockIcon { bitmap, frame, packed })
 }
 
@@ -1588,14 +1682,8 @@ fn icon_bitmap(rt: &ID2D1RenderTarget, a: &mut App) -> Option<DockIcon> {
     if a.icon.is_empty() {
         return None;
     }
-    let jail_on = tahoe() && !a.mac && !a.finder && shell::setting("dock_icones_cinza", "1") == "1";
     let style = ui::icon_style();
-    let px = if jail_on && !is_tile_shaped(a.iw, a.ih, &a.icon) {
-        jail(a.iw, a.ih, &a.icon, style == "escuro")
-    } else {
-        a.icon.clone()
-    };
-    let icon = make_dock_icon(rt, ui::Img { w: a.iw, h: a.ih, px }, &style, a.mac)?;
+    let icon = make_dock_icon(rt, ui::Img { w: a.iw, h: a.ih, px: a.icon.clone() }, &style, a.mac)?;
     d().app_bmps.insert(a.id.clone(), (style_key, icon.clone()));
     Some(icon)
 }
@@ -2008,7 +2096,7 @@ fn is_calendar_app(a: &App) -> bool {
     }
     a.exe.to_lowercase().ends_with(&comum::nomes::EXE_CALENDAR.to_lowercase())
 }
-unsafe fn draw_calendar_date(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, iw: RectF) {
+unsafe fn draw_calendar_date(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, body: RectF) {
     thread_local! {
         static TF: (IDWriteTextFormat, IDWriteTextFormat) = (
             ui::format(58.0, DWRITE_FONT_WEIGHT_LIGHT, false, DWRITE_TEXT_ALIGNMENT_CENTER),
@@ -2026,10 +2114,7 @@ unsafe fn draw_calendar_date(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, 
         sem.truncate(i); // "TER." -> "TER"
     }
     let dia = st.wDay.to_string();
-    let w_ = iw.right - iw.left;
-    let m = w_ * 0.10;
-    let b = w_ - 2.0 * m;
-    let body = rf(iw.left + m, iw.top + m, iw.right - m, iw.bottom - m);
+    let b = body.right - body.left;
     // pedido de 02/12/2026: com os ícones Escuros (ou Transparentes) do macOS 26/27 o calendário branco destoava no
     // Dock. Escuro: corpo grafite e número claro, como o Calendário escuro do Mac; Transparente/Tingido: vidro claro
     let estilo = ui::icon_style();
@@ -2050,7 +2135,8 @@ unsafe fn draw_calendar_date(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, 
         _ => (col(1.0, 1.0, 1.0, 1.0), col(0.96, 0.23, 0.21, 1.0), col(0.16, 0.16, 0.17, 1.0)),
     };
     br.SetColor(&corpo);
-    let rrb = comum::rr(body, b * 0.225, b * 0.225);
+    let radius = b * dock_corner_radius();
+    let rrb = comum::rr(body, radius, radius);
     rt.FillRoundedRectangle(&rrb, br);
     if estilo == "transparente" || estilo == "tingido" {
         // a peça de vidro dos outros ícones Transparentes: brilho de cima para baixo e a borda clara (mais forte em cima)
@@ -2060,7 +2146,7 @@ unsafe fn draw_calendar_date(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, 
         }
         let k = if ui::dark() { 0.45 } else { 1.0 }; // no escuro a borda dos vizinhos é bem discreta
         if let Some(g) = gradient(rt, top, bot, &[(0.0, col(1.0, 1.0, 1.0, 0.55 * k)), (0.5, col(1.0, 1.0, 1.0, 0.14 * k)), (1.0, col(1.0, 1.0, 1.0, 0.30 * k))]) {
-            let rim = comum::rr(rf(body.left + 0.5, body.top + 0.5, body.right - 0.5, body.bottom - 0.5), b * 0.225 - 0.5, b * 0.225 - 0.5);
+            let rim = comum::rr(rf(body.left + 0.5, body.top + 0.5, body.right - 0.5, body.bottom - 0.5), radius - 0.5, radius - 0.5);
             rt.DrawRoundedRectangle(&rim, &g, (b * 0.012).max(1.0), None);
         }
     }
@@ -2378,21 +2464,20 @@ unsafe fn paint_app_stack(
         let index = (front_index as i32 + offset).rem_euclid(count) as usize;
         let Some(app) = apps.iter_mut().find(|app| app.stack_id() == stack.members[index]) else { continue };
         let icon = icon_bitmap(rt, app);
-        let card = size * (1.0 - 0.10 * rear);
-        let art = card * art_win();
+        let art = size * art_win();
         let cx = first_cx + depth * spacing;
         let rect = rf(cx - art / 2.0, cy - art / 2.0, cx + art / 2.0, cy + art / 2.0);
         if let (Some(reflect), Some(icon)) = (reflect, &icon) {
             reflect(baseline + bounce, &|| {
-                rt.DrawBitmap(&icon.bitmap, Some(&icon.frame.canvas(cx, cy, card)), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                rt.DrawBitmap(&icon.bitmap, Some(&icon.frame.canvas(cx, cy, size)), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
             });
         }
         let upright = up(rect);
         let c = to_win(cx, cy);
-        let body = icon.as_ref().map_or(upright, |icon| icon.frame.body(c.x, c.y, card));
+        let body = icon.as_ref().map_or(upright, |icon| icon.frame.body(c.x, c.y, size));
         rt.SetTransform(base);
         if let Some(icon) = &icon {
-            let canvas = icon.frame.canvas(c.x, c.y, card);
+            let canvas = icon.frame.canvas(c.x, c.y, size);
             if let Some(dc) = &device {
                 dc.DrawBitmap(&icon.bitmap, Some(&canvas), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
             } else {
@@ -2415,8 +2500,8 @@ unsafe fn paint_app_stack(
             rt.DrawLine(pt(window.left, y), pt(window.right, y), brush, (art * 0.04).max(0.75), None);
         }
         if offset == 0 && opacity >= 0.9 {
-            if let Some(icon) = icon.as_ref().filter(|icon| icon.packed && !leo() && is_calendar_app(app)) {
-                draw_calendar_date(rt, brush, icon.frame.canvas(c.x, c.y, card));
+            if icon.as_ref().is_some_and(|icon| icon.packed) && !leo() && is_calendar_app(app) {
+                draw_calendar_date(rt, brush, body);
             }
             let n = badge_count(app);
             if n > 0 {
@@ -2425,9 +2510,8 @@ unsafe fn paint_app_stack(
         }
         if pressed {
             brush.SetColor(&col(0.0, 0.0, 0.0, 0.30 * opacity));
-            let highlight = icon.as_ref().filter(|icon| icon.packed).map_or(body, |icon| icon.frame.canvas(c.x, c.y, card));
-            let radius = (highlight.right - highlight.left) * 0.22;
-            rt.FillRoundedRectangle(&comum::rr(highlight, radius, radius), brush);
+            let radius = (body.right - body.left).min(body.bottom - body.top) * dock_corner_radius();
+            rt.FillRoundedRectangle(&comum::rr(body, radius, radius), brush);
         }
         rt.SetTransform(dock_t);
     }
@@ -2657,7 +2741,7 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
                 ui::draw_trash(rt, iw, st.trash_full);
             }
             if icon.as_ref().is_some_and(|icon| icon.packed) && !leo && it.kind == Kind::App && is_calendar_app(&l[it.app as usize]) {
-                draw_calendar_date(rt, &br, iw); // issue #357
+                draw_calendar_date(rt, &br, body); // issue #357
             }
             if it.kind == Kind::App {
                 let n = badge_count(&l[it.app as usize]);
@@ -2667,9 +2751,8 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             }
             if (i as i32 == st.press && !st.dragging && GetKeyState(VK_LBUTTON.0 as i32) < 0) || i as i32 == st.drop_hit {
                 br.SetColor(&col(0.0, 0.0, 0.0, if i as i32 == st.drop_hit { 0.25 } else { 0.35 }));
-                let highlight = icon.as_ref().filter(|icon| !icon.packed).map_or(iw, |_| body);
-                let radius = (highlight.right - highlight.left) * 0.22;
-                rt.FillRoundedRectangle(&comum::rr(highlight, radius, radius), &br);
+                let radius = (body.right - body.left).min(body.bottom - body.top) * dock_corner_radius();
+                rt.FillRoundedRectangle(&comum::rr(body, radius, radius), &br);
             }
             rt.SetTransform(&dock_t);
         }
