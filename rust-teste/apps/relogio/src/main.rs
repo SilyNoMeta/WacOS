@@ -96,6 +96,8 @@ enum H {
     World,
     Alarm,
     AlarmTime,
+    AlarmLabel,
+    AlarmOptions,
     Switch,
     SwA,
     SwB,
@@ -115,6 +117,12 @@ struct Hit {
     r: RectF,
 }
 
+#[derive(Clone, Copy)]
+struct ScrollTrack {
+    frame: RectF,
+    thumb: RectF,
+}
+
 #[derive(Default)]
 struct App {
     tb: f32,
@@ -125,6 +133,10 @@ struct App {
     tz_cache: Vec<(String, DYNAMIC_TIME_ZONE_INFORMATION)>,
     tz_missing: Vec<String>,
     alarms: Vec<Alarm>,
+    clock_scroll: [f32; 3],
+    clock_scroll_max: [f32; 3],
+    scroll_track: Option<ScrollTrack>,
+    scroll_grab: Option<f32>,
     next_id: i32,
     file: std::path::PathBuf,
     sw_run: bool,
@@ -137,8 +149,11 @@ struct App {
     tm_end: u64,
     tm_left: u64,
     hits: Vec<Hit>,
-    map: Option<(usize, ID2D1Bitmap)>,
+    map: Option<(usize, bool, i64, ID2D1Bitmap)>,
+    scroll_world: f32,
+    world_scroll_limit: f32,
     tf: Vec<IDWriteTextFormat>,
+    clock_tf: Vec<IDWriteTextFormat>,
     last_alarm_min: i32,
     tick_n: u32,
 }
@@ -148,7 +163,6 @@ fn a() -> &'static mut App {
 }
 // índices em a().tf
 const SEG: usize = 0;
-const BIG: usize = 1;
 const BIGR: usize = 2;
 const HUGE: usize = 3;
 const ROW: usize = 4;
@@ -156,12 +170,21 @@ const SUB: usize = 5;
 const BTN: usize = 6;
 const ICON: usize = 7;
 const MONO: usize = 8;
-const CITYB: usize = 9;
-const CITYT: usize = 10;
+const WORLD_CITY: usize = 9;
+const WORLD_TIME: usize = 10;
 const DIAL: usize = 11;
 const CARD: usize = 12;
 const CARDSUB: usize = 13;
-const CARDSUBL: usize = 14;
+const GOLDEN_SEG: usize = CARDSUB + 1;
+const GOLDEN_SEG_COMPACT: usize = GOLDEN_SEG + 1;
+const ALARM_TIME: usize = 0;
+const CLOCK_NUM: usize = 1;
+const CLOCK_NUM_MED: usize = 2;
+const CLOCK_NUM_SMALL: usize = 3;
+fn clock_tf(i: usize) -> &'static IDWriteTextFormat {
+    &a().clock_tf[i]
+}
+
 fn tf(i: usize) -> &'static IDWriteTextFormat {
     &a().tf[i]
 }
@@ -206,11 +229,13 @@ fn city_time(i: i32) -> Option<SYSTEMTIME> {
     time_in(&city_tz(i))
 }
 fn time_in(zone: &str) -> Option<SYSTEMTIME> {
+    time_in_at(zone, &unsafe { GetSystemTime() })
+}
+fn time_in_at(zone: &str, utc: &SYSTEMTIME) -> Option<SYSTEMTIME> {
     let d = tz_info(zone)?;
     unsafe {
-        let utc = GetSystemTime();
         let mut out = SYSTEMTIME::default();
-        SystemTimeToTzSpecificLocalTimeEx(Some(&d), &utc, &mut out).ok()?;
+        SystemTimeToTzSpecificLocalTimeEx(Some(&d), utc, &mut out).ok()?;
         Some(out)
     }
 }
@@ -319,248 +344,342 @@ fn button(r: RectF, t: &str, bg: Cor, fg: Cor, kind: H, arg: i32) {
     hit(kind, arg, r);
 }
 
-fn map_bitmap() -> Option<ID2D1Bitmap> {
-    let rt_id = app2d::rt().as_raw() as usize;
-    if let Some((id, b)) = &a().map {
-        if *id == rt_id {
-            return Some(b.clone());
-        }
-    }
-    let mut px = vec![0u8; (MAPA_W * MAPA_H * 4) as usize];
-    for y in 0..MAPA_H {
-        for x in 0..MAPA_W {
-            if MAPA[(y * (MAPA_W / 8) + x / 8) as usize] & (0x80 >> (x % 8)) != 0 {
-                let p = ((y * MAPA_W + x) * 4) as usize;
-                px[p] = 63;
-                px[p + 1] = 63;
-                px[p + 2] = 63;
-                px[p + 3] = 255;
-            }
-        }
-    }
-    let bp = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 0.0, dpiY: 0.0 };
-    let b = unsafe { app2d::rt().CreateBitmap(D2D_SIZE_U { width: MAPA_W, height: MAPA_H }, Some(px.as_ptr() as *const _), MAPA_W * 4, &bp).ok()? };
-    a().map = Some((rt_id, b.clone()));
-    Some(b)
-}
-
 fn dia_do_ano(u: &SYSTEMTIME) -> f64 {
     let j = SYSTEMTIME { wYear: u.wYear, wMonth: 1, wDay: 1, ..Default::default() };
     (ft(u) - ft(&j)) as f64 / 864e9
 }
-fn sub_solar() -> (f64, f64) {
-    let u = unsafe { GetSystemTime() };
-    let day = dia_do_ano(&u);
-    let decl = 23.44 * (2.0 * PI * (284.0 + day) / 365.0).sin();
-    let h = u.wHour as f64 + u.wMinute as f64 / 60.0 + u.wSecond as f64 / 3600.0;
-    (decl, -15.0 * (h - 12.0))
+
+fn sun_position(day: f64) -> (f64, f64) {
+    let decl = (23.44_f64).to_radians() * (2.0 * PI * (284.0 + day) / 365.0).sin();
+    let b = 2.0 * PI * (day - 81.0) / 364.0;
+    (decl, 9.87 * (2.0 * b).sin() - 7.53 * b.cos() - 1.5 * b.sin())
 }
-fn sun_times(lat: f64, lon: f64, off_h: f64) -> Option<(f64, f64)> {
-    let u = unsafe { GetSystemTime() };
-    let n = dia_do_ano(&u) + 1.0;
-    let decl = 23.44 * (2.0 * PI * (284.0 + n) / 365.0).sin() * PI / 180.0;
-    let b = 2.0 * PI * (n - 81.0) / 364.0;
-    let eot = 9.87 * (2.0 * b).sin() - 7.53 * b.cos() - 1.5 * b.sin();
-    let c = ((-0.83 * PI / 180.0).sin() - (lat * PI / 180.0).sin() * decl.sin()) / ((lat * PI / 180.0).cos() * decl.cos());
+
+fn map_bitmap(dark: bool, utc: &SYSTEMTIME) -> Option<ID2D1Bitmap> {
+    let rt_id = app2d::rt().as_raw() as usize;
+    let minute = ft(utc) / 600_000_000;
+    if let Some((id, theme, stamp, bitmap)) = &a().map {
+        if (*id, *theme, *stamp) == (rt_id, dark, minute) {
+            return Some(bitmap.clone());
+        }
+    }
+
+    // Luz solar em cada ponto pela projeção do mapa, com uma transição curta no horizonte.
+    let day = dia_do_ano(utc) + 1.0;
+    let (decl, eot) = sun_position(day);
+    let minutes = utc.wHour as f64 * 60.0 + utc.wMinute as f64;
+    let sub_lon = ((720.0 - minutes - eot) / 4.0).to_radians();
+    let sun_lon: Vec<_> = (0..MAPA_W).map(|x| {
+        let lon = (360.0 * (x as f64 + 0.5) / MAPA_W as f64 - 180.0).to_radians();
+        (lon - sub_lon).cos() * decl.cos()
+    }).collect();
+    let (sea_day, sea_night, land_day, land_night) = if dark {
+        ([32, 34, 39], [21, 23, 28], [80, 83, 91], [43, 46, 54])
+    } else {
+        ([239, 234, 227], [191, 186, 183], [181, 174, 166], [143, 138, 139])
+    };
+    let mut px = vec![0u8; (MAPA_W * MAPA_H * 4) as usize];
+    for y in 0..MAPA_H {
+        let lat = (90.0 - (90.0 - MAPA_LAT_BAIXO) * (y as f64 + 0.5) / MAPA_H as f64).to_radians();
+        let base = lat.sin() * decl.sin();
+        let lat_cos = lat.cos();
+        let row = (y * (MAPA_W / 8)) as usize;
+        for (x, lon) in sun_lon.iter().enumerate() {
+            let altitude = base + lat_cos * lon;
+            let sun = ((altitude + 0.075) / 0.15).clamp(0.0, 1.0);
+            let weight = sun * sun * (3.0 - 2.0 * sun);
+            let land = MAPA[row + x / 8] & (0x80 >> (x % 8)) != 0;
+            let (light, night) = if land { (land_day, land_night) } else { (sea_day, sea_night) };
+            let mix = |c: usize| (night[c] as f64 + (light[c] - night[c]) as f64 * weight).round() as u8;
+            let p = (y as usize * MAPA_W as usize + x) * 4;
+            px[p..p + 4].copy_from_slice(&[mix(2), mix(1), mix(0), 255]);
+        }
+    }
+    let bp = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 0.0, dpiY: 0.0 };
+    let bitmap = unsafe { app2d::rt().CreateBitmap(D2D_SIZE_U { width: MAPA_W, height: MAPA_H }, Some(px.as_ptr() as *const _), MAPA_W * 4, &bp).ok()? };
+    a().map = Some((rt_id, dark, minute, bitmap.clone()));
+    Some(bitmap)
+}
+
+fn sun_times(lat: f64, lon: f64, off_h: f64, date: &SYSTEMTIME) -> Option<(f64, f64)> {
+    let (decl, eot) = sun_position(dia_do_ano(date).floor() + 1.0);
+    let lat = lat.to_radians();
+    let c = ((-0.83_f64).to_radians().sin() - lat.sin() * decl.sin()) / (lat.cos() * decl.cos());
     if !(-1.0..=1.0).contains(&c) {
         return None;
     }
-    let h0 = c.acos() * 180.0 / PI / 15.0;
+    let h0 = c.acos().to_degrees() / 15.0;
     let noon = 12.0 - lon / 15.0 - eot / 60.0 + off_h;
-    Some(((noon - h0 + 48.0) % 24.0, (noon + h0 + 48.0) % 24.0))
+    Some(((noon - h0).rem_euclid(24.0), (noon + h0).rem_euclid(24.0)))
 }
+
 fn diff_texto(t: &SYSTEMTIME, here: &SYSTEMTIME) -> (String, String) {
-    let diff_min = (ft(t) - ft(here)) / 600000000;
-    let dh = (diff_min + if diff_min >= 0 { 15 } else { -15 }) / 30;
+    let diff = ((ft(t) - ft(here)) as f64 / 600_000_000.0).round() as i64;
     let day = if t.wDay == here.wDay {
         tr("Hoje")
-    } else if diff_min > 0 {
+    } else if diff > 0 {
         tr("Amanhã")
     } else {
         tr("Ontem")
     };
-    let off = if dh == 0 {
-        String::new()
-    } else if dh % 2 != 0 {
-        format!(", {:+} h 30", dh / 2)
-    } else {
-        format!(", {:+} h", dh / 2)
+    let sign = if diff < 0 { "−" } else { "+" };
+    let minutes = diff.abs();
+    let off = match (minutes / 60, minutes % 60) {
+        (0, 0) => String::new(),
+        (0, m) => format!(", {sign}{m} min"),
+        (h, 0) => format!(", {sign}{h} h"),
+        (h, m) => format!(", {sign}{h} h {m:02}"),
     };
     (day, off)
 }
 
+fn world_viewport(r: RectF, rows_height: f32) -> f32 {
+    let app = a();
+    app.world_scroll_limit = (rows_height - (r.bottom - r.top)).max(0.0);
+    app.scroll_world = app.scroll_world.min(app.world_scroll_limit);
+    app.scroll_world
+}
+
+fn world_scroll_indicator(r: RectF, ink: Cor) {
+    paint_scroll_track(rf(r.right - 13.0, r.top + 5.0, r.right, r.bottom - 5.0), ink);
+}
+
+fn paint_world_dial(center: Ponto, radius: f32, time: Option<&SYSTEMTIME>, dark: bool, ink: Cor, accent: Cor) {
+    let face = if dark { rgb(41, 42, 44, 1.0) } else { rgb(245, 240, 233, 1.0) };
+    let ring = if dark { rgb(130, 132, 135, 0.52) } else { rgb(118, 109, 101, 0.49) };
+    let ticks = if dark { rgb(219, 218, 215, 0.33) } else { rgb(120, 110, 99, 0.33) };
+    circle(center, radius, face, true, 0.0);
+    circle(center, radius, ring, false, 1.0);
+    let tip = |angle: f32, d: f32| pt(center.x + angle.sin() * d, center.y - angle.cos() * d);
+    let unit = std::f32::consts::TAU / 60.0;
+    for n in 0..60 {
+        let angle = n as f32 * unit;
+        let hour = n % 5 == 0;
+        line(tip(angle, radius - 4.0), tip(angle, radius - if hour { 9.0 } else { 6.0 }), ticks, if hour { 1.1 } else { 0.65 });
+        if hour {
+            let p = tip(angle, radius * 0.79);
+            text(&if n == 0 { 12 } else { n / 5 }.to_string(), tf(DIAL), rf(p.x - 12.0, p.y - 9.0, p.x + 12.0, p.y + 9.0), ink);
+        }
+    }
+    if let Some(t) = time {
+        let hour = (t.wHour as f32 + t.wMinute as f32 / 60.0) * 5.0 * unit;
+        let minute = (t.wMinute as f32 + t.wSecond as f32 / 60.0) * unit;
+        let second = t.wSecond as f32 * unit;
+        line(center, tip(hour, radius * 0.55), ink, radius * 0.051);
+        line(center, tip(minute, radius * 0.79), ink, radius * 0.029);
+        line(tip(second, -radius * 0.12), tip(second, radius * 0.87), accent, 1.15);
+        circle(center, 3.8, accent, true, 0.0);
+    }
+}
+
+const WORLD_MIN_RADIUS: f32 = 30.0;
+const WORLD_ROW_CHROME: f32 = 143.0;
+
+fn world_row_metrics(column: f32, available: f32) -> (f32, f32) {
+    let diameter = (column - 32.0).min(available - WORLD_ROW_CHROME).floor();
+    let radius = (diameter / 2.0).clamp(WORLD_MIN_RADIUS, 96.0);
+    (radius, radius * 2.0 + WORLD_ROW_CHROME)
+}
+
 fn paint_world_golden(sz: D2D_SIZE_F, dark: bool) {
-    let map_h = sz.width * MAPA_H as f32 / MAPA_W as f32;
-    let top = a().tb;
-    fill(rf(0.0, top, sz.width, top + map_h), rgb(0, 0, 0, 1.0), 0.0);
-    unsafe {
-        if let Some(b) = map_bitmap() {
-            app2d::rt().DrawBitmap(&b, Some(&rf(0.0, top, sz.width, top + map_h)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
-        }
-    }
-    let xf = |lon: f64| ((lon + 180.0) / 360.0 * sz.width as f64) as f32;
-    let yf = |lat: f64| (top as f64 + (90.0 - lat) / (90.0 - MAPA_LAT_BAIXO) * map_h as f64) as f32;
-    for k in 1..24 {
-        let x = k as f32 * sz.width / 24.0;
-        fill(rf(x, top, x + 0.5, top + map_h), rgb(255, 255, 255, 0.06), 0.0);
-    }
-    let (mut decl, slon) = sub_solar();
-    if decl.abs() < 0.1 {
-        decl = if decl < 0.0 { -0.1 } else { 0.1 };
-    }
-    unsafe {
-        if let (Ok(g), Ok(line)) = (d2d().CreatePathGeometry(), d2d().CreatePathGeometry()) {
-            if let (Ok(s), Ok(ls)) = (g.Open(), line.Open()) {
-                let north_lit = decl > 0.0;
-                let edge = if north_lit { top + map_h } else { top };
-                let n = 180;
-                for i in 0..=n {
-                    let lon = -180.0 + 360.0 * i as f64 / n as f64;
-                    let hh = (lon - slon) * PI / 180.0;
-                    let lat = (-hh.cos() / (decl * PI / 180.0).tan()).atan() * 180.0 / PI;
-                    let p = pt(xf(lon), yf(lat).clamp(top, top + map_h));
-                    if i == 0 {
-                        s.BeginFigure(pt(p.x, edge), D2D1_FIGURE_BEGIN_FILLED);
-                        ls.BeginFigure(p, D2D1_FIGURE_BEGIN_HOLLOW);
-                    }
-                    s.AddLine(p);
-                    if i > 0 {
-                        ls.AddLine(p);
-                    }
-                }
-                s.AddLine(pt(sz.width, edge));
-                s.EndFigure(D2D1_FIGURE_END_CLOSED);
-                ls.EndFigure(D2D1_FIGURE_END_OPEN);
-                let _ = s.Close();
-                let _ = ls.Close();
-                push_clip(rf(0.0, top, sz.width, top + map_h));
-                br().SetColor(&rgb(0, 0, 0, 0.6));
-                app2d::rt().FillGeometry(&g, br(), None);
-                br().SetColor(&rgb(255, 255, 255, 0.55));
-                app2d::rt().DrawGeometry(&line, br(), 1.0, None);
-                pop_clip();
-            }
-        }
+    let tb = a().tb;
+    let height = (sz.height - tb).max(0.0);
+    let minimum_row = WORLD_MIN_RADIUS * 2.0 + WORLD_ROW_CHROME;
+    let map_h = (sz.width * 0.435).min(height * 0.53).min((height - minimum_row).max(36.0));
+    let map = rf(0.0, tb, sz.width, tb + map_h);
+    let cards = rf(0.0, map.bottom, sz.width, sz.height);
+    let ocean = if dark { rgb(32, 34, 39, 1.0) } else { rgb(239, 234, 227, 1.0) };
+    let paper = if dark { rgb(34, 34, 35, 1.0) } else { rgb(242, 236, 228, 1.0) };
+    let ink = if dark { rgb(243, 240, 235, 1.0) } else { rgb(42, 39, 36, 1.0) };
+    let muted = if dark { rgb(172, 170, 167, 1.0) } else { rgb(102, 95, 88, 1.0) };
+    let rule = if dark { rgb(221, 216, 207, 0.20) } else { rgb(110, 96, 83, 0.23) };
+    let accent = rgb(245, 145, 34, 1.0);
+    let utc = unsafe { GetSystemTime() };
+    fill(map, ocean, 0.0);
+    fill(cards, paper, 0.0);
+    if let Some(bitmap) = map_bitmap(dark, &utc) {
+        unsafe { app2d::rt().DrawBitmap(&bitmap, Some(&map), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
     }
     let world = a().world.clone();
-    for &i in &world {
-        if i < 0 || i as usize >= COORDS.len() {
+    push_clip(map);
+    for &(lat, lon) in world.iter().filter_map(|&id| COORDS.get(id as usize)) {
+        let x = ((lon + 180.0) / 360.0) as f32 * sz.width;
+        let y = tb + ((90.0 - lat) / (90.0 - MAPA_LAT_BAIXO)) as f32 * map_h;
+        circle(pt(x, y), 4.1, accent, true, 0.0);
+        circle(pt(x, y), 4.1, if dark { rgb(60, 42, 22, 0.82) } else { paper }, false, 0.9);
+    }
+    pop_clip();
+    fill(rf(0.0, cards.top, cards.right, cards.top + 1.0), rule, 0.0);
+
+    let cols = ((sz.width / 168.0).floor() as usize).max(1).min(world.len().max(1));
+    let col_w = sz.width / cols as f32;
+    let (radius, row_h) = world_row_metrics(col_w, cards.bottom - cards.top);
+    let rows = world.len().div_ceil(cols);
+    let scroll = world_viewport(cards, rows as f32 * row_h);
+    let here = local_now();
+    push_clip(cards);
+    for (index, id) in world.into_iter().enumerate() {
+        let (row, col) = (index / cols, index % cols);
+        let top = cards.top + row as f32 * row_h - scroll;
+        let bottom = top + row_h;
+        if bottom <= cards.top || top >= cards.bottom {
             continue;
         }
-        let Some(t) = city_time(i) else { continue };
-        let (x, y) = (xf(COORDS[i as usize].1), yf(COORDS[i as usize].0));
-        circle(pt(x, y), 4.2, rgb(255, 255, 255, 0.9), true, 1.5);
-        circle(pt(x, y), 3.2, rgb(255, 149, 0, 1.0), true, 1.5);
-        text(&city_name(i), tf(CITYB), rf(x + 7.0, y - 9.0, x + 160.0, y + 5.0), rgb(255, 255, 255, 1.0));
-        text(&format!("{}:{:02}", t.wHour, t.wMinute), tf(CITYT), rf(x + 7.0, y + 4.0, x + 160.0, y + 15.0), rgb(255, 255, 255, 0.85));
-    }
-    let here = local_now();
-    let cy0 = top + map_h + 14.0;
-    for (k, &i) in world.iter().enumerate() {
-        let Some(t) = city_time(i) else { continue };
-        let x0 = 14.0 + k as f32 * 184.0;
-        if x0 + 170.0 > sz.width {
-            break;
+        let left = col as f32 * col_w;
+        let tile = rf(left, top, left + col_w, bottom);
+        if col > 0 {
+            fill(rf(left, top + 18.0, left + 1.0, bottom - 15.0), rule, 0.0);
         }
-        let card = rf(x0, cy0, x0 + 170.0, cy0 + 196.0);
-        fill(card, if dark { rgb(255, 255, 255, 0.08) } else { rgb(0, 0, 0, 0.05) }, 12.0);
-        let day = t.wHour >= 6 && t.wHour < 18;
-        let c = pt(x0 + 85.0, cy0 + 72.0);
-        circle(c, 55.0, if day { rgb(255, 255, 255, 1.0) } else { rgb(0, 0, 0, 1.0) }, true, 1.5);
-        if !day {
-            circle(c, 55.0, rgb(255, 255, 255, 0.25), false, 0.75);
+        if row > 0 && col == 0 {
+            fill(rf(18.0, top, sz.width - 18.0, top + 1.0), rule, 0.0);
         }
-        let ink = if day { rgb(0, 0, 0, 1.0) } else { rgb(255, 255, 255, 1.0) };
-        for n in 1..=12 {
-            let an = n as f64 * PI / 6.0;
-            let (nx, ny) = (c.x + an.sin() as f32 * 43.0, c.y - an.cos() as f32 * 43.0);
-            text(&n.to_string(), tf(DIAL), rf(nx - 10.0, ny - 8.0, nx + 10.0, ny + 8.0), ink);
-        }
-        let hm = (t.wHour as f64 % 12.0 + t.wMinute as f64 / 60.0) * PI / 6.0;
-        let mm = (t.wMinute as f64 + t.wSecond as f64 / 60.0) * PI / 30.0;
-        let ss = t.wSecond as f64 * PI / 30.0;
-        let ponta = |a_: f64, r: f32| pt(c.x + a_.sin() as f32 * r, c.y - a_.cos() as f32 * r);
-        line(c, ponta(hm, 26.0), ink, 3.2);
-        line(c, ponta(mm, 40.0), ink, 2.4);
-        line(pt(c.x - ss.sin() as f32 * 8.0, c.y + ss.cos() as f32 * 8.0), ponta(ss, 46.0), rgb(255, 149, 0, 1.0), 1.0);
-        circle(c, 3.0, rgb(255, 149, 0, 1.0), true, 1.5);
-        circle(c, 1.4, if day { rgb(255, 255, 255, 1.0) } else { rgb(0, 0, 0, 1.0) }, true, 1.5);
-        let txt = if dark { rgb(245, 245, 247, 1.0) } else { rgb(29, 29, 31, 1.0) };
-        let gray = if dark { rgb(152, 152, 157, 1.0) } else { rgb(134, 134, 139, 1.0) };
-        text(&format!("{}, {}:{:02}", city_name(i), t.wHour, t.wMinute), tf(CARD), rf(x0 + 6.0, cy0 + 136.0, x0 + 164.0, cy0 + 154.0), txt);
-        let (d, off) = diff_texto(&t, &here);
-        text(&(d + &off), tf(CARDSUB), rf(x0 + 6.0, cy0 + 154.0, x0 + 164.0, cy0 + 170.0), gray);
-        // nascer e pôr do sol
-        let ut = unsafe { GetSystemTime() };
-        let off_h = ((ft(&t) - ft(&ut)) as f64 / 36e9 * 4.0).round() / 4.0;
-        if (i as usize) < COORDS.len() {
-            if let Some((rise, set)) = sun_times(COORDS[i as usize].0, COORDS[i as usize].1, off_h) {
-                let hm2 = |h: f64| {
-                    let m = ((h * 60.0).round() as i64).rem_euclid(1440);
-                    format!("{}:{:02}", m / 60, m % 60)
+        let center = pt(left + col_w / 2.0, top + 17.0 + radius);
+        let time = time_in_at(&city_tz(id), &utc);
+        paint_world_dial(center, radius, time.as_ref(), dark, ink, accent);
+        let base = center.y + radius;
+        let line = |y0: f32, y1: f32| rf(tile.left + 8.0, base + y0, tile.right - 8.0, base + y1);
+        text(&city_name(id), tf(WORLD_CITY), line(8.0, 36.0), ink);
+        if let Some(t) = time {
+            text(&format!("{:02}:{:02}", t.wHour, t.wMinute), tf(WORLD_TIME), line(35.0, 81.0), ink);
+            let (day, off) = diff_texto(&t, &here);
+            text(&(day + &off), tf(CARDSUB), line(82.0, 100.0), muted);
+
+            let offset = ((ft(&t) - ft(&utc)) as f64 / 600_000_000.0).round() / 60.0;
+            if let Some((rise, set)) = COORDS.get(id as usize).and_then(|&(lat, lon)| sun_times(lat, lon, offset, &t)) {
+                let hhmm = |h: f64| {
+                    let mins = ((h * 60.0).round() as i64).rem_euclid(1440);
+                    format!("{:02}:{:02}", mins / 60, mins % 60)
                 };
-                let (a1, a2) = (hm2(rise), hm2(set));
-                let (w1, w2) = (text_w(tf(CARDSUB), &a1), text_w(tf(CARDSUB), &a2));
-                let (gap, iw) = (14.0, 12.0);
-                let total = iw + 3.0 + w1 + gap + iw + 3.0 + w2;
-                let sx = x0 + 85.0 - total / 2.0;
-                let yy = cy0 + 178.0;
-                let sun = |x: f32, up: bool| unsafe {
-                    br().SetColor(&gray);
-                    let r = app2d::rt();
-                    r.DrawLine(pt(x, yy + 4.0), pt(x + iw, yy + 4.0), br(), 1.1, None);
-                    push_clip(rf(x - 1.0, yy - 1.0, x + iw + 1.0, yy + 4.0));
-                    r.DrawEllipse(&ell(pt(x + iw / 2.0, yy + 4.0), 3.0, 3.0), br(), 1.1, None);
-                    pop_clip();
-                    let (ax, ay0, ay1) = (x + iw / 2.0, yy - 4.5, yy - 1.0);
-                    if up {
-                        r.DrawLine(pt(ax, ay1), pt(ax, ay0), br(), 1.0, None);
-                        r.DrawLine(pt(ax - 1.8, ay0 + 1.8), pt(ax, ay0), br(), 1.0, None);
-                        r.DrawLine(pt(ax + 1.8, ay0 + 1.8), pt(ax, ay0), br(), 1.0, None);
-                    } else {
-                        r.DrawLine(pt(ax, ay0), pt(ax, ay1), br(), 1.0, None);
-                        r.DrawLine(pt(ax - 1.8, ay1 - 1.8), pt(ax, ay1), br(), 1.0, None);
-                        r.DrawLine(pt(ax + 1.8, ay1 - 1.8), pt(ax, ay1), br(), 1.0, None);
-                    }
-                };
-                sun(sx, true);
-                text(&a1, tf(CARDSUBL), rf(sx + iw + 3.0, yy - 8.0, sx + iw + 3.0 + w1 + 2.0, yy + 8.0), gray);
-                let sx2 = sx + iw + 3.0 + w1 + gap;
-                sun(sx2, false);
-                text(&a2, tf(CARDSUBL), rf(sx2 + iw + 3.0, yy - 8.0, sx2 + iw + 3.0 + w2 + 2.0, yy + 8.0), gray);
+                text(&format!("↑ {}    ↓ {}", hhmm(rise), hhmm(set)), tf(CARDSUB), line(99.0, 115.0), muted);
             }
+        } else {
+            text("—", tf(WORLD_TIME), line(35.0, 81.0), muted);
         }
-        hit(H::World, k as i32, card);
+        hit(H::World, index as i32, rf(tile.left, top.max(cards.top), tile.right, bottom.min(cards.bottom)));
+    }
+    pop_clip();
+    world_scroll_indicator(cards, rule);
+}
+
+#[cfg(test)]
+mod world_tests {
+    use super::{diff_texto, sun_times, world_row_metrics, SYSTEMTIME, WORLD_ROW_CHROME};
+
+    fn time(day: u16, hour: u16, minute: u16) -> SYSTEMTIME {
+        SYSTEMTIME { wYear: 2026, wMonth: 3, wDay: day, wHour: hour, wMinute: minute, ..Default::default() }
+    }
+
+    #[test]
+    fn timezone_offsets_keep_quarter_hours_and_negative_minutes() {
+        let local = time(20, 23, 45);
+        assert_eq!(diff_texto(&time(21, 5, 30), &local).1, ", +5 h 45");
+        assert_eq!(diff_texto(&time(20, 23, 15), &local).1, ", −30 min");
+        assert_eq!(diff_texto(&time(20, 22, 30), &local).1, ", −1 h 15");
+    }
+
+    #[test]
+    fn solar_times_use_city_offset_and_wrap_around_midnight() {
+        let date = time(20, 12, 0);
+        let (rise, set) = sun_times(0.0, 0.0, 0.0, &date).unwrap();
+        assert!((5.75..6.25).contains(&rise));
+        assert!((17.75..18.25).contains(&set));
+        let (shifted_rise, shifted_set) = sun_times(0.0, 0.0, 5.75, &date).unwrap();
+        assert!((shifted_rise - (rise + 5.75).rem_euclid(24.0)).abs() < 0.0001);
+        assert!((shifted_set - (set + 5.75).rem_euclid(24.0)).abs() < 0.0001);
+        let (_, wrapped_set) = sun_times(0.0, 0.0, 7.0, &date).unwrap();
+        assert!((0.75..1.25).contains(&wrapped_set));
+    }
+
+    #[test]
+    fn a_world_row_fits_its_viewport_when_the_dial_can_shrink() {
+        let viewport = 276.4;
+        let (radius, row) = world_row_metrics(240.0, viewport);
+        assert!(radius < 96.0);
+        assert!(row <= viewport);
+        assert!(row - 2.0 * radius >= WORLD_ROW_CHROME);
+
+        let (wide_radius, wide_row) = world_row_metrics(240.0, 360.0);
+        assert_eq!(wide_radius, 96.0);
+        assert!(wide_row <= 360.0);
     }
 }
 
 const TABS: [&str; 4] = ["Relógio Mundial", "Alarmes", "Cronômetro", "Timer"];
 
 fn paint_tabs_golden(sz: D2D_SIZE_F, dark: bool) {
-    let txt = if dark { rgb(245, 245, 247, 1.0) } else { rgb(29, 29, 31, 1.0) };
-    let mut ws = [0f32; 4];
-    let mut total = 8.0;
-    for i in 0..4 {
-        ws[i] = text_w(tf(SEG), &tr(TABS[i])) + 34.0;
-        total += ws[i];
+    let (toolbar, track, border, selected, ink) = if dark {
+        (
+            rgb(42, 42, 44, 1.0), rgb(38, 38, 40, 1.0), rgb(255, 255, 255, 0.12),
+            rgb(71, 71, 74, 1.0), rgb(245, 244, 245, 1.0),
+        )
+    } else {
+        (
+            rgb(244, 237, 230, 1.0), rgb(233, 226, 218, 1.0), rgb(56, 48, 41, 0.14),
+            rgb(248, 242, 235, 1.0), rgb(36, 34, 33, 1.0),
+        )
+    };
+    let mid_y = bar() / 2.0;
+    fill(rf(0.0, 0.0, sz.width, bar()), toolbar, 0.0);
+
+    let language = idioma::current();
+    let mut labels = if language == idioma::FR {
+        ["Monde", "Alarmes", "Chronomètre", "Minuteurs"].map(str::to_owned)
+    } else {
+        TABS.map(tr)
+    };
+    // Reserve identical margins on both sides so the track stays centered across all four views.
+    let available = (sz.width - 180.0 - 4.0).max(0.0);
+    let mut font = tf(GOLDEN_SEG);
+    let mut measured = labels.each_ref().map(|name| text_w(font, name).ceil());
+    if measured.iter().sum::<f32>() + 16.0 > available {
+        labels[0] = match language {
+            idioma::PT | idioma::ES => "Mundo",
+            idioma::EN => "World",
+            idioma::IT => "Mondo",
+            idioma::RU => "Мир",
+            idioma::PL => "Świat",
+            idioma::TR => "Dünya",
+            idioma::VI => "Thế giới",
+            _ => &labels[0],
+        }.to_owned();
+        font = tf(GOLDEN_SEG_COMPACT);
+        measured = labels.each_ref().map(|name| text_w(font, name).ceil());
     }
-    let seg = rf(sz.width / 2.0 - total / 2.0, 10.0, sz.width / 2.0 + total / 2.0, 42.0);
-    glass_button(seg, dark, false);
-    bar_button(seg);
-    let mut x = seg.left + 4.0;
-    for i in 0..4 {
-        let r = rf(x, seg.top + 3.0, x + ws[i], seg.bottom - 3.0);
-        if a().tab == i as i32 {
-            fill(r, if dark { rgb(255, 255, 255, 0.14) } else { rgb(0, 0, 0, 0.08) }, 13.0);
+    let text_total: f32 = measured.iter().sum();
+    let padding = ((available - text_total) / labels.len() as f32).clamp(0.0, 34.0);
+    let scale = (available / text_total.max(1.0)).min(1.0);
+    let widths = measured.map(|width| width * scale + padding);
+    let total = widths.iter().sum::<f32>() + 4.0;
+    let active = a().tab;
+    let seg = rf((sz.width - total) / 2.0, mid_y - 17.0, (sz.width + total) / 2.0, mid_y + 17.0);
+    if available > 0.0 {
+        fill(seg, track, 10.0);
+        stroke_rect(seg, border, 10.0, 1.0);
+        bar_button(seg);
+        let mut x = seg.left + 2.0;
+        for (i, label) in labels.iter().enumerate() {
+            let r = rf(x, seg.top + 2.0, x + widths[i], seg.bottom - 2.0);
+            let i = i as i32;
+            if active == i {
+                let shadow = rf(r.left, r.top + 1.0, r.right, r.bottom + 1.0);
+                fill(shadow, rgb(0, 0, 0, if dark { 0.40 } else { 0.14 }), 7.0);
+                fill(r, selected, 7.0);
+                stroke_rect(r, border, 7.0, 1.0);
+            } else if i > 0 && active != i - 1 {
+                line(pt(x, mid_y - 8.0), pt(x, mid_y + 8.0), border, 1.0);
+            }
+            text(label, font, r, ink);
+            hit(H::Tab, i, r);
+            x = r.right;
         }
-        text(&tr(TABS[i]), tf(SEG), r, txt);
-        hit(H::Tab, i as i32, r);
-        x += ws[i];
     }
-    if a().tab <= 1 {
-        let add = rf(sz.width - 8.0 - 36.0, 8.0, sz.width - 8.0, 44.0);
-        glass_button(add, dark, false);
-        icon_plus(pt((add.left + add.right) / 2.0, 26.0), txt, 7.0);
+
+    if matches!(active, 0 | 1) {
+        let c = pt(sz.width - 29.0, mid_y);
+        let add = rf(c.x - 15.0, c.y - 15.0, c.x + 15.0, c.y + 15.0);
+        circle(c, 15.0, if dark { rgb(49, 49, 51, 1.0) } else { toolbar }, true, 0.0);
+        circle(c, 15.0, border, false, 1.0);
+        icon_plus(c, ink, 6.0);
         hit(H::Add, 0, add);
         bar_button(add);
     }
@@ -576,11 +695,311 @@ fn widget_choice(r: RectF, label: &str, kind: H, index: i32, foreground: Cor, bo
     hit(kind, index, r);
 }
 
+struct ClockInk {
+    text: Cor,
+    quiet: Cor,
+    rule: Cor,
+    panel: Cor,
+    control: Cor,
+    accent: Cor,
+    accent_text: Cor,
+    accent_fill: Cor,
+}
+
+fn clock_ink(dark: bool) -> ClockInk {
+    if dark {
+        ClockInk {
+            text: rgb(246, 244, 241, 1.0), quiet: rgb(169, 169, 174, 1.0),
+            rule: rgb(255, 255, 255, 0.13), panel: rgb(255, 255, 255, 0.05), control: rgb(255, 255, 255, 0.09),
+            accent: rgb(255, 158, 53, 1.0), accent_text: rgb(255, 178, 90, 1.0), accent_fill: rgb(255, 149, 38, 0.16),
+        }
+    } else {
+        ClockInk {
+            text: rgb(37, 34, 32, 1.0), quiet: rgb(104, 100, 96, 1.0),
+            rule: rgb(50, 41, 34, 0.17), panel: rgb(255, 255, 255, 0.58), control: rgb(53, 40, 30, 0.08),
+            accent: rgb(218, 112, 23, 1.0), accent_text: rgb(153, 71, 5, 1.0), accent_fill: rgb(221, 110, 17, 0.13),
+        }
+    }
+}
+
+fn clock_viewport(sz: D2D_SIZE_F) -> RectF {
+    let margin = (sz.width * 0.036).clamp(10.0, 28.0);
+    let width = (sz.width - margin * 2.0).clamp(1.0, 640.0);
+    rf((sz.width - width) / 2.0, a().tb, (sz.width + width) / 2.0, sz.height.max(a().tb))
+}
+
+fn clock_scroll_start(tab: usize, viewport: RectF, content_height: f32) -> (f32, usize) {
+    let max = (content_height - (viewport.bottom - viewport.top)).max(0.0);
+    a().clock_scroll_max[tab] = max;
+    a().clock_scroll[tab] = a().clock_scroll[tab].clamp(0.0, max);
+    push_clip(viewport);
+    (viewport.top - a().clock_scroll[tab], a().hits.len())
+}
+
+fn clock_scroll_end(viewport: RectF, first_hit: usize, colors: &ClockInk) {
+    pop_clip();
+    let hits = &mut a().hits;
+    for hit in &mut hits[first_hit..] {
+        hit.r.top = hit.r.top.max(viewport.top);
+        hit.r.bottom = hit.r.bottom.min(viewport.bottom);
+    }
+    let mut index = 0;
+    hits.retain(|hit| {
+        let keep = index < first_hit || hit.r.bottom > hit.r.top;
+        index += 1;
+        keep
+    });
+    paint_scroll_track(rf(viewport.right, viewport.top + 10.0, viewport.right + 10.0, viewport.bottom - 10.0), colors.quiet);
+}
+
+fn scroll_position(app: &mut App) -> Option<(&mut f32, f32)> {
+    match app.tab {
+        0 => Some((&mut app.scroll_world, app.world_scroll_limit)),
+        tab @ 1..=3 => {
+            let i = (tab - 1) as usize;
+            Some((&mut app.clock_scroll[i], app.clock_scroll_max[i]))
+        }
+        _ => None,
+    }
+}
+
+fn paint_scroll_track(frame: RectF, ink: Cor) {
+    let Some((current, limit)) = scroll_position(a()) else { return };
+    let height = frame.bottom - frame.top;
+    if limit <= 0.0 || height <= 24.0 { return; }
+    let thumb_height = (height * height / (height + limit)).max(22.0);
+    let y = frame.top + (height - thumb_height) * *current / limit;
+    let x = (frame.left + frame.right) / 2.0;
+    let thumb = rf(frame.left, y, frame.right, y + thumb_height);
+    let track_ink = D2D1_COLOR_F { a: ink.a * 0.35, ..ink };
+    fill(rf(x - 1.5, frame.top, x + 1.5, frame.bottom), track_ink, 1.5);
+    fill(rf(x - 2.0, thumb.top, x + 2.0, thumb.bottom), ink, 2.0);
+    a().scroll_track = Some(ScrollTrack { frame, thumb });
+}
+
+fn drag_scroll_thumb(y: f32) {
+    let app = a();
+    let (Some(grab), Some(track)) = (app.scroll_grab, app.scroll_track) else { return };
+    let travel = (track.frame.bottom - track.frame.top) - (track.thumb.bottom - track.thumb.top);
+    let Some((current, limit)) = scroll_position(app) else { return };
+    if travel > 0.0 {
+        *current = ((y - grab - track.frame.top) / travel).clamp(0.0, 1.0) * limit;
+        invalidate();
+    }
+}
+
+fn alarm_height(viewport: RectF) -> f32 {
+    if viewport.right - viewport.left < 390.0 { 98.0 } else { 77.0 }
+}
+
+fn alarm_label_rect(row: RectF) -> RectF {
+    let compact = row.bottom - row.top > 88.0;
+    let (left, top, right) = if compact {
+        (row.left + 20.0, row.top + 59.0, row.right - 20.0)
+    } else {
+        (row.left + 158.0, row.top + 14.0, row.right - 112.0)
+    };
+    rf(left, top, right, top + 23.0)
+}
+
+fn paint_alarms(sz: D2D_SIZE_F, dark: bool) {
+    let colors = clock_ink(dark);
+    let v = clock_viewport(sz);
+    let alarms = a().alarms.clone();
+    let height = alarm_height(v);
+    let (start, first) = clock_scroll_start(0, v, 40.0 + height * alarms.len() as f32);
+    if alarms.is_empty() {
+        let cy = v.top + (v.bottom - v.top) * 0.42;
+        let center = pt(sz.width / 2.0, cy - 25.0);
+        circle(center, 27.0, colors.accent_fill, true, 1.0);
+        text("\u{E7ED}", tf(ICON), rf(center.x - 26.0, center.y - 26.0, center.x + 26.0, center.y + 26.0), colors.accent_text);
+        text(&tr("Nenhum Alarme"), tf(BTN), rf(v.left, cy + 14.0, v.right, cy + 42.0), colors.text);
+        button(rf(center.x - 24.0, cy + 58.0, center.x + 24.0, cy + 98.0), "+", colors.accent_fill, colors.accent_text, H::Add, 0);
+    } else {
+        let list = rf(v.left, start + 20.0, v.right, start + 20.0 + height * alarms.len() as f32);
+        fill(list, colors.panel, 14.0);
+        stroke_rect(list, colors.rule, 14.0, 1.0);
+        for (index, alarm) in alarms.iter().enumerate() {
+            let y = list.top + index as f32 * height;
+            if y + height <= v.top || y >= v.bottom { continue; }
+            let key = index as i32;
+            let row = rf(list.left, y, list.right, y + height);
+            let compact = height > 88.0;
+            let cy = y + if compact { 32.0 } else { height / 2.0 };
+            let time = rf(row.left + 20.0, cy - 27.0, (row.left + 147.0).min(row.right - 100.0), cy + 27.0);
+            text(&format!("{:02}:{:02}", alarm.hh, alarm.mm), clock_tf(ALARM_TIME), time, if alarm.on { colors.text } else { colors.quiet });
+            let label = if alarm.label.is_empty() { tr("Alarme") } else { alarm.label.clone() };
+            let repeat = tr(match alarm.days {
+                0x7F => "Todos os Dias",
+                0x3E => "Dias de Semana",
+                0x41 => "Fins de Semana",
+                _ => "Nunca",
+            });
+            let label_box = alarm_label_rect(row);
+            if compact {
+                text(&format!("{label} · {repeat}"), tf(SUB), label_box, colors.quiet);
+            } else {
+                text(&label, tf(ROW), label_box, colors.text);
+                text(&repeat, tf(SUB), rf(label_box.left, label_box.bottom, label_box.right, label_box.bottom + 22.0), colors.quiet);
+            }
+            let sw = rf(row.right - 88.0, cy - 12.0, row.right - 46.0, cy + 12.0);
+            let green = if dark { rgb(51, 185, 87, 1.0) } else { rgb(40, 141, 68, 1.0) };
+            fill(sw, if alarm.on { green } else { colors.control }, 12.0);
+            stroke_rect(sw, colors.rule, 12.0, 1.0);
+            circle(pt(if alarm.on { sw.right - 12.0 } else { sw.left + 12.0 }, cy), 9.0, rgb(255, 255, 255, 1.0), true, 1.0);
+            let opt = rf(row.right - 42.0, cy - 16.0, row.right - 10.0, cy + 16.0);
+            text("···", tf(BTN), opt, colors.quiet);
+            hit(H::AlarmTime, key, time);
+            hit(H::Switch, key, rf(sw.left - 4.0, cy - 18.0, sw.right + 2.0, cy + 18.0));
+            hit(H::AlarmOptions, key, opt);
+            hit(H::AlarmLabel, key, label_box);
+            hit(H::Alarm, key, row);
+            if index + 1 < alarms.len() {
+                line(pt(row.left + 20.0, row.bottom), pt(row.right - 20.0, row.bottom), colors.rule, 1.0);
+            }
+        }
+    }
+    clock_scroll_end(v, first, &colors);
+}
+
+fn clock_readout(v: RectF, y: f32, radius: f32, time: &str, status: &str, fraction: f32, active: bool, colors: &ClockInk) {
+    let cx = (v.left + v.right) / 2.0;
+    let c = pt(cx, y + radius);
+    circle(c, radius, colors.panel, true, 1.0);
+    circle(c, radius, colors.rule, false, 1.0);
+    let pole = |turn: f32, r: f32| {
+        let angle = turn * std::f32::consts::TAU;
+        pt(cx + angle.sin() * r, c.y - angle.cos() * r)
+    };
+    for tick in 0..60 {
+        let turn = tick as f32 / 60.0;
+        let major = tick % 5 == 0;
+        let lit = active && turn <= fraction;
+        line(pole(turn, radius - if major { 15.0 } else { 10.0 }), pole(turn, radius - 5.0),
+             if lit { colors.accent } else if major { colors.quiet } else { colors.rule }, if major { 1.35 } else { 0.8 });
+    }
+    if active {
+        circle(pole(fraction, radius - 5.0), 3.2, colors.accent, true, 1.0);
+    }
+    let has_status = !status.is_empty();
+    let ty = c.y - if has_status { 8.0 } else { 0.0 };
+    let font = if radius >= 107.0 { CLOCK_NUM } else if radius >= 83.0 { CLOCK_NUM_MED } else { CLOCK_NUM_SMALL };
+    let inset = if radius < 75.0 { 4.0 } else { 12.0 };
+    text(time, clock_tf(font), rf(cx - radius + inset, ty - 37.0, cx + radius - inset, ty + 37.0), colors.text);
+    if has_status {
+        text(status, tf(CARDSUB), rf(cx - radius + 10.0, ty + 24.0, cx + radius - 10.0, ty + 47.0), colors.quiet);
+    }
+}
+
+fn clock_actions(v: RectF, y: f32, left: (&str, H, bool), right: (&str, H, bool), colors: &ClockInk) {
+    let center = (v.left + v.right) / 2.0;
+    let half = ((v.right - v.left) / 2.0).min(178.0);
+    let secondary = rf(center - half, y, center - 5.0, y + 40.0);
+    let primary = rf(center + 5.0, y, center + half, y + 40.0);
+    if left.2 {
+        button(secondary, left.0, colors.control, colors.text, left.1, 0);
+    } else {
+        fill(secondary, colors.panel, 20.0);
+        text(left.0, tf(BTN), secondary, colors.quiet);
+    }
+    button(primary, right.0, if right.2 { colors.accent_fill } else { colors.accent },
+        if right.2 { colors.accent_text } else { rgb(36, 22, 10, 1.0) }, right.1, 0);
+}
+
+fn paint_stopwatch(sz: D2D_SIZE_F, dark: bool) {
+    let colors = clock_ink(dark);
+    let v = clock_viewport(sz);
+    let radius = ((v.bottom - v.top) * 0.23).min((v.right - v.left) / 2.0 - 4.0).clamp(50.0, 124.0);
+    let now = sw_now();
+    let running = a().sw_run;
+    let mut laps = a().laps.clone();
+    let completed = laps.len();
+    if now > 0 || running || completed > 0 {
+        laps.push(now.saturating_sub(laps.iter().sum()));
+    }
+    let lap_height = 39.0;
+    let list_y = 20.0 + radius * 2.0 + 74.0;
+    let (y, first) = clock_scroll_start(1, v, list_y + laps.len() as f32 * lap_height + 18.0);
+    let status = if !running && now > 0 { tr("Pausado") } else { String::new() };
+    clock_readout(v, y + 20.0, radius, &fmt_time(now, true), &status, (now % 60_000) as f32 / 60_000.0, running || now > 0, &colors);
+    clock_actions(v, y + 20.0 + radius * 2.0 + 13.0,
+        (&tr(if running { "Volta" } else { "Zerar" }), H::SwA, running || now > 0 || completed > 0),
+        (&tr(if running { "Parar" } else { "Iniciar" }), H::SwB, running), &colors);
+    if !laps.is_empty() {
+        let best = laps[..completed].iter().enumerate().min_by_key(|(_, duration)| *duration);
+        let worst = laps[..completed].iter().enumerate().max_by_key(|(_, duration)| *duration);
+        let extremes = best.zip(worst).filter(|((_, best), (_, worst))| best != worst);
+        let (best, worst) = extremes.map_or((usize::MAX, usize::MAX), |((best, _), (worst, _))| (best, worst));
+        let inner = rf(v.left, y + list_y, v.right, y + list_y + laps.len() as f32 * lap_height);
+        fill(inner, colors.panel, 13.0);
+        stroke_rect(inner, colors.rule, 13.0, 1.0);
+        let green = if dark { rgb(110, 215, 136, 1.0) } else { rgb(26, 113, 48, 1.0) };
+        let red = if dark { rgb(255, 135, 125, 1.0) } else { rgb(169, 47, 42, 1.0) };
+        for (row, (i, &duration)) in laps.iter().enumerate().rev().enumerate() {
+            let yy = inner.top + row as f32 * lap_height;
+            if yy + lap_height <= v.top || yy >= v.bottom { continue; }
+            let col = if i == best { green } else if i == worst { red } else { colors.text };
+            text(&cf!(tr("Volta %d"), i as i32 + 1), tf(ROW), rf(inner.left + 18.0, yy, inner.right - 132.0, yy + lap_height), col);
+            text(&fmt_time(duration, true), tf(MONO), rf(inner.right - 127.0, yy, inner.right - 18.0, yy + lap_height), col);
+            if row + 1 < laps.len() {
+                line(pt(inner.left + 18.0, yy + lap_height), pt(inner.right - 18.0, yy + lap_height), colors.rule, 1.0);
+            }
+        }
+    }
+    clock_scroll_end(v, first, &colors);
+}
+
+fn paint_timer(sz: D2D_SIZE_F, dark: bool) {
+    let colors = clock_ink(dark);
+    let v = clock_viewport(sz);
+    let radius = ((v.bottom - v.top) * 0.23).min((v.right - v.left) / 2.0 - 4.0).clamp(50.0, 124.0);
+    let (running, paused, minutes) = (a().tm_run, a().tm_paused, a().tm_min);
+    let left = tm_left();
+    let presets = [1, 3, 5, 10, 15, 30, 60];
+    let columns = if v.right - v.left >= 462.0 { 7 } else { 4 };
+    let grid_height = presets.len().div_ceil(columns) as f32 * 42.0;
+    let action_top = 20.0 + radius * 2.0 + if running { 15.0 } else { 64.0 + grid_height };
+    let content_height = action_top + 60.0;
+    let (top, first) = clock_scroll_start(2, v, content_height);
+    let y = top + (v.bottom - v.top - content_height).max(0.0) / 2.0;
+    let status = tr(if paused { "Pausado" } else if running { "Timer" } else { "Duração" });
+    let fraction = (left as f32 / (minutes as f32 * 60_000.0)).clamp(0.0, 1.0);
+    clock_readout(v, y + 20.0, radius, &fmt_time(left + 999, false), &status, fraction, running, &colors);
+    if !running {
+        let cx = (v.left + v.right) / 2.0;
+        let stepper_y = y + 20.0 + radius * 2.0 + 10.0;
+        button(rf(cx - 82.0, stepper_y, cx - 46.0, stepper_y + 34.0), "−", colors.control, colors.text, H::TmMinus, 0);
+        button(rf(cx + 46.0, stepper_y, cx + 82.0, stepper_y + 34.0), "+", colors.control, colors.text, H::TmPlus, 0);
+        text(&format!("{minutes} min"), tf(BTN), rf(cx - 45.0, stepper_y, cx + 45.0, stepper_y + 34.0), colors.text);
+        let center_width = (v.right - v.left).min(482.0);
+        let start = cx - center_width / 2.0;
+        let width = (center_width - (columns - 1) as f32 * 7.0) / columns as f32;
+        for (i, &p) in presets.iter().enumerate() {
+            let row = i / columns;
+            let count = (presets.len() - row * columns).min(columns);
+            let offset = (columns - count) as f32 * (width + 7.0) / 2.0;
+            let x = start + offset + (i % columns) as f32 * (width + 7.0);
+            let yy = stepper_y + 46.0 + row as f32 * 42.0;
+            let r = rf(x, yy, x + width, yy + 34.0);
+            let selected = minutes == p;
+            fill(r, if selected { colors.accent_fill } else { colors.control }, 9.0);
+            if selected { stroke_rect(r, colors.accent, 9.0, 1.0); }
+            let label = if p == 60 { "1 h".to_string() } else { format!("{p} min") };
+            text(&label, tf(CARD), r, if selected { colors.accent_text } else { colors.text });
+            hit(H::TmPreset, p, r);
+        }
+    }
+    clock_actions(v, y + action_top, (&tr("Cancelar"), H::TmA, running),
+        (&tr(if !running { "Iniciar" } else if paused { "Retomar" } else { "Pausar" }), H::TmB, running && !paused), &colors);
+    clock_scroll_end(v, first, &colors);
+}
+
 fn paint() {
     if !begin_paint() {
         return;
     }
     a().hits.clear();
+    a().scroll_track = None;
     let dark = dark();
     let sz = size();
     let txt = if dark { rgb(245, 245, 247, 1.0) } else { rgb(29, 29, 31, 1.0) };
@@ -614,6 +1033,10 @@ fn paint() {
             text("\u{E710}", tf(ICON), add, txt);
             hit(H::Add, 0, add);
         }
+    }
+    if matches!(a().tab, 1..=3) && tb < sz.height {
+        let surface = if dark { rgb(36, 36, 38, 1.0) } else { rgb(244, 238, 231, 1.0) };
+        fill(rf(0.0, tb, sz.width, sz.height), surface, 0.0);
     }
     fill(rf(0.0, tb - 1.0, sz.width, tb), linha, 0.0);
     let (x, w_) = (28.0, sz.width - 28.0);
@@ -660,122 +1083,32 @@ fn paint() {
         0 if gg => paint_world_golden(sz, dark),
         0 => {
             let here = local_now();
-            let mut y = tb + 8.0;
-            for (k, &i) in a().world.clone().iter().enumerate() {
-                let Some(t) = city_time(i) else { continue };
-                let (day, off) = diff_texto(&t, &here);
-                let row = rf(x, y, w_, y + 74.0);
-                text(&(day + &off), tf(SUB), rf(x, y + 10.0, w_ - 200.0, y + 30.0), gray);
+            let view = rf(0.0, tb, sz.width, sz.height);
+            let world = a().world.clone();
+            let scroll = world_viewport(view, 8.0 + world.len() as f32 * 75.0);
+            push_clip(view);
+            for (k, i) in world.into_iter().enumerate() {
+                let y = tb + 8.0 + k as f32 * 75.0 - scroll;
+                if y + 75.0 <= view.top || y >= view.bottom {
+                    continue;
+                }
+                let time = city_time(i);
+                if let Some(t) = time {
+                    let (day, off) = diff_texto(&t, &here);
+                    text(&(day + &off), tf(SUB), rf(x, y + 10.0, w_ - 200.0, y + 30.0), gray);
+                }
                 text(&city_name(i), tf(ROW), rf(x, y + 30.0, w_ - 200.0, y + 60.0), txt);
-                text(&format!("{}:{:02}", t.wHour, t.wMinute), tf(BIGR), rf(w_ - 220.0, y, w_, y + 74.0), txt);
+                let display = time.map_or_else(|| "—".into(), |t| format!("{}:{:02}", t.wHour, t.wMinute));
+                text(&display, tf(BIGR), rf(w_ - 220.0, y, w_, y + 74.0), txt);
                 fill(rf(x, y + 74.0, w_, y + 75.0), linha, 0.0);
-                hit(H::World, k as i32, row);
-                y += 75.0;
+                hit(H::World, k as i32, rf(x, y.max(view.top), w_, (y + 74.0).min(view.bottom)));
             }
+            pop_clip();
+            world_scroll_indicator(view, linha);
         }
-        1 => {
-            let mut y = tb + 8.0;
-            if a().alarms.is_empty() {
-                text(&tr("Nenhum Alarme"), tf(ROW), rf(0.0, tb, sz.width, sz.height * 0.6), gray);
-            }
-            for (k, al) in a().alarms.clone().iter().enumerate() {
-                let k = k as i32;
-                let trr = rf(x, y, x + 220.0, y + 60.0);
-                text(&format!("{}:{:02}", al.hh, al.mm), tf(BIG), trr, if al.on { txt } else { gray });
-                let mut sub = if al.label.is_empty() { tr("Alarme") } else { al.label.clone() };
-                match al.days {
-                    0x7F => sub += &format!(", {}", tr("todos os dias")),
-                    0x3E => sub += &format!(", {}", tr("dias de semana")),
-                    0x41 => sub += &format!(", {}", tr("fins de semana")),
-                    _ => {}
-                }
-                text(&sub, tf(SUB), rf(x, y + 56.0, w_ - 100.0, y + 76.0), gray);
-                hit(H::AlarmTime, k, trr);
-                let sw = rf(w_ - 60.0, y + 26.0, w_ - 10.0, y + 54.0);
-                fill(sw, if al.on { rgb(48, 209, 88, 1.0) } else if dark { rgb(72, 72, 74, 1.0) } else { rgb(229, 229, 234, 1.0) }, 14.0);
-                circle(pt(if al.on { sw.right - 14.0 } else { sw.left + 14.0 }, (sw.top + sw.bottom) / 2.0), 12.0, rgb(255, 255, 255, 1.0), true, 1.5);
-                hit(H::Switch, k, sw);
-                hit(H::Alarm, k, rf(x, y, w_ - 70.0, y + 84.0));
-                fill(rf(x, y + 84.0, w_, y + 85.0), linha, 0.0);
-                y += 86.0;
-            }
-        }
-        2 => {
-            let now = sw_now();
-            text(&fmt_time(now, true), tf(HUGE), rf(0.0, tb + 20.0, sz.width, tb + 150.0), txt);
-            let (by, cx) = (tb + 170.0, sz.width / 2.0);
-            let running = a().sw_run;
-            button(rf(cx - 190.0, by, cx - 30.0, by + 44.0), &if running { tr("Volta") } else { tr("Zerar") }, neutro, txt, H::SwA, 0);
-            let (cb, cf_) = if running { (rgb(255, 69, 58, 0.25), rgb(255, 69, 58, 1.0)) } else { (rgb(48, 209, 88, 0.25), rgb(48, 209, 88, 1.0)) };
-            button(rf(cx + 30.0, by, cx + 190.0, by + 44.0), &if running { tr("Parar") } else { tr("Iniciar") }, cb, cf_, H::SwB, 0);
-            let g_laps = a().laps.clone();
-            let mut laps = g_laps.clone();
-            let done: u64 = g_laps.iter().sum();
-            if now > 0 || !laps.is_empty() {
-                laps.push(now - done);
-            }
-            let (mut best, mut worst) = (-1i32, -1i32);
-            if g_laps.len() >= 2 {
-                for i in 0..g_laps.len() as i32 {
-                    if best < 0 || g_laps[i as usize] < g_laps[best as usize] {
-                        best = i;
-                    }
-                    if worst < 0 || g_laps[i as usize] > g_laps[worst as usize] {
-                        worst = i;
-                    }
-                }
-            }
-            let mut y = by + 70.0;
-            let mut i = laps.len() as i32 - 1;
-            while i >= 0 && y < sz.height - 20.0 {
-                let c = if i == best {
-                    rgb(48, 209, 88, 1.0)
-                } else if i == worst {
-                    rgb(255, 69, 58, 1.0)
-                } else {
-                    txt
-                };
-                text(&cf!(tr("Volta %d"), i + 1), tf(ROW), rf(x + 60.0, y, w_, y + 34.0), c);
-                text(&fmt_time(laps[i as usize], true), tf(MONO), rf(x, y, w_ - 60.0, y + 34.0), c);
-                fill(rf(x + 60.0, y + 34.0, w_ - 60.0, y + 35.0), linha, 0.0);
-                y += 35.0;
-                i -= 1;
-            }
-        }
-        _ => {
-            let left = tm_left();
-            let (run, paused) = (a().tm_run, a().tm_paused);
-            text(&fmt_time(left + 999, false), tf(HUGE), rf(0.0, tb + 20.0, sz.width, tb + 150.0), if run && !paused { rgb(255, 159, 10, 1.0) } else { txt });
-            let cx = sz.width / 2.0;
-            let mut y = tb + 160.0;
-            if !run {
-                let presets = [1, 3, 5, 10, 15, 30, 60];
-                let pw = 64.0;
-                let px = cx - pw * 3.5 - 9.0;
-                for (i, &p) in presets.iter().enumerate() {
-                    let r = rf(px + i as f32 * (pw + 3.0), y, px + i as f32 * (pw + 3.0) + pw, y + 34.0);
-                    let on = a().tm_min == p;
-                    let b = if p >= 60 { format!("{} h", p / 60) } else { format!("{p} min") };
-                    fill(r, if on { rgb(255, 159, 10, 0.3) } else { neutro }, 8.0);
-                    text(&b, tf(BTN), r, if on { rgb(255, 159, 10, 1.0) } else { txt });
-                    hit(H::TmPreset, p, r);
-                }
-                button(rf(cx - 90.0, y + 50.0, cx - 50.0, y + 84.0), "−", neutro, txt, H::TmMinus, 0);
-                button(rf(cx + 50.0, y + 50.0, cx + 90.0, y + 84.0), "+", neutro, txt, H::TmPlus, 0);
-                text(&format!("{} min", a().tm_min), tf(ROW), rf(cx - 50.0, y + 50.0, cx + 50.0, y + 84.0), txt);
-                y += 110.0;
-            }
-            button(rf(cx - 190.0, y, cx - 30.0, y + 44.0), &tr("Cancelar"), neutro, if run { txt } else { gray }, H::TmA, 0);
-            let b = if !run {
-                tr("Iniciar")
-            } else if paused {
-                tr("Retomar")
-            } else {
-                tr("Pausar")
-            };
-            let (cb, cf_) = if run && !paused { (rgb(255, 159, 10, 0.25), rgb(255, 159, 10, 1.0)) } else { (rgb(48, 209, 88, 0.25), rgb(48, 209, 88, 1.0)) };
-            button(rf(cx + 30.0, y, cx + 190.0, y + 44.0), &b, cb, cf_, H::TmB, 0);
-        }
+        1 => paint_alarms(sz, dark),
+        2 => paint_stopwatch(sz, dark),
+        _ => paint_timer(sz, dark),
     }
     end_paint();
 }
@@ -1018,11 +1351,26 @@ fn parse_time(s: &str) -> Option<(i32, i32)> {
     let (hh, mm) = if d.len() <= 2 { (d.parse().ok()?, 0) } else { (d[..d.len() - 2].parse().ok()?, d[d.len() - 2..].parse().ok()?) };
     ((0..24).contains(&hh) && (0..60).contains(&mm)).then_some((hh, mm))
 }
+fn reveal_alarm(k: i32) {
+    let view = clock_viewport(size());
+    let height = alarm_height(view);
+    let top = 20.0 + k as f32 * height;
+    let bottom = top + height - (view.bottom - view.top);
+    let scroll = a().clock_scroll[0];
+    let next = scroll.max(bottom).min(top).max(0.0);
+    if next != scroll {
+        a().clock_scroll[0] = next;
+        paint();
+    }
+}
+
 fn edit_alarm_time(k: i32) {
+    reveal_alarm(k);
     let Some(h) = a().hits.iter().find(|h| h.kind == H::AlarmTime && h.arg == k).copied() else { return };
     let al = a().alarms[k as usize].clone();
     let id = al.id;
-    field_open(rf(h.r.left, h.r.top + 10.0, h.r.left + 160.0, h.r.bottom - 10.0), &format!("{}:{:02}", al.hh, al.mm), 30.0, false, move |t, key| {
+    if h.r.bottom - h.r.top < 28.0 { return; }
+    field_open(rf(h.r.left, h.r.top + 3.0, h.r.right, h.r.bottom - 3.0), &format!("{:02}:{:02}", al.hh, al.mm), 26.0, false, move |t, key| {
         if key == VK_ESCAPE.0 as i32 {
             return;
         }
@@ -1064,10 +1412,11 @@ fn alarm_menu(k: i32, scr: POINT) {
         match c {
             1 => edit_alarm_time(k),
             2 => {
-                if let Some(h) = a().hits.iter().find(|h| h.kind == H::Alarm && h.arg == k).copied() {
+                reveal_alarm(k);
+                if let Some(h) = a().hits.iter().find(|h| h.kind == H::AlarmLabel && h.arg == k).copied() {
                     let al = a().alarms[k as usize].clone();
                     let id = al.id;
-                    field_open(rf(h.r.left, h.r.top + 56.0, h.r.right, h.r.top + 76.0), &al.label, 13.0, false, move |t, key| {
+                    field_open(h.r, &al.label, 13.0, false, move |t, key| {
                         if key == VK_ESCAPE.0 as i32 {
                             return;
                         }
@@ -1118,6 +1467,11 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
         match m {
             WM_PAINT => return wm_paint(h, paint),
             WM_ERASEBKGND => return LRESULT(1),
+            WM_GETMINMAXINFO if bar() > 0.0 => {
+                let limits = &mut *(l.0 as *mut MINMAXINFO);
+                limits.ptMinTrackSize.x = limits.ptMinTrackSize.x.max((440.0 * sc()).ceil() as i32);
+                return LRESULT(0);
+            }
             WM_SIZE => {
                 on_size(l);
                 return LRESULT(0);
@@ -1152,6 +1506,31 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 city_found(Box::from_raw(l.0 as *mut Custom));
                 return LRESULT(0);
             }
+            WM_MOUSEWHEEL => {
+                let wheel = ((w_.0 >> 16) as i16) as f32;
+                let delta = -wheel / 120.0 * 74.0;
+                if a().tab == 1 {
+                    field_close();
+                }
+                let Some((current, limit)) = scroll_position(a()) else { return DefWindowProcW(h, m, w_, l) };
+                *current = (*current + delta).clamp(0.0, limit);
+                invalidate();
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE if a().scroll_grab.is_some() => {
+                drag_scroll_thumb(get_y_lparam(l) as f32 / sc());
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP if a().scroll_grab.take().is_some() => {
+                let _ = ReleaseCapture();
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE if a().scroll_grab.take().is_some() => {
+                if GetCapture() == h {
+                    let _ = ReleaseCapture();
+                }
+                return LRESULT(0);
+            }
             WM_LBUTTONDOWN | WM_RBUTTONUP => {
                 if !app2d::s().field.h.0.is_null() {
                     field_close();
@@ -1160,6 +1539,13 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                 let (x, y) = (get_x_lparam(l) as f32 / s_, get_y_lparam(l) as f32 / s_);
                 let scr = to_screen(h, get_x_lparam(l), get_y_lparam(l));
                 let right = m == WM_RBUTTONUP;
+                if let Some(track) = a().scroll_track.filter(|t| !right && in_rect(&t.frame, x, y)) {
+                    let height = track.thumb.bottom - track.thumb.top;
+                    a().scroll_grab = Some(if in_rect(&track.thumb, x, y) { y - track.thumb.top } else { height / 2.0 });
+                    SetCapture(h);
+                    drag_scroll_thumb(y);
+                    return LRESULT(0);
+                }
                 for ht in a().hits.clone() {
                     if !in_rect(&ht.r, x, y) {
                         continue;
@@ -1193,6 +1579,7 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                                 }
                             }
                         }
+                        H::Switch if right => alarm_menu(ht.arg, scr),
                         H::Switch => {
                             let al = &mut a.alarms[ht.arg as usize];
                             al.on = !al.on;
@@ -1205,7 +1592,8 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                                 edit_alarm_time(ht.arg)
                             }
                         }
-                        H::Alarm => {
+                        H::AlarmOptions => alarm_menu(ht.arg, scr),
+                        H::Alarm | H::AlarmLabel => {
                             if right {
                                 alarm_menu(ht.arg, scr)
                             } else {
@@ -1220,6 +1608,7 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                             } else {
                                 a.sw_acc = 0;
                                 a.laps.clear();
+                                a.clock_scroll[1] = 0.0;
                             }
                         }
                         H::SwB => sw_toggle(),
@@ -1229,10 +1618,12 @@ extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
                         H::TmA => {
                             a.tm_run = false;
                             a.tm_paused = false;
+                            a.clock_scroll[2] = 0.0;
                         }
                         H::TmB => {
                             if !a.tm_run {
                                 a.tm_run = true;
+                                a.clock_scroll[2] = 0.0;
                                 a.tm_paused = false;
                                 a.tm_end = tick64() + a.tm_min as u64 * 60000;
                             } else if a.tm_paused {
@@ -1329,9 +1720,15 @@ fn main() {
     use DWRITE_TEXT_ALIGNMENT_LEADING as L;
     use DWRITE_TEXT_ALIGNMENT_TRAILING as T;
     let f = |s: f32, w_: DWRITE_FONT_WEIGHT, al: DWRITE_TEXT_ALIGNMENT, fam: Option<&str>| fmt_full(s, w_, al, false, fam);
+    a().clock_tf = vec![
+        f(38.0, DWRITE_FONT_WEIGHT_LIGHT, L, Some(&disp)),
+        f(41.0, DWRITE_FONT_WEIGHT_LIGHT, C, Some("Consolas")),
+        f(30.0, DWRITE_FONT_WEIGHT_LIGHT, C, Some("Consolas")),
+        f(20.0, DWRITE_FONT_WEIGHT_LIGHT, C, Some("Consolas")),
+    ];
     a().tf = vec![
         f(12.5, DWRITE_FONT_WEIGHT_MEDIUM, C, None),     // SEG
-        f(44.0, DWRITE_FONT_WEIGHT_LIGHT, L, Some(&disp)), // BIG (à esquerda, como no fim do wWinMain do C++)
+        f(44.0, DWRITE_FONT_WEIGHT_LIGHT, L, Some(&disp)), // espaço reservado na sequência de fontes
         f(44.0, DWRITE_FONT_WEIGHT_LIGHT, T, Some(&disp)), // BIGR
         f(84.0, DWRITE_FONT_WEIGHT_LIGHT, C, Some(&disp)), // HUGE
         f(16.0, DWRITE_FONT_WEIGHT_NORMAL, L, None),     // ROW
@@ -1339,12 +1736,13 @@ fn main() {
         f(15.0, DWRITE_FONT_WEIGHT_MEDIUM, C, None),     // BTN
         f(16.0, DWRITE_FONT_WEIGHT_NORMAL, C, Some(&ic)), // ICON
         f(16.0, DWRITE_FONT_WEIGHT_NORMAL, T, None),     // MONO
-        f(11.0, DWRITE_FONT_WEIGHT_BOLD, L, None),       // CITYB
-        f(9.0, DWRITE_FONT_WEIGHT_NORMAL, L, None),      // CITYT
-        f(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, C, None),  // DIAL
+        f(20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, C, Some(&disp)), // WORLD_CITY
+        f(42.0, DWRITE_FONT_WEIGHT_MEDIUM, C, Some(&disp)), // WORLD_TIME
+        f(14.0, DWRITE_FONT_WEIGHT_NORMAL, C, None),     // DIAL
         f(12.5, DWRITE_FONT_WEIGHT_MEDIUM, C, None),     // CARD
         f(12.0, DWRITE_FONT_WEIGHT_NORMAL, C, None),     // CARDSUB
-        f(12.0, DWRITE_FONT_WEIGHT_NORMAL, L, None),     // CARDSUBL
+        f(13.5, DWRITE_FONT_WEIGHT_MEDIUM, C, None),     // GOLDEN_SEG
+        f(12.0, DWRITE_FONT_WEIGHT_MEDIUM, C, None),     // GOLDEN_SEG_COMPACT
     ];
     set_bar_wanted(52.0);
     let aq = semaforo::aqua();
