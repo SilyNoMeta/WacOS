@@ -562,6 +562,32 @@ fn verb_of(cm: &IContextMenu, cmd: u32) -> String {
     String::new()
 }
 
+fn comando_com_verbo(menu: &ShellMenu, verbo: &str) -> Option<u32> {
+    fn procurar(itens: &[MItem], verbo: &str) -> Option<u32> {
+        itens.iter().find_map(|item| {
+            if !item.disabled && item.verb.eq_ignore_ascii_case(verbo) {
+                Some(item.cmd)
+            } else {
+                procurar(&item.sub, verbo)
+            }
+        })
+    }
+    procurar(&read_menu(&menu.cm, menu.hmenu, 0, &mut 0), verbo)
+}
+
+/// Para itens virtuais só oferece a operação se o Windows a publicou no menu do item.
+pub fn tem_verbo(item: &str, verbo: &str) -> bool {
+    load_shell_menu(HWND::default(), "", &[item.to_owned()], CMF_NORMAL)
+        .and_then(|menu| comando_com_verbo(&menu, verbo))
+        .is_some()
+}
+
+pub fn executar_verbo(owner: HWND, item: &str, verbo: &str) -> Result<()> {
+    let menu = load_shell_menu(owner, "", &[item.to_owned()], CMF_NORMAL).ok_or_else(|| Error::from(E_FAIL))?;
+    let cmd = comando_com_verbo(&menu, verbo).ok_or_else(|| Error::from(E_FAIL))?;
+    unsafe { invoke_cmd(owner, &menu.cm, cmd, POINT::default(), "") }.ok()
+}
+
 // ---------------------------------------------------------------------------- modelo do menu próprio
 
 #[derive(Clone, Default)]
