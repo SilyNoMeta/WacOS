@@ -566,6 +566,16 @@ fn paint_tabs_golden(sz: D2D_SIZE_F, dark: bool) {
     }
 }
 
+fn widget_choice(r: RectF, label: &str, kind: H, index: i32, foreground: Cor, border: Cor) {
+    stroke_rect(r, border, 7.0, 1.0);
+    text(label, tf(ROW), rf(r.left + 10.0, r.top, r.right - 23.0, r.bottom), foreground);
+    let mid = (r.top + r.bottom) / 2.0;
+    let x = r.right - 13.0;
+    line(pt(x - 3.0, mid - 1.0), pt(x, mid + 2.0), foreground, 1.0);
+    line(pt(x, mid + 2.0), pt(x + 3.0, mid - 1.0), foreground, 1.0);
+    hit(kind, index, r);
+}
+
 fn paint() {
     if !begin_paint() {
         return;
@@ -583,16 +593,21 @@ fn paint() {
     if gg {
         paint_tabs_golden(sz, dark);
     } else {
-        let seg_w = 120.0;
-        let sx = sz.width / 2.0 - seg_w * 2.0;
-        fill(rf(sx, 14.0, sx + seg_w * 4.0, 40.0), if dark { rgb(58, 58, 60, 1.0) } else { rgb(232, 232, 237, 1.0) }, 7.0);
-        for i in 0..4 {
-            let r = rf(sx + i as f32 * seg_w + 2.0, 16.0, sx + (i + 1) as f32 * seg_w - 2.0, 38.0);
-            if a().tab == i {
+        let labels = TABS.map(tr);
+        let widths = labels.each_ref().map(|name| (text_w(tf(SEG), name) + 32.0).max(89.0));
+        let total: f32 = widths.iter().sum();
+        let scale = ((sz.width - 100.0) / total).clamp(0.35, 1.0);
+        let mut x = (sz.width - total * scale) / 2.0;
+        fill(rf(x, 14.0, x + total * scale, 40.0), if dark { rgb(58, 58, 60, 1.0) } else { rgb(232, 232, 237, 1.0) }, 7.0);
+        for (i, label) in labels.iter().enumerate() {
+            let right = x + widths[i] * scale;
+            let r = rf(x + 2.0, 16.0, right - 2.0, 38.0);
+            if a().tab == i as i32 {
                 fill(r, if dark { rgb(99, 99, 102, 1.0) } else { rgb(255, 255, 255, 1.0) }, 6.0);
             }
-            text(&tr(TABS[i as usize]), tf(SEG), r, txt);
-            hit(H::Tab, i, r);
+            text(label, tf(SEG), r, txt);
+            hit(H::Tab, i as i32, r);
+            x = right;
         }
         if a().tab <= 1 {
             let add = rf(sz.width - 46.0, 12.0, sz.width - 14.0, 42.0);
@@ -606,16 +621,23 @@ fn paint() {
         WIDGET_WORLD => {
             text(&tr("Cidades do Widget"), tf(ROW), rf(x, tb + 14.0, w_, tb + 44.0), txt);
             let cities = a().widget_cities.clone().unwrap_or_default();
-            let mut y = tb + 56.0;
+            let cities_right = x + ((w_ - x) * 0.30).clamp(95.0, 170.0);
+            let zones_left = cities_right + 10.0;
+            let zones_right = w_ - 153.0;
+            text(&tr("Cidade do Widget"), tf(SUB), rf(x + 10.0, tb + 52.0, cities_right, tb + 78.0), gray);
+            text(&tr("Fuso horário"), tf(SUB), rf(zones_left + 10.0, tb + 52.0, zones_right, tb + 78.0), gray);
+            let mut y = tb + 82.0;
             for (i, city) in cities.iter().enumerate() {
                 let i = i as i32;
                 let display_name = tr(&city.name);
-                button(rf(x, y, x + 150.0, y + 32.0), &display_name, neutro, txt, H::WidgetCity, i);
+                widget_choice(rf(x, y, cities_right, y + 32.0), &display_name, H::WidgetCity, i, txt, neutro);
                 let zone_name = tz_info(&city.tz).map(|d| from_w(&d.StandardName)).filter(|n| !n.is_empty()).unwrap_or_else(|| city.tz.clone());
-                button(rf(x + 159.0, y, w_ - 153.0, y + 32.0), &zone_name, neutro, txt, H::WidgetZone, i);
+                widget_choice(rf(zones_left, y, zones_right, y + 32.0), &zone_name, H::WidgetZone, i, txt, neutro);
                 let time = time_in(&city.tz).map(|t| format!("{:02}:{:02}", t.wHour, t.wMinute)).unwrap_or_else(|| "—".into());
-                text(&time, tf(CARD), rf(w_ - 148.0, y, w_ - 85.0, y + 32.0), gray);
-                button(rf(w_ - 80.0, y, w_, y + 32.0), &tr("Apagar"), neutro, txt, H::WidgetRemove, i);
+                text(&time, tf(CARD), rf(zones_right + 4.0, y, w_ - 86.0, y + 32.0), gray);
+                let remove = rf(w_ - 84.0, y, w_, y + 32.0);
+                text(&tr("Apagar"), tf(CARD), remove, txt);
+                hit(H::WidgetRemove, i, remove);
                 y += 46.0;
             }
             if cities.len() < widget_clock::MAX_CITIES {

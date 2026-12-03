@@ -239,6 +239,7 @@
 { L"Finalizar", L"Done" },
 { L"Editar Cidades…", L"Edit Cities…" },
 { L"Cidades do Widget", L"Widget Cities" },
+{ L"Cidade do Widget", L"City" },
 { L"Adicionar Cidade", L"Add City" },
 { L"Nome Personalizado…", L"Custom Name…" },
 { L"Nome de Cidade Inválido.", L"The city name is invalid." },

@@ -230,6 +230,7 @@
 { L"Finalizar", L"Terminé" },
 { L"Editar Cidades…", L"Modifier les villes…" },
 { L"Cidades do Widget", L"Villes du widget" },
+{ L"Cidade do Widget", L"Ville" },
 { L"Adicionar Cidade", L"Ajouter une ville" },
 { L"Nome Personalizado…", L"Nom personnalisé…" },
 { L"Nome de Cidade Inválido.", L"Le nom de la ville est invalide." },
