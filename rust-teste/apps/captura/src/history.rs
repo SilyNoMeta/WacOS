@@ -97,11 +97,15 @@ fn collision_suffix(suffix: &str) -> Option<&str> {
     number(n).then_some(remaining)
 }
 
+fn capture_extension(path: &Path, video: bool) -> bool {
+    let expected = if video { "mp4" } else { "png" };
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(expected))
+}
+
 fn capture_name(path: &Path, video: bool) -> bool {
-    let Some(extension) = path.extension().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    if !extension.eq_ignore_ascii_case(if video { "mp4" } else { "png" }) {
+    if !capture_extension(path, video) {
         return false;
     }
     let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -148,54 +152,6 @@ fn capture_name(path: &Path, video: bool) -> bool {
         })
 }
 
-// Unlike a user-selected general folder, the Windows libraries also contain
-// captures from Snipping Tool, Game Bar and Ledge with different filename formats.
-fn capture_library_name(path: &Path, video: bool) -> bool {
-    let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
-        return false;
-    };
-    if !extension.eq_ignore_ascii_case(if video { "mp4" } else { "png" }) {
-        return false;
-    }
-    let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
-        return false;
-    };
-    let prefixes: &[&str] = if video {
-        &["Recording ", "Enregistrement "]
-    } else {
-        &[
-            "Screenshot ",
-            "Capture ",
-            "Capture d’écran ",
-            "Capture d'écran ",
-            "Screen Shot ",
-        ]
-    };
-    prefixes.iter().any(|prefix| {
-        let Some(rest) = name.strip_prefix(prefix) else {
-            return false;
-        };
-        let numbered = rest.strip_prefix('(').and_then(|n| n.strip_suffix(')'));
-        if numbered.is_some_and(number) {
-            return !video;
-        }
-        [b"0000-00-00 00-00-00".as_slice(), b"0000-00-00 000000"]
-            .into_iter()
-            .any(|mask| {
-                rest.get(..mask.len())
-                    .is_some_and(|stamp| matches_mask(stamp, mask))
-                    && rest
-                        .get(mask.len()..)
-                        .and_then(collision_suffix)
-                        .is_some_and(str::is_empty)
-            })
-    }) || (video
-        && name.rsplit_once(" - ").is_some_and(|(_, stamp)| {
-            // Game Bar uses "<app> - YYYY-MM-DD HH-MM-SS".
-            matches_mask(stamp, b"0000-00-00 00-00-00")
-        }))
-}
-
 fn local_timestamp(ticks: u64) -> String {
     let utc = FILETIME {
         dwLowDateTime: ticks as u32,
@@ -234,7 +190,11 @@ fn collect_captures() -> Vec<Capture> {
     }
     for id in [&FOLDERID_Desktop, &FOLDERID_Documents] {
         let folder = PathBuf::from(known(id, KF_FLAG_DONT_VERIFY));
-        if folder.is_absolute() && !folders.iter().any(|(path, _, _)| path == &folder) {
+        if folder.is_absolute()
+            && !folders
+                .iter()
+                .any(|(path, video, _)| path == &folder && !video)
+        {
             folders.push((folder, false, false));
         }
     }
@@ -277,11 +237,16 @@ fn collect_from(index: Option<&Path>, folders: Vec<(PathBuf, bool, bool)>) -> Ve
             }
         }
     }
-    for (folder, video, library) in folders {
+    for (folder, video, dedicated) in folders {
         if let Ok(files) = fs::read_dir(folder) {
             for file in files.flatten() {
                 let path = file.path();
-                if capture_name(&path, video) || (library && capture_library_name(&path, video)) {
+                let include = if dedicated {
+                    capture_extension(&path, video)
+                } else {
+                    capture_name(&path, video)
+                };
+                if include {
                     add(path, video);
                 }
             }
@@ -902,6 +867,58 @@ unsafe extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_scans_dedicated_folders_for_renamed_captures() {
+        let unique = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("wacos-history-test-{unique}"));
+        let screenshots = root.join("Screenshots");
+        let recordings = root.join("Captures");
+        let documents = root.join("Documents");
+        let png = screenshots.join("Renamed screenshot.PNG");
+        let video = recordings.join("Renamed video.MP4");
+        let legacy = documents.join("Capture d’écran 2026-12-03 à 14.15.16.png");
+        let fixtures = [
+            png.clone(),
+            video.clone(),
+            legacy.clone(),
+            screenshots.join("Other type.mp4"),
+            recordings.join("Other type.png"),
+            documents.join("Renamed screenshot.PNG"),
+            documents.join("Renamed video.MP4"),
+            documents.join("Personal photo.png"),
+        ];
+        fs::create_dir(&root).unwrap();
+        for folder in [&screenshots, &recordings, &documents] {
+            fs::create_dir(folder).unwrap();
+        }
+        for fixture in &fixtures {
+            fs::write(fixture, b"non-empty fixture").unwrap();
+        }
+        let entries = collect_from(
+            None,
+            vec![
+                (screenshots.clone(), false, true),
+                (recordings.clone(), true, true),
+                (documents.clone(), false, false),
+                (documents.clone(), true, false),
+            ],
+        );
+        for fixture in &fixtures {
+            fs::remove_file(fixture).unwrap();
+        }
+        for folder in [&screenshots, &recordings, &documents, &root] {
+            fs::remove_dir(folder).unwrap();
+        }
+        let actual: BTreeMap<_, _> = entries
+            .into_iter()
+            .map(|entry| (entry.path, entry.video))
+            .collect();
+        assert_eq!(
+            actual,
+            BTreeMap::from([(png, false), (video, true), (legacy, false)])
+        );
+    }
 
     #[test]
     fn history_recognizes_capture_names_without_matching_unrelated_media() {
