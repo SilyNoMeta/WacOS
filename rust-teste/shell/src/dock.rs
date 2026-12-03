@@ -3466,6 +3466,10 @@ fn icons_changed_v() {
     d().bmps.clear();
     d().custom_icon.clear();
     if !d().icons.0.is_null() {
+        // apps::refresh calls this before its caller rebuilds the Dock (dock::update): when the same refresh also
+        // made the list shorter, the items still pointed past its end and the paint below panicked (index out of
+        // bounds in paint_v). The items are rebuilt first.
+        build_items();
         paint();
     }
 }

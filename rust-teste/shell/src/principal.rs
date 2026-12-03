@@ -1402,6 +1402,14 @@ fn changed() {
     }
     menubar::update();
 }
+/// apps::refresh() for whoever only needs the list up to date: when the list changed, the Dock is rebuilt too. Without
+/// this the change was swallowed (the next changed() saw nothing new), the Dock kept items that pointed into the old
+/// list, and its next paint could panic (index out of bounds in paint_v)
+pub fn atualiza_apps() {
+    if apps::refresh() {
+        dock::update();
+    }
+}
 /// Aparência "Automático": claro das 7h às 19h, escuro no resto do dia
 fn auto_appearance() {
     if shell::setting("aparencia_auto", "0") != "1" {
@@ -1797,7 +1805,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                 changed();
                 if w_.0 as u32 & 0x7FFF == HSHELL_REDRAW && w_.0 & 0x8000 != 0 {
                     // HSHELL_FLASH: app pedindo atenção
-                    apps::refresh();
+                    atualiza_apps();
                     // issue #361: o pulo segue "Pular quando chega uma notificação" (pulo_notificacao) e vale uma vez por
                     // pedido. O app que pisca repete o HSHELL_FLASH até ir para a frente; cada um recomeçava o pulo, e
                     // enquanto pula a faixa inteira do Dock fica com o mouse
@@ -1914,7 +1922,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         WM_APP_EXPOSE => {
             let fg = GetForegroundWindow();
             let root = if fg.0.is_null() { HWND::default() } else { GetAncestor(fg, GA_ROOTOWNER) };
-            apps::refresh();
+            atualiza_apps();
             let a = if !root.0.is_null() && !apps::is_shell_window(root) { apps::of_window(root) } else { None };
             match a {
                 Some(a) => {
@@ -1940,7 +1948,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                 let _ = PostMessageW(root, WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
                 return LRESULT(0);
             }
-            apps::refresh();
+            atualiza_apps();
             let a = apps::of_window(GetAncestor(root, GA_ROOTOWNER)).or_else(|| apps::of_window(root));
             let Some(a) = a else {
                 log!("atalho Win+{}: janela da frente sem app no Dock", w_.0 as u8 as char);
