@@ -3160,17 +3160,16 @@ fn stack_menu(i: usize, manage: bool) {
         let select = MEMBER_START + n as i32 * MEMBER_ACTIONS;
         if manage {
             let mut item = mi(&name, 0);
+            if !a.finder && !a.wins.is_empty() {
+                item.sub.push(mi(&tr("Encerrar"), select + QUIT));
+                item.sub.push(MItem::sep());
+                if id == &stack.front {
+                    front_quit = Some(mi(&format!("{}{name}", tr("Encerrar ")), select + QUIT));
+                }
+            }
             item.sub.push(mi(&tr("Trazer para a Frente"), select + FRONT).disabled(id == &stack.front));
             item.sub.push(mi(&tr("Remover da Pilha"), select + REMOVE));
             item.sub.push(mi(&tr("Mostrar no Finder"), select + REVEAL));
-            if !a.finder && !a.wins.is_empty() {
-                if id == &stack.front {
-                    front_quit = Some(mi(&format!("{}{name}", tr("Encerrar ")), select + QUIT));
-                } else {
-                    item.sub.push(MItem::sep());
-                    item.sub.push(mi(&tr("Encerrar"), select + QUIT));
-                }
-            }
             menu.push(item);
         } else {
             menu.push(mi(&name, select));
