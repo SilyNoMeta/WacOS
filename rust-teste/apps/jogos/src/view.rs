@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::path::Path;
 
-const BAR: f32 = 42.0;
-const SIDE: f32 = 172.0;
+const BAR: f32 = 48.0;
+const NAV_BOTTOM: f32 = 59.0;
 const INSET: f32 = 22.0;
 const GAP: f32 = 18.0;
 const SPLIT: f32 = 1020.0;
@@ -22,6 +22,7 @@ pub struct Resources {
     section: IDWriteTextFormat,
     title: IDWriteTextFormat,
     detail: IDWriteTextFormat,
+    hero_title: IDWriteTextFormat,
     center: IDWriteTextFormat,
     wrap: IDWriteTextFormat,
 }
@@ -60,6 +61,7 @@ impl Resources {
             section: single(26.0, DWRITE_FONT_WEIGHT_BOLD, left),
             title: single(17.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, left),
             detail: single(30.0, DWRITE_FONT_WEIGHT_BOLD, left),
+            hero_title: single(42.0, DWRITE_FONT_WEIGHT_BOLD, left),
             center: single(14.0, semibold, center),
             wrap,
         }
@@ -84,9 +86,7 @@ impl Resources {
 pub struct Palette {
     dark: bool,
     back: Cor,
-    title: Cor,
-    side: Cor,
-    side_selected: Cor,
+    hover: Cor,
     card: Cor,
     text: Cor,
     dim: Cor,
@@ -113,9 +113,7 @@ impl Palette {
         Self {
             dark,
             back: c(0x1e1f26, 0xf6f6f9),
-            title: c(0x292a34, 0xefeff4),
-            side: c(0x141a2e, 0xe9ebf5),
-            side_selected: c(0x314579, 0xd1e1ff),
+            hover: c(0x314579, 0xd1e1ff),
             card: c(0x2a2d37, 0xf0f0f5),
             text: c(0xf7f8ff, 0x141824),
             dim: c(0xc5c8d6, 0x4f566b),
@@ -264,11 +262,10 @@ enum Icon {
     Controller,
     Library,
     Star,
-    Stack,
     Folder,
-    Gear,
     More,
     Back,
+    Next,
     Play,
     Close,
     Refresh,
@@ -353,17 +350,6 @@ fn icon(kind: Icon, at: Ponto, c: Cor, scale: f32) {
                 (0.0, -8.0),
             ]);
         }
-        Icon::Stack => {
-            path(&[
-                (0.0, -7.5),
-                (7.5, -3.3),
-                (0.0, 0.8),
-                (-7.5, -3.3),
-                (0.0, -7.5),
-            ]);
-            path(&[(-7.5, 0.3), (0.0, 4.4), (7.5, 0.3)]);
-            path(&[(-7.5, 4.0), (0.0, 8.0), (7.5, 4.0)]);
-        }
         Icon::Folder => {
             path(&[
                 (-8.0, 5.5),
@@ -375,23 +361,13 @@ fn icon(kind: Icon, at: Ponto, c: Cor, scale: f32) {
                 (-8.0, 5.5),
             ]);
         }
-        Icon::Gear => {
-            circle(at, 5.2 * scale, c, false, st);
-            circle(at, 2.0 * scale, c, false, st);
-            for k in 0..8 {
-                let angle = k as f32 * std::f32::consts::FRAC_PI_4;
-                path(&[
-                    (angle.cos() * 5.5, angle.sin() * 5.5),
-                    (angle.cos() * 7.7, angle.sin() * 7.7),
-                ]);
-            }
-        }
         Icon::More => {
             for x in [-4.0, 0.0, 4.0] {
                 circle(pt(at.x + x * scale, at.y), scale, c, true, 0.0);
             }
         }
         Icon::Back => path(&[(3.0, -5.0), (-2.6, 0.0), (3.0, 5.0)]),
+        Icon::Next => path(&[(-3.0, -5.0), (2.6, 0.0), (-3.0, 5.0)]),
         Icon::Play => path(&[(-4.0, -5.3), (5.0, 0.0), (-4.0, 5.3), (-4.0, -5.3)]),
         Icon::Close => {
             path(&[(-4.0, -4.0), (4.0, 4.0)]);
@@ -429,7 +405,7 @@ fn button(
             rgb(0x086ef1)
         }
     } else if hot {
-        p.side_selected
+        p.hover
     } else {
         p.field
     };
@@ -458,7 +434,7 @@ fn button(
     point(r, action, p);
 }
 
-fn traffic(p: Palette) {
+fn traffic() {
     if app2d::modo_foto() {
         let colors = semaforo::pick(
             [rgb(0xff5d57), rgb(0xffbd2e), rgb(0x28c840)],
@@ -468,95 +444,116 @@ fn traffic(p: Palette) {
             circle(pt(23.0 + 21.0 * i as f32, BAR / 2.0), 5.7, c, true, 0.0);
         }
     }
-    let _ = p;
 }
 
-fn header(w: f32, p: Palette) {
-    let r = rf(0.0, 0.0, w, BAR);
-    fill(r, p.title, 0.0);
-    line(
-        pt(r.left, r.bottom - 0.5),
-        pt(r.right, r.bottom - 0.5),
-        p.rule,
-        1.0,
+fn navigation_layout(w: f32) -> (RectF, f32, RectF) {
+    let nav_w = (w - 188.0).clamp(270.0, 420.0);
+    let nav = rf((w - nav_w) / 2.0, 8.0, (w + nav_w) / 2.0, BAR);
+    let tab_w = if nav_w < 355.0 { 103.0 } else { 117.0 };
+    let search = rf(
+        nav.left + 8.0 + 2.0 * tab_w,
+        nav.top + 4.0,
+        nav.right - 4.0,
+        nav.bottom - 4.0,
     );
-    center(
-        &title(),
-        rf(w / 2.0 - 65.0, 0.0, w / 2.0 + 65.0, BAR),
-        p.text,
-    );
-    traffic(p);
-    let encore = state()
-        .encore
-        .as_ref()
-        .is_some_and(|available| available.rtx);
-    if encore {
-        let r = rf(w - 43.0, 6.0, w - 12.0, BAR - 6.0);
-        app2d::bar_button(r);
-        button(r, "", Some(Icon::Gear), Action::Settings, false, p);
-    }
+    (nav, tab_w, search)
 }
 
-fn sidebar(h: f32, p: Palette) {
-    let r = rf(0.0, BAR, SIDE, h);
-    fill(r, p.side, 0.0);
-    gradient(
-        r,
-        opacity(p.side_selected, if p.dark { 0.15 } else { 0.25 }),
-        opacity(p.side, 0.0),
+pub(super) fn search_bounds(w: f32) -> RectF {
+    navigation_layout(w).2
+}
+
+fn navigation(w: f32, over_art: bool, p: Palette) {
+    let (nav, tab_w, search) = navigation_layout(w);
+    let dark_glass = over_art || p.dark;
+    let glass = if dark_glass {
+        rgb(0x20232b)
+    } else {
+        rgb(0xffffff)
+    };
+    let fg = if dark_glass { rgb(0xffffff) } else { p.text };
+    let muted = if dark_glass { rgb(0xd7dbe6) } else { p.dim };
+    fill(
+        rf(
+            nav.left - 2.0,
+            nav.top + 2.0,
+            nav.right + 2.0,
+            nav.bottom + 5.0,
+        ),
+        opacity(rgb(0x000000), if dark_glass { 0.22 } else { 0.08 }),
+        23.0,
     );
-    line(pt(SIDE - 0.5, BAR), pt(SIDE - 0.5, h), p.rule, 1.0);
-    icon(Icon::Controller, pt(35.0, 84.0), p.text, 1.45);
-    text(
-        &title(),
-        &state().view.title,
-        rf(57.0, 65.0, 166.0, 103.0),
-        p.text,
-    );
-    for (i, (page, icon_kind, value)) in [
+    fill(nav, opacity(glass, 0.83), 20.0);
+    stroke_rect(nav, opacity(fg, 0.18), 20.0, 1.0);
+    app2d::bar_button(nav);
+
+    for (index, (page, symbol, name)) in [
+        (Page::Home, Icon::Controller, t("Início", "Home", "Accueil")),
         (
             Page::Library,
             Icon::Library,
             t("Biblioteca", "Library", "Bibliothèque"),
         ),
-        (
-            Page::Favorites,
-            Icon::Star,
-            t("Favoritos", "Favorites", "Favoris"),
-        ),
-        (
-            Page::Sources,
-            Icon::Stack,
-            t("Fontes", "Sources", "Sources"),
-        ),
     ]
     .into_iter()
     .enumerate()
     {
-        let y = 124.0 + i as f32 * 39.0;
-        let r = rf(8.0, y, SIDE - 8.0, y + 34.0);
+        let left = nav.left + 4.0 + index as f32 * tab_w;
+        let tab = rf(left, nav.top + 4.0, left + tab_w, nav.bottom - 4.0);
         let action = Action::Page(page);
-        let active = state().page == page;
+        let active = (state().page == Page::Home) == (page == Page::Home);
         if active || hovered(&action) {
-            fill(
-                r,
-                if active {
-                    p.side_selected
-                } else {
-                    opacity(p.side_selected, 0.62)
-                },
-                8.0,
-            );
+            fill(tab, opacity(fg, if active { 0.16 } else { 0.08 }), 16.0);
         }
         icon(
-            icon_kind,
-            pt(28.0, y + 17.0),
-            if active && !p.dark { p.accent } else { p.dim },
-            1.0,
+            symbol,
+            pt(left + 15.0, (tab.top + tab.bottom) / 2.0),
+            fg,
+            0.83,
         );
-        body(&value, rf(49.0, y, SIDE - 13.0, y + 34.0), p.text);
-        point(r, action, p);
+        label(
+            &name,
+            rf(left + 28.0, tab.top, tab.right - 4.0, tab.bottom),
+            fg,
+        );
+        point(tab, action, p);
     }
+    let search_open = !app2d::s().field.h.is_invalid();
+    fill(
+        search,
+        if search_open {
+            p.field
+        } else {
+            opacity(fg, 0.09)
+        },
+        16.0,
+    );
+    icon(
+        Icon::Search,
+        pt(search.left + 16.0, (search.top + search.bottom) / 2.0),
+        if search_open { p.dim } else { muted },
+        0.83,
+    );
+    if !search_open {
+        let query = state().search.clone();
+        let value = if query.is_empty() {
+            t("Buscar", "Search", "Rechercher")
+        } else {
+            query
+        };
+        body(
+            &value,
+            rf(
+                search.left + 30.0,
+                search.top,
+                search.right - 7.0,
+                search.bottom,
+            ),
+            muted,
+        );
+    }
+    point(search, Action::Search, p);
+    traffic();
 }
 
 fn split_at(w: f32) -> Option<f32> {
@@ -564,55 +561,62 @@ fn split_at(w: f32) -> Option<f32> {
 }
 
 pub fn detail_at(x: f32) -> bool {
-    if let Some(split) = split_at(app2d::size().width) {
-        x >= split
-    } else {
-        state().details && x >= SIDE
+    if !state().details || state().page == Page::Sources {
+        return false;
     }
+    state().page == Page::Home || split_at(app2d::size().width).is_none_or(|split| x >= split)
 }
 
-fn search_toolbar(r: RectF, p: Palette) -> f32 {
-    let compact = width(r) < 585.0;
-    let title = match state().page {
-        Page::Library => t("Biblioteca", "Library", "Bibliothèque"),
+fn library_toolbar(r: RectF, p: Palette) -> f32 {
+    let page = state().page;
+    let title = match page {
         Page::Favorites => t("Favoritos", "Favorites", "Favoris"),
         Page::Sources => t("Fontes", "Sources", "Sources"),
+        _ => t("Biblioteca", "Library", "Bibliothèque"),
     };
-    let top = r.top + 17.0;
-    let title_right = if compact {
-        r.right - 80.0
-    } else {
-        r.left + 208.0
-    };
+    let top = r.top + 15.0;
+    let right = r.right - INSET;
     text(
         &title,
         &state().view.section,
-        rf(r.left + INSET, top - 4.0, title_right, top + 39.0),
+        rf(r.left + INSET, top - 4.0, right - 372.0, top + 39.0),
         p.text,
     );
-    let controls_top = if compact { top + 45.0 } else { top + 2.0 };
-    let plus_y = if compact && state().page == Page::Sources {
-        top + 2.0
-    } else {
-        controls_top
-    };
-    let plus = rf(
-        r.right - INSET - 35.0,
-        plus_y,
-        r.right - INSET,
-        plus_y + 34.0,
-    );
+    let plus = rf(right - 35.0, top, right, top + 34.0);
     button(plus, "", Some(Icon::Plus), Action::AddFolder, false, p);
-    if state().page == Page::Sources {
+    if page == Page::Sources {
         let refresh = rf(plus.left - 44.0, plus.top, plus.left - 8.0, plus.bottom);
         button(refresh, "", Some(Icon::Refresh), Action::Refresh, false, p);
         return plus.bottom + 18.0;
     }
+    let sources = rf(plus.left - 94.0, top, plus.left - 8.0, plus.bottom);
+    button(
+        sources,
+        &t("Fontes", "Sources", "Sources"),
+        None,
+        Action::Page(Page::Sources),
+        false,
+        p,
+    );
+    let favorites = rf(sources.left - 101.0, top, sources.left - 8.0, plus.bottom);
+    let (other, favorite_label) = if page == Page::Favorites {
+        (Page::Library, t("Todos", "All games", "Tous les jeux"))
+    } else {
+        (Page::Favorites, t("Favoritos", "Favorites", "Favoris"))
+    };
+    button(
+        favorites,
+        &favorite_label,
+        None,
+        Action::Page(other),
+        false,
+        p,
+    );
     let source = rf(
-        plus.left - 130.0,
-        controls_top,
-        plus.left - 9.0,
-        controls_top + 34.0,
+        favorites.left - 130.0,
+        top,
+        favorites.left - 8.0,
+        plus.bottom,
     );
     let value = state()
         .filter
@@ -636,44 +640,7 @@ fn search_toolbar(r: RectF, p: Palette) -> f32 {
         p.dim,
         1.3,
     );
-    let search = rf(
-        if compact {
-            r.left + INSET
-        } else {
-            (source.left - 225.0).max(title_right)
-        },
-        controls_top,
-        source.left - 8.0,
-        controls_top + 34.0,
-    );
-    fill(search, p.field, 8.0);
-    stroke_rect(search, p.outline, 8.0, 0.8);
-    icon(
-        Icon::Search,
-        pt(search.left + 17.0, search.top + 17.0),
-        p.weak,
-        0.9,
-    );
-    if app2d::s().field.h.is_invalid() {
-        let query = state().search.clone();
-        let (value, color) = if query.is_empty() {
-            (t("Buscar", "Search", "Rechercher"), p.weak)
-        } else {
-            (query, p.text)
-        };
-        body(
-            &value,
-            rf(
-                search.left + 34.0,
-                search.top,
-                search.right - 7.0,
-                search.bottom,
-            ),
-            color,
-        );
-    }
-    point(search, Action::Search, p);
-    controls_top + 51.0
+    top + 52.0
 }
 
 fn placeholder(r: RectF, game: &Game, p: Palette) {
@@ -711,29 +678,244 @@ fn placeholder(r: RectF, game: &Game, p: Palette) {
     );
 }
 
-fn installation(game: &Game) -> Option<encore::InstallKind> {
-    let a = state();
-    a.prefs
-        .encore_enabled
-        .then(|| a.installed.get(&game.id).copied())
-        .flatten()
-}
+fn home(w: f32, h: f32, p: Palette) -> bool {
+    let history = recent_games();
+    let featured = history.first().cloned().or_else(|| {
+        state()
+            .games
+            .iter()
+            .rev()
+            .max_by_key(|game| {
+                (
+                    !matches!(game.launch, library::Launch::Unavailable),
+                    game.hero.is_some(),
+                    game.art.is_some(),
+                )
+            })
+            .cloned()
+    });
+    let row = if history.is_empty() {
+        state().games.clone()
+    } else {
+        history.clone()
+    };
+    let hero_h = if featured.is_some() {
+        (h * 0.58).clamp(236.0, 495.0)
+    } else {
+        210.0
+    };
+    let tile = (w / 8.0).clamp(76.0, 110.0);
+    let tile_gap = 15.0;
+    let visible_count = (((w - 2.0 * INSET + tile_gap) / (tile + tile_gap)) as usize).max(1);
+    let max_offset = row.len().saturating_sub(visible_count);
+    let offset = state().recent_offset.min(max_offset);
+    state().recent_offset = offset;
+    let content_h = hero_h + if row.is_empty() { 106.0 } else { tile + 104.0 };
+    let scroll = state().scroll.min((content_h - h).max(0.0));
+    state().scroll = scroll;
+    let hero = rf(0.0, -scroll, w, hero_h - scroll);
+    let mut over_art = false;
 
-fn encore_chip(r: RectF, label: &str, p: Palette) {
-    let bg = if p.dark { rgb(0x183827) } else { rgb(0xd5f3df) };
-    let text_color = if p.dark { rgb(0xa3efb2) } else { rgb(0x126334) };
-    fill(r, bg, 6.0);
-    small(
-        label,
-        rf(r.left + 8.0, r.top, r.right - 6.0, r.bottom),
-        text_color,
+    if let Some(game) = featured {
+        request_art(&game);
+        let bitmap = game
+            .hero
+            .as_ref()
+            .and_then(|path| state().view.image(path))
+            .or_else(|| game.art.as_ref().and_then(|path| state().view.image(path)));
+        over_art = bitmap.is_some();
+        let fg = if over_art { rgb(0xffffff) } else { p.text };
+        if let Some(bitmap) = bitmap {
+            picture(&bitmap, hero, 0.0, false);
+            gradient(
+                rf(hero.left, hero.top, hero.right, hero.top + 122.0),
+                opacity(rgb(0x000000), 0.55),
+                opacity(rgb(0x000000), 0.0),
+            );
+            gradient(
+                rf(hero.left, hero.top + hero_h * 0.28, hero.right, hero.bottom),
+                opacity(rgb(0x0b0d13), 0.0),
+                opacity(rgb(0x0b0d13), 0.97),
+            );
+        } else {
+            gradient(hero, p.card, p.back);
+        }
+        let x = INSET + 4.0;
+        text(
+            &game.name,
+            &state().view.hero_title,
+            rf(x, hero.bottom - 128.0, w - x, hero.bottom - 68.0),
+            fg,
+        );
+        let resume = rf(x, hero.bottom - 61.0, x + 153.0, hero.bottom - 23.0);
+        if app2d::modo_foto() || !matches!(game.launch, library::Launch::Unavailable) {
+            let value = if history.is_empty() {
+                t("Jogar", "Play", "Jouer")
+            } else {
+                t("Retomar", "Resume", "Reprendre")
+            };
+            button(
+                resume,
+                &value,
+                Some(Icon::Play),
+                Action::Resume(game.id),
+                true,
+                p,
+            );
+        } else {
+            button(
+                resume,
+                &t("Ver biblioteca", "View library", "Voir la bibliothèque"),
+                None,
+                Action::Page(Page::Library),
+                false,
+                p,
+            );
+        }
+    } else {
+        let status = if state().busy {
+            t(
+                "Buscando jogos instalados…",
+                "Looking for installed games…",
+                "Recherche des jeux installés…",
+            )
+        } else {
+            t(
+                "Nenhum jogo instalado encontrado",
+                "No installed games found",
+                "Aucun jeu installé détecté",
+            )
+        };
+        text(
+            &status,
+            &state().view.section,
+            rf(INSET, hero.bottom - 120.0, w - INSET, hero.bottom - 74.0),
+            p.text,
+        );
+        if !state().busy {
+            button(
+                rf(INSET, hero.bottom - 65.0, INSET + 172.0, hero.bottom - 28.0),
+                &t("Adicionar pasta", "Add folder", "Ajouter un dossier"),
+                Some(Icon::Folder),
+                Action::AddFirstFolder,
+                false,
+                p,
+            );
+        }
+    }
+
+    let x = INSET + 4.0;
+    let right = w - x;
+    let y = hero.bottom + 14.0;
+    let heading = if history.is_empty() && !row.is_empty() {
+        t(
+            "Na sua biblioteca",
+            "In Your Library",
+            "Dans votre bibliothèque",
+        )
+    } else {
+        t("Continuar jogando", "Continue Playing", "Continuer à jouer")
+    };
+    text(
+        &heading,
+        &state().view.section,
+        rf(x, y, right - 77.0, y + 39.0),
+        p.text,
     );
+    if row.is_empty() {
+        let message = t(
+            "Nenhum jogo iniciado ainda.",
+            "No games played yet.",
+            "Aucun jeu lancé pour le moment.",
+        );
+        body(&message, rf(x, y + 41.0, right, y + 70.0), p.dim);
+    }
+    if offset > 0 {
+        button(
+            rf(right - 73.0, y + 5.0, right - 41.0, y + 37.0),
+            "",
+            Some(Icon::Back),
+            Action::RecentPrevious,
+            false,
+            p,
+        );
+    }
+    if offset < max_offset {
+        button(
+            rf(right - 32.0, y + 5.0, right, y + 37.0),
+            "",
+            Some(Icon::Next),
+            Action::RecentNext,
+            false,
+            p,
+        );
+    }
+    let top = y + 48.0;
+    for (index, game) in row.iter().skip(offset).take(visible_count).enumerate() {
+        let left = x + index as f32 * (tile + tile_gap);
+        let art = rf(left, top, left + tile, top + tile);
+        let bounds = rf(left, top, art.right, art.bottom + 25.0);
+        request_art(game);
+        fill(art, p.card, 21.0);
+        let cover = game.art.as_ref().and_then(|path| state().view.image(path));
+        let has_cover = cover.is_some();
+        if let Some(bitmap) = cover {
+            picture(&bitmap, art, 21.0, false);
+        } else if let Some(bitmap) = game
+            .executable
+            .as_ref()
+            .and_then(|path| app2d::icon_bitmap(&path.to_string_lossy(), true))
+        {
+            picture(&bitmap, inset(art, tile * 0.21), 9.0, true);
+        } else {
+            icon(
+                Icon::Controller,
+                pt(left + tile / 2.0, top + tile / 2.0),
+                p.weak,
+                2.2,
+            );
+        }
+        let action = Action::Select(game.id.clone());
+        stroke_rect(
+            art,
+            if hovered(&action) {
+                p.accent
+            } else {
+                opacity(p.weak, 0.23)
+            },
+            21.0,
+            if hovered(&action) { 2.0 } else { 1.0 },
+        );
+        if !has_cover || hovered(&action) || state().focused.as_ref() == Some(&action) {
+            center(
+                &game.name,
+                rf(left, art.bottom + 3.0, art.right, bounds.bottom),
+                p.text,
+            );
+        }
+        if top < h && bounds.bottom > 0.0 {
+            point(
+                rf(left, top.max(0.0), art.right, bounds.bottom.min(h)),
+                action,
+                p,
+            );
+        }
+    }
+    scrollbar(
+        rf(0.0, 0.0, w, h),
+        NAV_BOTTOM,
+        (content_h - h).max(0.0),
+        scroll,
+        p,
+    );
+    over_art
 }
 
 fn gallery(r: RectF, top: f32, p: Palette) {
     let all = visible();
     let a = state();
     let free = (width(r) - 2.0 * INSET).min(752.0);
+    let left = r.left + (width(r) - free) / 2.0;
     let cols = if free >= 558.0 {
         3
     } else if free >= 311.0 {
@@ -756,7 +938,7 @@ fn gallery(r: RectF, top: f32, p: Palette) {
         if y >= r.bottom || y + step <= clip.top {
             continue;
         }
-        let x = r.left + INSET + (index % cols) as f32 * (card_w + GAP);
+        let x = left + (index % cols) as f32 * (card_w + GAP);
         let art = rf(x, y, x + card_w, y + cover_h);
         let selected = Some(&game.id) == highlight.as_ref();
         request_art(game);
@@ -795,13 +977,6 @@ fn gallery(r: RectF, top: f32, p: Palette) {
             rf(x + 2.0, y + 23.0, art.right - 3.0, y + 40.0),
             p.weak,
         );
-        if state().prefs.encore_chips && installation(game).is_some() {
-            encore_chip(
-                rf(art.right - 99.0, y + 23.0, art.right - 3.0, y + 41.0),
-                "RTX Encore",
-                p,
-            );
-        }
         let menu = rf(art.right - 28.0, y + 5.0, art.right, y + 24.0);
         if menu.top >= clip.top && menu.bottom < clip.bottom {
             button(
@@ -1002,14 +1177,7 @@ fn details(r: RectF, game: &Game, split: bool, p: Palette) {
             ((value.chars().count() as f32 / span).ceil() * 20.0 + 10.0).clamp(43.0, 150.0)
         })
         .unwrap_or(0.0);
-    let capabilities = state()
-        .encore
-        .as_ref()
-        .map(|engine| (engine.rtx, engine.cli.is_some(), engine.gui.is_some()));
-    let has_cli = capabilities.is_some_and(|(rtx, cli, _)| rtx && cli);
-    let engine_action = state().prefs.encore_enabled
-        && capabilities.is_some_and(|(rtx, cli, gui)| rtx && (cli || gui));
-    let content = hero_h + 251.0 + desc_height + if engine_action { 77.0 } else { 0.0 };
+    let content = hero_h + 251.0 + desc_height;
     let max_scroll = (top + content - r.bottom).max(0.0);
     state().detail_scroll = state().detail_scroll.min(max_scroll);
     let scroll = state().detail_scroll;
@@ -1168,205 +1336,8 @@ fn details(r: RectF, game: &Game, split: bool, p: Palette) {
             p,
         );
     }
-    if let Some(kind) = installation(game) {
-        let (label, chip_width) = match kind {
-            encore::InstallKind::Hub => (
-                t(
-                    "RTX Encore instalado",
-                    "RTX Encore installed",
-                    "RTX Encore installé",
-                ),
-                152.0,
-            ),
-            encore::InstallKind::Manual => (
-                t(
-                    "RTX Encore instalado manualmente",
-                    "RTX Encore installed manually",
-                    "RTX Encore installé manuellement",
-                ),
-                219.0,
-            ),
-        };
-        encore_chip(
-            rf(
-                card_x,
-                card.bottom + 13.0,
-                (card_x + chip_width).min(card_right),
-                card.bottom + 35.0,
-            ),
-            &label,
-            p,
-        );
-    } else if engine_action {
-        let busy = state().encore_busy;
-        let button_y = card.bottom + 13.0;
-        let bounds = rf(card_x, button_y, card_right, button_y + 32.0);
-        let action = if busy {
-            t(
-                "Aguardando RTX Encore…",
-                "Waiting for RTX Encore…",
-                "Attente du Hub RTX Encore…",
-            )
-        } else if has_cli {
-            t(
-                "Preparar com RTX Encore…",
-                "Prepare with RTX Encore…",
-                "Préparer avec RTX Encore…",
-            )
-        } else {
-            t("Abrir o Hub…", "Open the Hub…", "Ouvrir le Hub…")
-        };
-        if bounds.top >= top && bounds.bottom <= r.bottom {
-            button(bounds, &action, None, Action::PrepareEncore, false, p);
-        }
-        if !has_cli {
-            let instruction = t(
-                "Selecione no Hub",
-                "In the Hub, select",
-                "Dans le Hub, sélectionnez",
-            );
-            small(
-                &format!("{instruction} « {} ».", game.name),
-                rf(
-                    card_x,
-                    bounds.bottom + 1.0,
-                    card_right,
-                    bounds.bottom + 24.0,
-                ),
-                p.dim,
-            );
-        }
-    }
     app2d::pop_clip();
     scrollbar(r, top, max_scroll, scroll, p);
-}
-
-fn settings(w: f32, h: f32, p: Palette) {
-    state().points.clear();
-    fill(rf(0.0, 0.0, w, h), col(0.02, 0.03, 0.05, 0.43), 0.0);
-    let (x, y) = ((w - 446.0) / 2.0, (h - 264.0) / 2.0);
-    let sheet = rf(x, y, x + 446.0, y + 264.0);
-    fill(inset(sheet, -5.0), col(0.0, 0.0, 0.0, 0.13), 17.0);
-    fill(sheet, p.back, 13.0);
-    stroke_rect(sheet, p.outline, 13.0, 1.0);
-    center(
-        &t("Ajustes de Jogos", "Games Settings", "Réglages de Jeux"),
-        rf(x + 45.0, y, sheet.right - 45.0, y + 47.0),
-        p.text,
-    );
-    button(
-        rf(sheet.right - 39.0, y + 8.0, sheet.right - 10.0, y + 37.0),
-        "",
-        Some(Icon::Close),
-        Action::CloseOverlay,
-        false,
-        p,
-    );
-    line(
-        pt(x + 1.0, y + 47.0),
-        pt(sheet.right - 1.0, y + 47.0),
-        p.rule,
-        1.0,
-    );
-    let rows = rf(x + 15.0, y + 61.0, sheet.right - 15.0, y + 187.0);
-    fill(rows, p.card, 10.0);
-    stroke_rect(rows, p.outline, 10.0, 0.8);
-    line(
-        pt(rows.left + 1.0, y + 126.0),
-        pt(rows.right - 1.0, y + 126.0),
-        p.rule,
-        1.0,
-    );
-    label(
-        &t(
-            "Integração RTX Encore",
-            "RTX Encore integration",
-            "Intégration RTX Encore",
-        ),
-        rf(x + 29.0, y + 69.0, sheet.right - 86.0, y + 97.0),
-        p.text,
-    );
-    small(
-        &t(
-            "GPU NVIDIA RTX detectada",
-            "NVIDIA RTX GPU detected",
-            "GPU NVIDIA RTX détecté",
-        ),
-        rf(x + 29.0, y + 96.0, sheet.right - 86.0, y + 116.0),
-        p.dim,
-    );
-    label(
-        &t(
-            "Mostrar selos na biblioteca",
-            "Show badges in the library",
-            "Afficher les puces dans la bibliothèque",
-        ),
-        rf(x + 29.0, y + 127.0, sheet.right - 74.0, y + 184.0),
-        p.text,
-    );
-    for (i, (enabled, action)) in [
-        (state().prefs.encore_enabled, Action::ToggleEncore),
-        (state().prefs.encore_chips, Action::ToggleChips),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let row_y = y + 80.0 + i as f32 * 64.0;
-        let slider = rf(sheet.right - 67.0, row_y, sheet.right - 25.0, row_y + 23.0);
-        fill(
-            slider,
-            if enabled { rgb(0x0874f7) } else { p.outline },
-            12.0,
-        );
-        circle(
-            pt(
-                if enabled {
-                    slider.right - 11.5
-                } else {
-                    slider.left + 11.5
-                },
-                row_y + 11.5,
-            ),
-            9.0,
-            rgb(0xffffff),
-            true,
-            0.0,
-        );
-        point(
-            rf(rows.left, row_y - 15.0, rows.right, row_y + 35.0),
-            action,
-            p,
-        );
-    }
-    let hub = state()
-        .encore
-        .as_ref()
-        .is_some_and(|engine| engine.gui.is_some());
-    let action = if hub {
-        t(
-            "Abrir RTX Encore Hub",
-            "Open RTX Encore Hub",
-            "Ouvrir RTX Encore Hub",
-        )
-    } else {
-        t("Obter o Hub…", "Get the Hub…", "Obtenir le Hub…")
-    };
-    button(
-        rf(x + 16.0, y + 208.0, x + 224.0, y + 244.0),
-        &action,
-        None,
-        Action::OpenEncore,
-        false,
-        p,
-    );
-    button(
-        rf(x + 234.0, y + 208.0, sheet.right - 16.0, y + 244.0),
-        &t("Localizar o Hub…", "Locate the Hub…", "Localiser le Hub…"),
-        None,
-        Action::ChooseEncore,
-        false,
-        p,
-    );
 }
 
 pub fn paint() {
@@ -1378,31 +1349,30 @@ pub fn paint() {
     state().points.clear();
     let size = app2d::size();
     let (w, h) = (size.width, size.height);
-    sidebar(h, p);
-    let split = if state().page == Page::Sources {
-        None
+    let current = selected().filter(|_| state().details);
+    let page = state().page;
+    let mut over_art = false;
+    if page == Page::Home && current.is_none() {
+        over_art = home(w, h, p);
     } else {
-        split_at(w)
-    };
-    let right = split.unwrap_or(w);
-    let gallery_rect = rf(SIDE, BAR, right, h);
-    let current = selected();
-    if split.is_none() && state().details && state().page != Page::Sources && current.is_some() {
-        details(gallery_rect, &current.unwrap(), false, p);
-    } else {
-        let top = search_toolbar(gallery_rect, p);
-        if state().page == Page::Sources {
-            sources(gallery_rect, top, p);
+        let split = current
+            .as_ref()
+            .and_then(|_| (page != Page::Home).then(|| split_at(w)).flatten());
+        let content = rf(0.0, NAV_BOTTOM, split.unwrap_or(w), h);
+        if let (None, Some(game)) = (split, current.as_ref()) {
+            details(content, game, false, p);
         } else {
-            gallery(gallery_rect, top, p);
-        }
-        if let (Some(split), Some(game)) = (split, current.as_ref()) {
-            details(rf(split, BAR, w, h), game, true, p);
+            let top = library_toolbar(content, p);
+            if page == Page::Sources {
+                sources(content, top, p);
+            } else {
+                gallery(content, top, p);
+            }
+            if let (Some(split), Some(game)) = (split, current.as_ref()) {
+                details(rf(split, NAV_BOTTOM, w, h), game, true, p);
+            }
         }
     }
-    header(w, p);
-    if state().settings {
-        settings(w, h, p);
-    }
+    navigation(w, over_art, p);
     app2d::end_paint();
 }
