@@ -1330,6 +1330,47 @@ fn fit_logo_on_tile(img: ui::Img, dark: bool, radius: f32) -> ui::Img {
     ui::Img { w: side, h: side, px: jail(side, side, &px, dark, radius) }
 }
 
+/// Dá respiro a um desenho grande dentro de uma placa própria de fundo liso.
+/// A borda do original fornece a cor, sem precisar adivinhar o fundo de fotos.
+fn inset_custom_tile_art(img: &mut ui::Img) {
+    let side = img.w as usize;
+    if img.w != img.h || side < 32 || img.px.len() != side * side * 4 {
+        return;
+    }
+    let background = [img.px[0], img.px[1], img.px[2], 255];
+    let edge = (side * 3 / 100).max(1);
+    let (mut left, mut top, mut right, mut bottom) = (side, side, 0, 0);
+    for (y, row) in img.px.chunks_exact(side * 4).enumerate() {
+        for (x, pixel) in row.chunks_exact(4).enumerate() {
+            let at_edge = x < edge || y < edge || x >= side - edge || y >= side - edge;
+            if pixel[3] != 255 || (at_edge && pixel != background) {
+                return;
+            }
+            if pixel[..3].iter().zip(background).any(|(channel, bg)| channel.abs_diff(bg) > 12) {
+                left = left.min(x);
+                top = top.min(y);
+                right = right.max(x + 1);
+                bottom = bottom.max(y + 1);
+            }
+        }
+    }
+    let span = right.saturating_sub(left).max(bottom.saturating_sub(top));
+    if span * 5 <= side * 4 {
+        return;
+    }
+    let inner = (side * 88 + 50) / 100;
+    let mut art = ui::Img { w: img.w, h: img.h, px: img.px.clone() };
+    ui::downscale(&mut art, inner as u32);
+    for pixel in img.px.chunks_exact_mut(4) {
+        pixel.copy_from_slice(&background);
+    }
+    let inset = (side - inner) / 2;
+    for (y, row) in art.px.chunks_exact(inner * 4).enumerate() {
+        let start = ((inset + y) * side + inset) * 4;
+        img.px[start..start + row.len()].copy_from_slice(row);
+    }
+}
+
 pub fn cela(w: u32, h: u32, px: &mut Vec<u8>) {
     if !tahoe() || shell::setting("dock_icones_cinza", "1") != "1" {
         return;
@@ -1505,7 +1546,7 @@ fn alpha_bounds(w: u32, h: u32, px: &[u8], cutoff: u8) -> RectF {
 
 #[cfg(test)]
 mod icon_frame_tests {
-    use super::{alpha_bounds, fit_logo_on_tile, matches_dock_tile, rf, round_tile_corners, ui, IconFrame};
+    use super::{alpha_bounds, fit_logo_on_tile, inset_custom_tile_art, matches_dock_tile, rf, round_tile_corners, ui, IconFrame};
 
     fn near(a: f32, b: f32) {
         assert!((a - b).abs() < 0.001, "{a} ≠ {b}");
@@ -1605,6 +1646,46 @@ mod icon_frame_tests {
         let logo = alpha_bounds(w, w, &red_mask, 128);
         assert!(((logo.right - logo.left) / (logo.bottom - logo.top) - w as f32 / h as f32).abs() < 0.1);
     }
+
+    fn custom_plate(left: usize, right: usize) -> ui::Img {
+        let mut px = [12, 20, 32, 255].repeat(100 * 100);
+        for y in 25..75 {
+            for x in left..right {
+                let start = (y * 100 + x) * 4;
+                px[start..start + 4].copy_from_slice(&[150, 25, 210, 255]);
+            }
+        }
+        ui::Img { w: 100, h: 100, px }
+    }
+
+    #[test]
+    fn custom_plate_keeps_its_size_and_background_with_a_smaller_logo() {
+        let mut img = custom_plate(5, 95);
+        inset_custom_tile_art(&mut img);
+        assert_eq!((img.w, img.h), (100, 100));
+        assert!(img.px.chunks_exact(4).all(|p| p[3] == 255));
+        assert_eq!(&img.px[..4], &[12, 20, 32, 255]);
+        let logo = |x: usize, y: usize| img.px[(y * 100 + x) * 4] > 28;
+        assert!(!logo(9, 50));
+        assert!(logo(11, 50) && logo(88, 50));
+        assert!(!logo(90, 50));
+        assert!(!logo(50, 27) && logo(50, 29));
+        assert!(logo(50, 70) && !logo(50, 72));
+    }
+
+    #[test]
+    fn already_padded_translucent_and_varied_border_plates_are_preserved() {
+        let padded = custom_plate(15, 85);
+        let mut varied = custom_plate(5, 95);
+        varied.px[80] = 128;
+        let mut translucent = custom_plate(5, 95);
+        translucent.px[20003] = 200;
+        for mut img in [padded, varied, translucent] {
+            let original = img.px.clone();
+            inset_custom_tile_art(&mut img);
+            assert_eq!(img.px, original);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1650,7 +1731,11 @@ fn load_custom_dock_icon(rt: &ID2D1RenderTarget, id: &str, path: impl FnOnce() -
     let path = path();
     let img = if path.is_empty() { None } else { ui::load_png(&path) };
     d().custom_icon.insert(id.into(), img.is_some());
-    make_dock_icon(rt, img?, &ui::icon_style(), false)
+    let mut img = img?;
+    if !leo() {
+        inset_custom_tile_art(&mut img);
+    }
+    make_dock_icon(rt, img, &ui::icon_style(), false)
 }
 
 fn launchpad_proprio(rt: &ID2D1RenderTarget) -> Option<DockIcon> {
