@@ -1896,6 +1896,16 @@ pub fn hide(a: &mut App) {
         log!("dock: {} oculto ({} janelas)", a.name, hs.len());
     }
 }
+/// Pede o fechamento normal das janelas deste app, inclusive as minimizadas.
+/// Cada janela pode salvar o trabalho ou cancelar o fechamento.
+pub fn close_windows(a: &App) {
+    for window in &a.wins {
+        unsafe {
+            let _ = PostMessageW(window.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 /// Encerrar = como o "Finalizar tarefa": mata os processos das janelas do app na hora
 pub fn quit(a: &mut App) {
     let mut pids: Vec<u32> = Vec::new();

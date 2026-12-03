@@ -3147,17 +3147,30 @@ fn stack_menu(i: usize, manage: bool) {
     let Some(stack) = d().items.get(i).and_then(stack_at) else { return };
     const UNGROUP: i32 = 1;
     const MEMBER_START: i32 = 2;
-    const MEMBER_ACTIONS: i32 = 3;
+    const FRONT: i32 = 0;
+    const REMOVE: i32 = 1;
+    const REVEAL: i32 = 2;
+    const QUIT: i32 = 3;
+    const MEMBER_ACTIONS: i32 = 4;
     let mut menu = Vec::new();
+    let mut front_quit = None;
     for (n, id) in stack.members.iter().enumerate() {
         let Some(a) = apps::list().iter().find(|a| a.pinned && a.stack_id() == id) else { continue };
         let name = apps::nome_visivel(&icon_name(a), &icon_exe(a));
         let select = MEMBER_START + n as i32 * MEMBER_ACTIONS;
         if manage {
             let mut item = mi(&name, 0);
-            item.sub.push(mi(&tr("Trazer para a Frente"), select).disabled(id == &stack.front));
-            item.sub.push(mi(&tr("Remover da Pilha"), select + 1));
-            item.sub.push(mi(&tr("Mostrar no Finder"), select + 2));
+            item.sub.push(mi(&tr("Trazer para a Frente"), select + FRONT).disabled(id == &stack.front));
+            item.sub.push(mi(&tr("Remover da Pilha"), select + REMOVE));
+            item.sub.push(mi(&tr("Mostrar no Finder"), select + REVEAL));
+            if !a.finder && !a.wins.is_empty() {
+                if id == &stack.front {
+                    front_quit = Some(mi(&format!("{}{name}", tr("Encerrar ")), select + QUIT));
+                } else {
+                    item.sub.push(MItem::sep());
+                    item.sub.push(mi(&tr("Encerrar"), select + QUIT));
+                }
+            }
             menu.push(item);
         } else {
             menu.push(mi(&name, select));
@@ -3166,6 +3179,10 @@ fn stack_menu(i: usize, manage: bool) {
     if manage {
         menu.push(MItem::sep());
         menu.push(mi(&tr("Desagrupar Pilha"), UNGROUP));
+        if let Some(item) = front_quit {
+            menu.insert(0, MItem::sep());
+            menu.insert(0, item);
+        }
     }
     let choice = show_menu(i, &menu);
     if choice <= 0 {
@@ -3175,18 +3192,28 @@ fn stack_menu(i: usize, manage: bool) {
     let member = (choice >= MEMBER_START)
         .then(|| ((choice - MEMBER_START) / MEMBER_ACTIONS) as usize)
         .and_then(|n| stack.members.get(n));
-    if manage && choice >= MEMBER_START && (choice - MEMBER_START) % MEMBER_ACTIONS == 2 {
-        if let Some(a) = member.and_then(|id| apps::list().iter().find(|a| a.pinned && a.stack_id() == id)).cloned() {
-            apps::show_in_finder(&a);
+    let action = (choice - MEMBER_START) % MEMBER_ACTIONS;
+    if manage {
+        match action {
+            REVEAL | QUIT => {
+                if let Some(a) = member.and_then(|id| apps::list().iter().find(|a| a.pinned && a.stack_id() == id)) {
+                    if action == REVEAL {
+                        apps::show_in_finder(a);
+                    } else if !a.finder {
+                        apps::close_windows(a);
+                    }
+                }
+                return;
+            }
+            _ => {}
         }
-        return;
     }
     {
         let mut model = stacks();
         let changed = if choice == UNGROUP {
             model.ungroup(&stack.anchor)
         } else if let Some(id) = member {
-            if (choice - MEMBER_START) % MEMBER_ACTIONS == 1 {
+            if action == REMOVE {
                 model.remove(id)
             } else {
                 model.select(id)
@@ -3282,8 +3309,14 @@ fn context_menu(i: usize) {
         return;
     }
     let a = apps::list()[it.app as usize].clone();
-    let mut m: Vec<MItem> = a.wins.iter().take(15).enumerate().map(|(k, w)| mi(&w.title, 3000 + k as i32)).collect();
-    if !m.is_empty() {
+    const QUIT: i32 = 15;
+    let mut m = Vec::new();
+    if !a.finder && !a.wins.is_empty() {
+        m.push(mi(&tr("Encerrar"), QUIT));
+        m.push(MItem::sep());
+    }
+    m.extend(a.wins.iter().take(15).enumerate().map(|(k, w)| mi(&w.title, 3000 + k as i32)));
+    if !a.wins.is_empty() {
         m.push(MItem::sep());
     }
     // do próprio app, como no Mac: recentes, tarefas e o que está tocando
@@ -3361,9 +3394,6 @@ fn context_menu(i: usize) {
     if !a.wins.is_empty() {
         m.push(mi(&tr("Mostrar Todas as Janelas"), 13));
         m.push(mi(&tr("Ocultar"), 14));
-        if !a.finder {
-            m.push(mi(&tr("Encerrar"), 15));
-        }
     } else {
         m.push(mi(&tr("Abrir"), 16));
     }
@@ -3400,7 +3430,7 @@ fn context_menu(i: usize) {
         19 => apps::restore_icon(&icon_name(ap), &icon_exe(ap)),
         13 => missioncontrol::toggle_app(&apps::expose_id_of(&ap.id, &ap.exe), &ap.name), // como no Mac: o Exposé do app
         14 => apps::hide(ap),
-        15 => apps::quit(ap),
+        QUIT if !ap.finder => apps::close_windows(ap),
         16 => {
             apps::launch(ap, "");
             update();
