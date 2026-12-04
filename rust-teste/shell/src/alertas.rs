@@ -79,10 +79,12 @@ struct S {
     third: String,
     title_h: f32,
     info_h: f32,
+    min_w: f32,
     hover: i32,
     press: i32,
     /// botões: 0 = cancelar, 1 = confirmar (padrão), 2 = o terceiro
     focus: i32,
+    cancel_default: bool,
     btn: [RectF; 3],
     icon_img: Option<ui::Img>,
     icon: Option<ID2D1Bitmap>,
@@ -126,7 +128,7 @@ fn aw() -> f32 {
     } else if golden_wide() {
         404.0
     } else {
-        AW0
+        AW0.max(g().min_w)
     }
 }
 fn alert_r() -> f32 {
@@ -336,11 +338,11 @@ unsafe fn paint_leopard(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, h: f
     let by = h - 18.0 - 20.0;
     let mut x = w_ - 20.0;
     let w1 = bw(&st.yes);
-    pill(1, rf(x - w1, by, x, by + 20.0), true); // o padrão (gel azul) na direita
+    pill(1, rf(x - w1, by, x, by + 20.0), !st.cancel_default);
     x -= w1 + 12.0;
     if !st.single {
         let w0 = bw(&st.no);
-        pill(0, rf(x - w0, by, x, by + 20.0), false);
+        pill(0, rf(x - w0, by, x, by + 20.0), st.cancel_default);
     }
     if st.id_third != 0 {
         let w2 = bw(&st.third);
@@ -404,14 +406,15 @@ unsafe fn capsule(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, i: usize, 
     let hv = st.hover == i as i32;
     let a = if dark { base_a.0 + if down { 0.09 } else if hv { 0.04 } else { 0.0 } } else { base_a.1 + if down { 0.08 } else if hv { 0.03 } else { 0.0 } };
     br.SetColor(&if dark { col(1.0, 1.0, 1.0, a) } else { col(0.0, 0.0, 0.0, a) });
-    if i == 1 {
+    let accent = i == usize::from(!st.cancel_default);
+    if accent {
         br.SetColor(&if down { azul_down } else { Cor { a: if hv { 0.92 } else { 1.0 }, ..azul } });
     }
     dc.FillRoundedRectangle(&rr(r, bh / 2.0, bh / 2.0), br);
-    if st.focus == i as i32 && i != 1 {
+    if st.focus == i as i32 && !accent {
         focus_ring(dc, br, r, bh / 2.0);
     }
-    br.SetColor(&if i == 1 { col(1.0, 1.0, 1.0, 1.0) } else { text });
+    br.SetColor(&if accent { col(1.0, 1.0, 1.0, 1.0) } else { text });
     txt(dc, br, &label(i), tbtn, r);
 }
 unsafe fn paint_golden(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, h: f32) {
@@ -520,7 +523,7 @@ unsafe fn paint_sequoia(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, h: f
             r = rf(APAD, y, w_ - APAD, y + ABTN);
         }
         st.btn[i] = r;
-        let (def, down) = (i == 1, st.press == i as i32 && st.hover == i as i32);
+        let (def, down) = (i == usize::from(!st.cancel_default), st.press == i as i32 && st.hover == i as i32);
         let mut fill = if def {
             col(if dark { 0.04 } else { 0.0 }, if dark { 0.52 } else { 0.48 }, 1.0, 1.0)
         } else if dark {
@@ -701,6 +704,7 @@ fn close() {
     st.third.clear();
     st.btn[2] = rf(0.0, 0.0, 0.0, 0.0);
     st.single = false;
+    st.cancel_default = false;
 }
 /// alerta na tela (de outro programa ou do próprio Shell)
 fn aberto() -> bool {
@@ -1059,6 +1063,13 @@ fn take_message(dlg: HWND) {
 }
 fn medir() {
     let st = g();
+    st.min_w = 0.0;
+    if !leo() && (golden() || !tahoe()) && buttons() == 2 {
+        let (pad, gap) = if golden() { (G_BM, G_GAP) } else { (APAD, AGAP) };
+        let tf = fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, false);
+        let label_w = ui::text_width(&tf, &st.yes).max(ui::text_width(&tf, &st.no));
+        st.min_w = 2.0 * (label_w + 16.0 + pad) + gap;
+    }
     let inner = if leo() {
         L_W - L_TX - 20.0
     } else if golden_wide() {
@@ -1080,7 +1091,7 @@ fn medir() {
     st.info_h = text_h(&st.info, &ti, inner);
     st.hover = -1;
     st.press = -1;
-    st.focus = 1;
+    st.focus = i32::from(!st.cancel_default);
     if st.icon_img.is_none() {
         let i = st.icon_of.clone();
         st.icon_of = "\u{0}".into();
@@ -1132,10 +1143,14 @@ fn show(mut cx: i32, mut cy: i32) {
 }
 /// pergunta do próprio Shell (Esvaziar Lixeira do Dock, Desligar...): o mesmo alerta, no meio da tela
 pub fn confirm(titulo: &str, texto: &str, botao: &str, ok: Box<dyn FnOnce()>, icone: &str) {
-    show_own(titulo, texto, botao, Some(ok), icone);
+    show_own(titulo, texto, botao, Some(ok), icone, false);
 }
 
-fn show_own(titulo: &str, texto: &str, botao: &str, ok: Option<Box<dyn FnOnce()>>, icone: &str) {
+pub fn confirm_cancel_default(titulo: &str, texto: &str, botao: &str, ok: Box<dyn FnOnce()>, icone: &str) {
+    show_own(titulo, texto, botao, Some(ok), icone, true);
+}
+
+fn show_own(titulo: &str, texto: &str, botao: &str, ok: Option<Box<dyn FnOnce()>>, icone: &str, cancel_default: bool) {
     let st = g();
     if !st.target.0.is_null() {
         return; // já tem um alerta aberto
@@ -1145,6 +1160,7 @@ fn show_own(titulo: &str, texto: &str, botao: &str, ok: Option<Box<dyn FnOnce()>
     st.yes = botao.into();
     st.no = tr("Cancelar");
     st.single = ok.is_none();
+    st.cancel_default = cancel_default;
     st.on_yes = Some(ok.unwrap_or_else(|| Box::new(|| {})));
     set_icon(icone);
     let mut c = POINT::default();
@@ -1158,7 +1174,7 @@ fn show_own(titulo: &str, texto: &str, botao: &str, ok: Option<Box<dyn FnOnce()>
 }
 /// aviso do próprio Shell com um botão só (o "Sobre" dos apps do WacOS, issue #548): fecha no OK, Esc ou Enter
 pub fn informar(titulo: &str, texto: &str, icone: &str) {
-    show_own(titulo, texto, &tr("OK"), None, icone);
+    show_own(titulo, texto, &tr("OK"), None, icone, false);
 }
 fn is_delete_dialog(h: HWND) -> bool {
     if class_of(h) != "#32770" {
@@ -1312,7 +1328,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESU
             if vk == VK_ESCAPE {
                 answer(false, false);
             } else if vk == VK_RETURN {
-                answer(true, false);
+                answer(!st.cancel_default || st.focus == 1, false);
             } else if vk == VK_SPACE {
                 if st.focus == 2 {
                     answer(false, true);

@@ -54,6 +54,14 @@ impl PlanoDesinstalacao {
         }
     }
 
+    /// Mede a pasta sem removê-la. Os dois valores, quando disponíveis, estão em bytes.
+    pub fn excesso_limite_lixeira(&self) -> Result<Option<(u64, u64)>> {
+        let Acao::ReciclarPasta(pasta, exe) = &self.0 else {
+            return Err(Error::from(E_ACCESSDENIED));
+        };
+        excesso_limite_lixeira(pasta, exe)
+    }
+
     /// O chamador confirma a ação antes de enviar uma pasta à Lixeira.
     pub fn executar(&self, owner: HWND) -> Result<()> {
         match &self.0 {
@@ -204,9 +212,15 @@ fn limite_lixeira(pasta: &Path) -> Option<u64> {
     (mib > 0).then_some(u64::from(mib) * 1024 * 1024)
 }
 
-fn reciclar_pasta(pasta: &Path, exe: &Path) -> Result<()> {
+fn excesso_limite_lixeira(pasta: &Path, exe: &Path) -> Result<Option<(u64, u64)>> {
     let tamanho = validar_pasta_para_remocao(pasta, exe)?;
-    if limite_lixeira(pasta).is_some_and(|limite| tamanho > limite) {
+    Ok(limite_lixeira(pasta)
+        .filter(|&limite| tamanho > limite)
+        .map(|limite| (tamanho, limite)))
+}
+
+fn reciclar_pasta(pasta: &Path, exe: &Path) -> Result<()> {
+    if excesso_limite_lixeira(pasta, exe)?.is_some() {
         return Err(Error::from(COPYENGINE_E_RECYCLE_SIZE_TOO_BIG));
     }
     unsafe {

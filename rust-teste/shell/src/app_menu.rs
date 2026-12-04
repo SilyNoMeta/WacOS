@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use comum::acoes_app::{self, AppResolvido};
 use comum::ctxmenu::Item;
-use comum::tr;
+use comum::{idioma, tr};
 use comum::windows::core::{Error, Result, HRESULT};
 use comum::windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_CANCELLED, HWND};
 use comum::windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
@@ -171,18 +171,11 @@ impl AppMenu {
                         }
                         return;
                     };
-                    let body = tr("Mover a pasta de “{nome}” para a Lixeira?\n\n{pasta}")
-                        .replace("{nome}", name)
-                        .replace("{pasta}", &path.to_string_lossy());
-                    let exe = self.resolved.cible;
-                    let name = name.to_owned();
-                    alertas::confirm(
-                        &tr("Desinstalar…"),
-                        &body,
-                        &tr("Excluir"),
-                        Box::new(move || remover_jogo_local(name, exe, path, false)),
-                        "",
-                    );
+                    if let Some(exe) = self.resolved.cible {
+                        preparar_remocao(name.to_owned(), exe, path, plano);
+                    } else {
+                        informar_erro(Error::from(E_ACCESSDENIED));
+                    }
                 }
             }
             _ => {}
@@ -203,26 +196,102 @@ fn informar_erro(error: Error) {
     );
 }
 
-fn remover_jogo_local(name: String, exe: Option<PathBuf>, path: PathBuf, definitiva: bool) {
+fn preparar_remocao(name: String, exe: PathBuf, path: PathBuf, plano: acoes_app::PlanoDesinstalacao) {
     std::thread::spawn(move || {
-        if let Err(error) = executar_remocao(exe.as_deref(), &path, definitiva) {
+        let excesso = plano.excesso_limite_lixeira();
+        shell::na_interface(Box::new(move || match excesso {
+            Ok(Some((tamanho, limite))) => confirmar_exclusao_definitiva(
+                name,
+                exe,
+                path,
+                MotivoExclusao::Limite { tamanho, limite },
+            ),
+            Ok(None) => {
+                let body = tr("Mover a pasta de “{nome}” para a Lixeira?\n\n{pasta}")
+                    .replace("{nome}", &name)
+                    .replace("{pasta}", &path.to_string_lossy());
+                alertas::confirm(
+                    &tr("Mover para a Lixeira"),
+                    &body,
+                    &tr("Mover para a Lixeira"),
+                    Box::new(move || remover_jogo_local(name, exe, path, false)),
+                    "",
+                );
+            }
+            Err(error) => informar_erro(error),
+        }));
+    });
+}
+
+enum MotivoExclusao {
+    Limite { tamanho: u64, limite: u64 },
+    GrandeDemais,
+    LixeiraIndisponivel,
+}
+
+fn confirmar_exclusao_definitiva(
+    name: String,
+    exe: PathBuf,
+    path: PathBuf,
+    motivo: MotivoExclusao,
+) {
+    let body = texto_exclusao_definitiva(&name, &path, motivo);
+    alertas::confirm_cancel_default(
+        &tr("Excluir definitivamente?"),
+        &body,
+        &tr("Excluir definitivamente"),
+        Box::new(move || remover_jogo_local(name, exe, path, true)),
+        "",
+    );
+}
+
+fn texto_exclusao_definitiva(name: &str, path: &Path, motivo: MotivoExclusao) -> String {
+    let motivo = match motivo {
+        MotivoExclusao::Limite { tamanho, limite } => {
+            let (mut tamanho_texto, mut limite_texto) =
+                (formatar_tamanho(tamanho), formatar_tamanho(limite));
+            if tamanho_texto == limite_texto {
+                tamanho_texto = format!("{tamanho} {}", tr("bytes"));
+                limite_texto = format!("{limite} {}", tr("bytes"));
+            }
+            tr("A pasta de “{nome}” ({tamanho}) excede o limite da Lixeira ({limite}).")
+                .replace("{tamanho}", &tamanho_texto)
+                .replace("{limite}", &limite_texto)
+        }
+        MotivoExclusao::GrandeDemais => tr("A Lixeira recusou a pasta de “{nome}” por causa do tamanho."),
+        MotivoExclusao::LixeiraIndisponivel => tr("A Lixeira não pôde receber a pasta de “{nome}”."),
+    }
+    .replace("{nome}", name);
+    let aviso = tr("A exclusão definitiva não pode ser desfeita.");
+    format!("{motivo}\n\n{aviso}\n\n{}", path.display())
+}
+
+fn formatar_tamanho(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    let (escala, unidade) = if bytes >= GIB {
+        (GIB, tr("GiB"))
+    } else {
+        (MIB, tr("MiB"))
+    };
+    let mut valor = format!("{:.2}", bytes as f64 / escala as f64);
+    if idioma::decimal_comma() {
+        valor = valor.replace('.', ",");
+    }
+    format!("{valor} {unidade}")
+}
+
+fn remover_jogo_local(name: String, exe: PathBuf, path: PathBuf, definitiva: bool) {
+    std::thread::spawn(move || {
+        if let Err(error) = executar_remocao(&exe, &path, definitiva) {
             shell::na_interface(Box::new(move || {
                 if !definitiva && exige_exclusao_definitiva(error.code()) {
-                    let mensagem = if error.code() == COPYENGINE_E_RECYCLE_SIZE_TOO_BIG {
-                        "Esta pasta excede a capacidade da Lixeira. Excluir definitivamente?\n\n{pasta}"
+                    let motivo = if error.code() == COPYENGINE_E_RECYCLE_SIZE_TOO_BIG {
+                        MotivoExclusao::GrandeDemais
                     } else {
-                        "Não é possível mover a pasta de “{nome}” para a Lixeira. Excluir definitivamente?\n\n{pasta}"
+                        MotivoExclusao::LixeiraIndisponivel
                     };
-                    let body = tr(mensagem)
-                        .replace("{nome}", &name)
-                        .replace("{pasta}", &path.to_string_lossy());
-                    alertas::confirm(
-                        &tr("Desinstalar…"),
-                        &body,
-                        &tr("Excluir"),
-                        Box::new(move || remover_jogo_local(name, exe, path, true)),
-                        "",
-                    );
+                    confirmar_exclusao_definitiva(name, exe, path, motivo);
                 } else {
                     informar_erro(error);
                 }
@@ -241,9 +310,8 @@ fn exige_exclusao_definitiva(code: HRESULT) -> bool {
     )
 }
 
-fn executar_remocao(exe: Option<&Path>, root: &Path, definitiva: bool) -> Result<()> {
-    let plan = exe
-        .and_then(|exe| crate::launchpad::game_catalog::plano_jogo_local(exe, true))
+fn executar_remocao(exe: &Path, root: &Path, definitiva: bool) -> Result<()> {
+    let plan = crate::launchpad::game_catalog::plano_jogo_local(exe, true)
         .filter(|plan| plan.pasta_para_reciclar() == Some(root))
         .ok_or_else(|| Error::from(E_ACCESSDENIED))?;
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
@@ -294,6 +362,22 @@ mod tests {
         assert!(exige_exclusao_definitiva(COPYENGINE_E_RECYCLE_FORCE_NUKE));
         assert!(!exige_exclusao_definitiva(COPYENGINE_E_USER_CANCELLED));
         assert!(!exige_exclusao_definitiva(E_ACCESSDENIED));
+    }
+
+    #[test]
+    fn exclusao_definitiva_mostra_tamanho_limite_e_caminho() {
+        let path = Path::new(r"D:\Games\Example");
+        let limite = 1024 * 1024 * 1024;
+        let tamanho = limite + 1;
+        let aviso = texto_exclusao_definitiva(
+            "Example",
+            path,
+            MotivoExclusao::Limite { tamanho, limite },
+        );
+        assert!(aviso.contains(&tamanho.to_string()));
+        assert!(aviso.contains(&limite.to_string()));
+        assert!(aviso.contains(&tr("A exclusão definitiva não pode ser desfeita.")));
+        assert!(aviso.ends_with(path.to_str().unwrap()));
     }
 
     #[test]
