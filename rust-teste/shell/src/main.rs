@@ -32,6 +32,7 @@ mod instalados;
 mod janelas;
 mod jogo;
 mod jogos;
+mod keepawake;
 mod launchpad;
 mod letra;
 mod medidores_amostras;

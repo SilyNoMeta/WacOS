@@ -35,6 +35,7 @@ use comum::windows::Win32::System::Shutdown::*;
 use comum::windows::Win32::System::SystemInformation::*;
 use comum::windows::Win32::System::Threading::*;
 use comum::windows::Win32::System::WindowsProgramming::GetUserNameW;
+use comum::windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use comum::windows::Win32::UI::HiDpi::*;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
 use comum::windows::Win32::UI::Shell::PropertiesSystem::*;
@@ -56,6 +57,9 @@ use crate::medidores_amostras::{MedidoresAmostras, TaxasRede};
 use comum::windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use crate::tray::{self, TrayIcon};
 use crate::{backdrop, liquid, log, shell, ui};
+
+#[path = "caffeine_menu.rs"]
+mod caffeine_menu;
 
 const BAR_PT_SEQUOIA: f32 = 26.0;
 /// issue #68: Ajustes > Central de Controle > "Altura da barra de menus" (barra_altura = menor | padrao | maior): -3 ou
@@ -114,6 +118,7 @@ enum Kind {
     Input,
     Siri,
     Capture,
+    Caffeine,
     Stats(MonitorTab),
 }
 #[derive(Clone, Copy)]
@@ -1830,6 +1835,13 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             }
         });
     }
+    if shell::setting("barra_cafeina", "1") == "1" {
+        let bx = slot(16.0, Kind::Caffeine, 0, &mut r);
+        let active = crate::keepawake::status().is_some();
+        status_draw!(bx.left, {
+            caffeine_menu::draw(rt, br, (bx.left + bx.right) / 2.0, hh / 2.0, active);
+        });
+    }
     // #342: a letra da música à esquerda do relógio (a linha que está tocando, cortada se for longa). Sem faixa ou sem
     // letra nada ocupa o lugar; barra_letra=0 tira
     if shell::setting("barra_letra", "1") != "0" {
@@ -2855,6 +2867,7 @@ fn status_key(kind: Kind) -> Option<&'static str> {
         Kind::Input => "keyboard",
         Kind::Siri => "siri",
         Kind::Capture => "capture",
+        Kind::Caffeine => "caffeine",
         Kind::Stats(tab) => INDICADORES.iter().find(|i| i.3 == tab)?.1,
         _ => return None,
     })
@@ -3064,6 +3077,21 @@ mod tests_tray_drag {
         let saved = ["control-center", "capture", "sound", "tray:app"].map(str::to_owned);
         let x = status_positions(&bar, &tray, &saved);
         assert_eq!([x[&0], x[&1], x[&2], x[&3]], [20.0, 110.0, 60.0, 140.0]);
+    }
+
+    #[test]
+    fn cafeina_participa_da_ordem_dos_itens_nativos() {
+        let bar = BarState {
+            hits: vec![
+                Hit { kind: Kind::Clock, index: 0, r: rf(140.0, 0.0, 180.0, 30.0) },
+                Hit { kind: Kind::Caffeine, index: 0, r: rf(110.0, 0.0, 140.0, 30.0) },
+            ],
+            ..Default::default()
+        };
+        assert!(status_item(&bar, &bar.hits[1]) == Some(StatusItem::Native(Kind::Caffeine)));
+        let saved = ["clock", "caffeine"].map(str::to_owned);
+        let x = status_positions(&bar, &[], &saved);
+        assert_eq!([x[&0], x[&1]], [110.0, 150.0]);
     }
 
     #[test]
@@ -3581,7 +3609,7 @@ fn click(p: Ponto, right: bool) {
     }
     let Some(hit) = achado else { return };
     let hit = hit as i32;
-    if !right && tipo != Some(Kind::Tray) && hit == s().closed_hit && unsafe { GetTickCount() }.wrapping_sub(s().closed_hit_at) < 400 {
+    if !right && !matches!(tipo, Some(Kind::Tray | Kind::Caffeine)) && hit == s().closed_hit && unsafe { GetTickCount() }.wrapping_sub(s().closed_hit_at) < 400 {
         s().closed_hit = -1; // clique no mesmo título: só fechou
         return;
     }
@@ -3722,6 +3750,8 @@ fn click(p: Ponto, right: bool) {
         Kind::Spot => spotlight::toggle(),
         Kind::Siri => siri::abrir(false),
         Kind::Capture => menu_captura(hit),
+        Kind::Caffeine if right => caffeine_menu::menu(hit),
+        Kind::Caffeine => caffeine_menu::toggle(),
         Kind::Stats(aba) => {
             if !right {
                 shell::open_monitor_tab(aba);
@@ -3893,6 +3923,7 @@ fn render_if_changed() {
     }
     sig += &format!("|{}-{}", s().vao_e, s().vao_d);
     sig += &format!("|{}:{}", s().desktop_number, s().desktop_name);
+    sig += &format!("|{}:{}", shell::setting("barra_cafeina", "1"), crate::keepawake::status().is_some());
     let usos = USO_QUER.load(Ordering::Relaxed);
     sig += &format!("|{usos}");
     for (i, (bit, chave, _, _)) in INDICADORES.iter().enumerate() {
@@ -4085,6 +4116,15 @@ fn lp_dip(h: HWND, l: LPARAM) -> Ponto {
     let sc = ui::scale(h);
     pt(get_x_lparam(l) as f32 / sc, get_y_lparam(l) as f32 / sc)
 }
+static CAFFEINE_HOVER: Global<HWND> = Global::new(HWND(std::ptr::null_mut()));
+fn clear_caffeine_hover(h: HWND) {
+    let hover = CAFFEINE_HOVER.get();
+    if *hover == h {
+        *hover = HWND::default();
+        crate::dica::esconde();
+    }
+}
+
 unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_PAINT => {
@@ -4098,6 +4138,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             return LRESULT(0);
         }
         WM_LBUTTONDOWN | WM_RBUTTONUP => {
+            clear_caffeine_hover(h);
             let keep = s().cur;
             s().cur = h; // os menus abrem embaixo da barra clicada (no monitor dela)
             let p = lp_dip(h, l);
@@ -4159,6 +4200,20 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
+            let p = lp_dip(h, l);
+            let hover = s().open < 0 && !ctxmenu::is_open() && s().state.get(&(h.0 as isize)).is_some_and(|b| {
+                b.hits.iter().any(|hit| hit.kind == Kind::Caffeine && tray_hit(hit, p))
+            });
+            if hover {
+                if *CAFFEINE_HOVER.get() != h {
+                    *CAFFEINE_HOVER.get() = h;
+                    let mut leave = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+                    let _ = TrackMouseEvent(&mut leave);
+                }
+                crate::dica::quer(h, &caffeine_menu::tooltip(), ui::dark());
+            } else {
+                clear_caffeine_hover(h);
+            }
             // issue #58: com um menu da barra aberto, passar o ponteiro por outro título abre o menu dele, como no Mac
             let open = s().open;
             if open < 0 || h != s().open_bar || !ctxmenu::is_open() {
@@ -4170,7 +4225,6 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             if !menu_k(ho.kind) {
                 return LRESULT(0);
             }
-            let p = lp_dip(h, l);
             let sc = ui::scale(h);
             for (i, t) in hits.iter().enumerate() {
                 if i as i32 == open || !menu_k(t.kind) || p.x < t.r.left || p.x >= t.r.right || p.y < t.r.top || p.y >= t.r.bottom {
@@ -4182,6 +4236,10 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                 let _ = PostMessageW(h, WM_LBUTTONDOWN, WPARAM(1), makelparam(cx, cy));
                 break;
             }
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            clear_caffeine_hover(h);
             return LRESULT(0);
         }
         WM_BARDISPLAYS => {
@@ -4248,7 +4306,10 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             return LRESULT(0);
         }
         WM_WINDOWPOSCHANGED => sync_vidro(h),
-        WM_DESTROY => drop_vidro(h),
+        WM_DESTROY => {
+            clear_caffeine_hover(h);
+            drop_vidro(h);
+        }
         WM_BARSTATUS => {
             pega_status();
             update();

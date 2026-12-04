@@ -1271,6 +1271,7 @@ pub fn quit(why: &str) {
     if shell::foto() {
         return;
     }
+    crate::keepawake::stop();
     if why != "reiniciar" {
         sai_por_inteiro();
     }
@@ -1977,7 +1978,12 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             auto_appearance();
             return LRESULT(0);
         }
+        WM_POWERBROADCAST if w_.0 == PBT_APMSUSPEND as usize => {
+            crate::keepawake::stop();
+            return LRESULT(1);
+        }
         WM_POWERBROADCAST if w_.0 == PBT_APMRESUMEAUTOMATIC as usize => {
+            crate::keepawake::stop();
             auto_appearance();
             return LRESULT(1);
         }
@@ -2213,6 +2219,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         WM_QUERYENDSESSION => return LRESULT(1),
         WM_ENDSESSION => {
             if w_.0 != 0 {
+                crate::keepawake::stop();
                 log!("fim da sessão do Windows");
                 SESSION_ENDING.store(true, Ordering::Relaxed);
                 restore();
