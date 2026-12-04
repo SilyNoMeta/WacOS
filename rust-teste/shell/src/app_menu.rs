@@ -3,9 +3,8 @@ use std::path::{Path, PathBuf};
 use comum::acoes_app::{self, AppResolvido};
 use comum::ctxmenu::Item;
 use comum::tr;
-use comum::windows::core::{Error, Result};
-use comum::windows::Win32::Foundation::E_ACCESSDENIED;
-use comum::windows::Win32::Foundation::HWND;
+use comum::windows::core::{Error, Result, HRESULT};
+use comum::windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_CANCELLED, HWND};
 use comum::windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use comum::windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -27,7 +26,10 @@ impl AppMenu {
         let mut resolved = resolver(parsing);
         let executable = resolved.cible.as_deref().filter(|path| is_executable(path));
         if resolved.desinstalacao.is_none() {
-            resolved.desinstalacao = executable.and_then(|exe| crate::launchpad::game_catalog::plano_jogo_local(exe, false));
+            resolved.desinstalacao = executable.and_then(|exe| {
+                crate::launchpad::game_catalog::plano_jogo_local(exe, false)
+                    .or_else(|| acoes_app::plano_desinstalador_local(exe.parent()?, exe))
+            });
         }
         let aumid = format!("aumid:{}", parsing.to_lowercase());
         let running = apps::list()
@@ -158,31 +160,26 @@ impl AppMenu {
             UNINSTALL => {
                 if let Some(plano) = self.resolved.desinstalacao {
                     close();
-                    let name = name.to_owned();
-                    let local = plano.pasta_para_reciclar();
-                    let body = if let Some(path) = local {
-                        tr("O WacOS moverá para a Lixeira a pasta de “{nome}” e todo o seu conteúdo, incluindo mods e jogos salvos nesta pasta.\n\n{pasta}")
-                            .replace("{nome}", &name)
-                            .replace("{pasta}", &path.to_string_lossy())
-                    } else {
-                        tr("Desinstalar “{nome}”?").replace("{nome}", &name)
+                    let Some(path) = plano.pasta_para_reciclar().map(Path::to_path_buf) else {
+                        if let Err(error) = plano.executar(HWND::default()) {
+                            informar_erro(error);
+                        }
+                        return;
                     };
-                    let pasta_reciclada = local.map(Path::to_path_buf);
+                    let body = tr("Mover a pasta de “{nome}” para a Lixeira?\n\n{pasta}")
+                        .replace("{nome}", name)
+                        .replace("{pasta}", &path.to_string_lossy());
                     let exe = self.resolved.cible;
                     alertas::confirm(
                         &tr("Desinstalar…"),
                         &body,
-                        &tr(if pasta_reciclada.is_some() { "Mover para a Lixeira" } else { "Desinstalar" }),
+                        &tr("Excluir"),
                         Box::new(move || {
-                            if let Some(path) = pasta_reciclada {
-                                std::thread::spawn(move || {
-                                    if let Err(error) = reciclar_jogo_local(exe, &path) {
-                                        shell::na_interface(Box::new(move || informar_erro(error)));
-                                    }
-                                });
-                            } else if let Err(error) = plano.executar(HWND::default()) {
-                                informar_erro(error);
-                            }
+                            std::thread::spawn(move || {
+                                if let Err(error) = reciclar_jogo_local(exe, &path) {
+                                    shell::na_interface(Box::new(move || informar_erro(error)));
+                                }
+                            });
                         }),
                         "",
                     );
@@ -194,6 +191,9 @@ impl AppMenu {
 }
 
 fn informar_erro(error: Error) {
+    if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+        return;
+    }
     alertas::informar(
         &tr("Não foi possível desinstalar o aplicativo."),
         &error.to_string(),

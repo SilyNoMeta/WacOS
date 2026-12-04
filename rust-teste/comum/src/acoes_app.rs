@@ -40,6 +40,7 @@ enum Acao {
     Steam(u32),
     Msi(String),
     Registrada(PathBuf, String),
+    Local(PathBuf),
     VerboWindows(String),
     ReciclarPasta(PathBuf, PathBuf),
 }
@@ -52,7 +53,7 @@ impl PlanoDesinstalacao {
         }
     }
 
-    /// O chamador pede confirmação com o nome do item antes de executar.
+    /// O chamador confirma a ação antes de enviar uma pasta à Lixeira.
     pub fn executar(&self, owner: HWND) -> Result<()> {
         match &self.0 {
             Acao::Steam(id) => {
@@ -76,26 +77,57 @@ impl PlanoDesinstalacao {
             Acao::Registrada(exe, args) => {
                 shell_execute(owner, &path_wide(exe), args, exe.parent())
             }
+            Acao::Local(exe) => {
+                if !exe.is_file() || !sem_redirecionamento(exe) {
+                    return Err(Error::from(E_ACCESSDENIED));
+                }
+                shell_execute(owner, &path_wide(exe), "", exe.parent())
+            }
             Acao::VerboWindows(item) => crate::ctxmenu::executar_verbo(owner, item, "uninstall"),
             Acao::ReciclarPasta(pasta, exe) => reciclar_pasta(pasta, exe),
         }
     }
 }
 
-/// O catálogo fornece a raiz exclusiva, além do executável que identifica o jogo.
-pub fn plano_jogo_local(pasta: &Path, exe: &Path) -> Option<PlanoDesinstalacao> {
+fn validar_instalacao_local(pasta: &Path, exe: &Path) -> Option<(PathBuf, PathBuf)> {
     let real = caminho_real(pasta)?;
     let alvo = caminho_real(exe)?;
     if !Limites::carregar().pasta_de_app(&real)
         || !dentro(&alvo, &real)
         || !alvo.is_file()
         || !ext(&alvo, "exe")
+        || interpretador(&alvo)
         || !sem_redirecionamento(pasta)
         || !sem_redirecionamento(exe)
     {
         return None;
     }
-    Some(PlanoDesinstalacao(Acao::ReciclarPasta(real, alvo)))
+    Some((real, alvo))
+}
+
+fn desinstalador_local(pasta: &Path, exe: &Path) -> Option<PathBuf> {
+    // Só procurar na raiz identificada: subpastas podem conter redistribuíveis.
+    ["uninstall.exe", "unins000.exe", "uninstaller.exe", "uninst.exe"]
+        .into_iter()
+        .map(|nome| pasta.join(nome))
+        .find(|p| !mesmo_caminho(p, exe) && p.is_file() && sem_redirecionamento(p))
+}
+
+pub fn plano_desinstalador_local(pasta: &Path, exe: &Path) -> Option<PlanoDesinstalacao> {
+    let (pasta, exe) = validar_instalacao_local(pasta, exe)?;
+    let desinstalador = desinstalador_local(&pasta, &exe)?;
+    Some(PlanoDesinstalacao(Acao::Local(desinstalador)))
+}
+
+/// O catálogo fornece a raiz exclusiva, além do executável que identifica o jogo.
+pub fn plano_jogo_local(pasta: &Path, exe: &Path) -> Option<PlanoDesinstalacao> {
+    let (pasta, exe) = validar_instalacao_local(pasta, exe)?;
+    let acao = if let Some(desinstalador) = desinstalador_local(&pasta, &exe) {
+        Acao::Local(desinstalador)
+    } else {
+        Acao::ReciclarPasta(pasta, exe)
+    };
+    Some(PlanoDesinstalacao(acao))
 }
 
 fn sem_redirecionamento(path: &Path) -> bool {
@@ -122,7 +154,9 @@ fn arvore_sem_redirecionamento(pasta: &Path) -> std::io::Result<bool> {
 }
 
 fn reciclar_pasta(pasta: &Path, exe: &Path) -> Result<()> {
-    if plano_jogo_local(pasta, exe).is_none() || !arvore_sem_redirecionamento(pasta)? {
+    if plano_jogo_local(pasta, exe).is_none_or(|plano| plano.pasta_para_reciclar().is_none())
+        || !arvore_sem_redirecionamento(pasta)?
+    {
         return Err(Error::from(E_ACCESSDENIED));
     }
     unsafe {
@@ -589,10 +623,18 @@ impl Limites {
             "games",
             "emulators",
             "portableapps",
+            "portable",
             "tools",
+            "outils",
             "software",
+            "logiciels",
             "downloads",
             "steamlibrary",
+            "epic games",
+            "gog games",
+            "ea games",
+            "xboxgames",
+            "ubisoft games",
         ];
         !p.file_name().is_none_or(|n| {
             pastas_comuns
@@ -1148,6 +1190,32 @@ mod tests {
         assert!(plano_jogo_local(&root, &std::env::current_exe().unwrap()).is_none());
         assert!(plano_jogo_local(root.parent().unwrap().ancestors().last().unwrap(), &app).is_none());
         fs::remove_file(app).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn jogo_local_prefere_desinstalador_na_raiz() {
+        let root = std::env::temp_dir().join(format!("wacos-uninstaller-test-{}", std::process::id()));
+        let redist = root.join("_CommonRedist");
+        fs::create_dir_all(&redist).unwrap();
+        let app = root.join("Game.exe");
+        let bundled = redist.join("uninstall.exe");
+        fs::write(&app, []).unwrap();
+        fs::write(&bundled, []).unwrap();
+        assert!(plano_jogo_local(&root, &app).unwrap().pasta_para_reciclar().is_some());
+
+        for nome in ["uninstall.exe", "unins000.exe"] {
+            let uninstaller = root.join(nome);
+            fs::write(&uninstaller, []).unwrap();
+            let plano = plano_jogo_local(&root, &app).unwrap();
+            assert_eq!(plano.0, Acao::Local(caminho_real(&uninstaller).unwrap()));
+            assert_eq!(plano_desinstalador_local(&root, &app).unwrap().0, plano.0);
+            fs::remove_file(uninstaller).unwrap();
+        }
+
+        fs::remove_file(bundled).unwrap();
+        fs::remove_file(app).unwrap();
+        fs::remove_dir(redist).unwrap();
         fs::remove_dir(root).unwrap();
     }
 
