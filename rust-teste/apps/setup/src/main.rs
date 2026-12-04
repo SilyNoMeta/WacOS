@@ -657,6 +657,24 @@ fn local_package_is_older(package: &str, installed: &str) -> bool {
     matches!((build_number(package), build_number(installed)), (Some(package), Some(installed)) if package < installed)
 }
 
+fn retire_games_launcher(dest: &str) -> std::io::Result<()> {
+    let exe = format!("{dest}\\bin\\WacOSGames.exe");
+    let menu = format!("{}\\{}", programs(), comum::edicao::NOME);
+    for name in ["Games", "Jogos", "Jeux"] {
+        let shortcut = std::path::PathBuf::from(format!("{menu}\\{name}.lnk"));
+        if shortcut.is_file() && comum::acoes_app::ler_lnk(&shortcut).alvo.eq_ignore_ascii_case(&exe) {
+            std::fs::remove_file(&shortcut)?;
+            anota(&format!("atalho de Jogos removido: {}", shortcut.display()));
+        }
+    }
+    match std::fs::remove_file(&exe) {
+        Ok(()) => anota(&format!("executável de Jogos removido: {exe}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
 /// o mesmo que o instalar.ps1. update = só os arquivos (o resto fica como estava)
 fn do_install(update: bool) {
     set_prog(0.02);
@@ -698,6 +716,11 @@ fn do_install(update: bool) {
             done(false);
             return;
         }
+    }
+    if let Err(error) = retire_games_launcher(&dest) {
+        fail(&format!("{}\n{error}", t("Não foi possível remover o aplicativo Jogos antigo.", "Couldn’t remove the old Games app.")));
+        done(false);
+        return;
     }
     set_prog(0.72);
     // 2. o que instalar (modo.txt; a atualização mantém o que estava)
@@ -2256,7 +2279,6 @@ fn main() {
             ("WacOSWeather", "Weather"),
             ("WacOSContacts", "Contacts"),
             ("WacOSPhotos", "Photos"),
-            ("WacOSGames", if comum::idioma::current() == comum::idioma::FR { "Jeux" } else if comum::idioma::pt() { "Jogos" } else { "Games" }),
             ("WacOSTimeMachine", "Time Machine"),
             ("WacOSMusic", "Music"),
             ("WacOSQuickTime", "QuickTime Player"),

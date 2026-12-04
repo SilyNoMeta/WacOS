@@ -262,7 +262,6 @@ pub fn our_name(exe: &str) -> String {
         ("wacosweather.exe", "Clima", "Weather"),
         ("wacoscontacts.exe", "Contatos", "Contacts"),
         ("wacosphotos.exe", "Fotos", "Photos"),
-        ("wacosgames.exe", "Jogos", "Games"),
         ("wacostimemachine.exe", "Time Machine", "Time Machine"),
         ("wacosmusic.exe", "Música", "Music"),
         ("wacosquicktime.exe", "QuickTime Player", "QuickTime Player"),
@@ -581,6 +580,9 @@ pub fn load(finder_exe: &str) {
                 continue;
             }
             let mut x = App { id: p[0].into(), launch: p[1].into(), name: p[2].into(), exe: p.get(3).copied().unwrap_or("").into(), pinned: true, ..Default::default() };
+            if [&x.id, &x.launch, &x.exe].iter().any(|entry| base_name(entry).eq_ignore_ascii_case("WacOSGames.exe")) {
+                continue;
+            }
             x.stack_id = p.get(5).copied().unwrap_or("").into();
             if chrome_exe(&x.exe) {
                 x.chrome_icon = p.get(4).copied().unwrap_or("").into();
@@ -612,7 +614,7 @@ pub fn load(finder_exe: &str) {
             let lnk = format!("{pins}\\{name}");
             let (target, aumid) = read_link(&lnk);
             let t = lower(&target);
-            if t.ends_with("explorer.exe") || lower(&aumid) == "microsoft.windows.explorer" {
+            if t.ends_with("explorer.exe") || base_name(&t) == "wacosgames.exe" || lower(&aumid) == "microsoft.windows.explorer" {
                 continue;
             }
             l.push(App { id: if aumid.is_empty() { t.clone() } else { format!("aumid:{}", lower(&aumid)) }, exe: t, launch: lnk, name: name[..name.len() - 4].into(), pinned: true, ..Default::default() });

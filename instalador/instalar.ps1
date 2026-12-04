@@ -115,7 +115,7 @@ if (Test-Path "$src\cursor-leopard\Leopard") {
 foreach ($pasta in 'bin', 'icones', 'sons', 'tools') {
     if (Test-Path "$src\$pasta") {
         # Grava a versão somente depois que os arquivos da atualização forem copiados.
-        robocopy "$src\$pasta" "$dest\$pasta" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP /XF *.log versao.txt | Out-Null
+        robocopy "$src\$pasta" "$dest\$pasta" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP /XF *.log versao.txt WacOSGames.exe | Out-Null
         if ($LASTEXITCODE -ge 8) { throw "Falha ao copiar ${pasta} (robocopy $LASTEXITCODE)." }
         Anota "copiado: $pasta"
     }
@@ -123,6 +123,22 @@ foreach ($pasta in 'bin', 'icones', 'sons', 'tools') {
 Get-ChildItem $dest -Recurse -File | Unblock-File  # veio da internet/zip: sem o aviso de "arquivo baixado"
 # o hospedeiro de 32 bits virou o rundll32 do Windows (build-12): o exe antigo sai
 Remove-Item "$dest\bin\WacOSWindow32Host.exe" -Force -ErrorAction SilentlyContinue
+# Jogos passou para o Spotlight e o Launchpad. Remover apenas o programa e os atalhos desse destino.
+$gamesAntigo = Join-Path $dest 'bin\WacOSGames.exe'
+$menuApps = Join-Path ([Environment]::GetFolderPath('Programs')) 'WacOS'
+foreach ($nome in 'Games', 'Jogos', 'Jeux') {
+    $atalho = Join-Path $menuApps "$nome.lnk"
+    if (-not (Test-Path -LiteralPath $atalho -PathType Leaf)) { continue }
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($atalho)
+    if ($link.TargetPath -eq $gamesAntigo) {
+        Remove-Item -LiteralPath $atalho -Force
+        Anota "atalho de Jogos removido: $atalho"
+    }
+}
+if (Test-Path -LiteralPath $gamesAntigo -PathType Leaf) {
+    Remove-Item -LiteralPath $gamesAntigo -Force
+    Anota "executável de Jogos removido: $gamesAntigo"
+}
 # o instalador novo (build-15) vai junto: o "Atualizar Agora" do Ajustes abre ele (sem ele, cai neste script)
 if (Test-Path "$src\WacOSSetup.exe") {
     Copy-Item "$src\WacOSSetup.exe" "$dest\WacOSSetup.exe" -Force -ErrorAction Stop
@@ -169,7 +185,7 @@ $catalogo = @(
     'WacOSFinder|Finder', 'WacOSSettings|System Settings', 'WacOSActivityMonitor|Activity Monitor', 'WacOSTerminal|Terminal',
     'WacOSCalculator|Calculator', 'WacOSNotes|Notes', 'WacOSScreenshot|Screenshot', 'WacOSPreview|Preview', 'WacOSReminders|Reminders',
     'WacOSCalendar|Calendar', 'WacOSTextEdit|TextEdit', 'WacOSClock|Clock', 'WacOSWeather|Weather', 'WacOSContacts|Contacts',
-    'WacOSPhotos|Photos', 'WacOSGames|Games', 'WacOSTimeMachine|Time Machine', 'WacOSMusic|Music', 'WacOSQuickTime|QuickTime Player',
+    'WacOSPhotos|Photos', 'WacOSTimeMachine|Time Machine', 'WacOSMusic|Music', 'WacOSQuickTime|QuickTime Player',
     'WacOSForceQuit|Force Quit Applications'
 ) | ForEach-Object { $p = $_ -split '\|'; [pscustomobject]@{ Exe = $p[0]; Nome = $p[1] } } | Where-Object { Test-Path (Join-Path $dest "bin\$($_.Exe).exe") }
 if (-not $Atualizar -and -not $Silencioso) {

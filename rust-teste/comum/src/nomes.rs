@@ -17,7 +17,6 @@ pub const EXE_CLOCK: &str = "WacOSClock.exe";
 pub const EXE_WEATHER: &str = "WacOSWeather.exe";
 pub const EXE_CONTACTS: &str = "WacOSContacts.exe";
 pub const EXE_PHOTOS: &str = "WacOSPhotos.exe";
-pub const EXE_GAMES: &str = "WacOSGames.exe";
 pub const EXE_TIMEMACHINE: &str = "WacOSTimeMachine.exe";
 pub const EXE_MUSIC: &str = "WacOSMusic.exe";
 pub const EXE_QUICKTIME: &str = "WacOSQuickTime.exe";

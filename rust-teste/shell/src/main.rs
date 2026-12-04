@@ -32,6 +32,7 @@ mod instalados;
 mod janelas;
 mod jogo;
 mod jogos;
+mod game_library;
 mod keepawake;
 mod launchpad;
 mod letra;

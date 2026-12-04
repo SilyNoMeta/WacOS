@@ -161,6 +161,7 @@ themes).
 - **Game Mode** like macOS: when a game comes to the front, WacOS turns off what costs the most (real glass, mouse
   effects, Hot Corners, file indexing) until the game quits. Game launchers (Riot Client, EA app, Ubisoft Connect,
   Battle.net and others) don't count as games. System Settings > Energy.
+- **Games** in Launchpad and Spotlight brings together installed games. Store clients appear separately under **Game Launchers**.
 - **Launchpad**: hide any app (right-click > Hide from Launchpad), or all of Windows' system tools at once.
 - **Icon styles** (Default, Dark, Clear, Tinted), accent colors, light and dark appearance.
 - **Customize the desktop** (icon size, grid spacing, text size, widgets), **notifications** (banner duration,

@@ -29,6 +29,8 @@ use comum::*;
 
 use crate::composicao::Composicao;
 use crate::{anim, apps, dock, liquid, log, menubar, shell, spotlight, ui};
+#[path = "game_catalog.rs"]
+pub(crate) mod game_catalog;
 static DESCEU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Clone, Default)]
@@ -52,6 +54,9 @@ fn exe_de(p: &str) -> String {
     }
 }
 fn nome_de(a: &LApp) -> String {
+    if let Some(game) = game_catalog::find(&a.parsing) {
+        return game.display_name();
+    }
     apps::nome_visivel(&a.name, &exe_de(&a.parsing))
 }
 const WM_LP_READY: u32 = WM_APP + 20;
@@ -329,7 +334,7 @@ fn loader() {
                     let a = LApp { name: from_w(name.as_wide()), parsing: from_w(parse.as_wide()), ..Default::default() };
                     CoTaskMemFree(Some(name.0 as *const _));
                     CoTaskMemFree(Some(parse.0 as *const _));
-                    if !skip(&a.name) {
+                    if !skip(&a.name) && !game_catalog::old_games_app(&a.name, &a.parsing) {
                         found.push(a);
                     }
                 }
@@ -340,13 +345,13 @@ fn loader() {
     // Launchpad. Os que faltam entram pelo exe da pasta do Shell.
     {
         let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default();
-        const NOSSOS: [(&str, &str); 19] = [
+        const NOSSOS: [(&str, &str); 18] = [
             ("WacOSFinder", "Finder"), ("WacOSSettings", "System Settings"), ("WacOSActivityMonitor", "Activity Monitor"),
             ("WacOSTerminal", "Terminal"), ("WacOSCalculator", "Calculator"), ("WacOSNotes", "Notes"),
             ("WacOSScreenshot", "Screenshot"), ("WacOSPreview", "Preview"), ("WacOSReminders", "Reminders"),
             ("WacOSCalendar", "Calendar"), ("WacOSTextEdit", "TextEdit"), ("WacOSClock", "Clock"),
             ("WacOSWeather", "Weather"), ("WacOSContacts", "Contacts"), ("WacOSPhotos", "Photos"),
-            ("WacOSGames", "Games"), ("WacOSTimeMachine", "Time Machine"), ("WacOSMusic", "Music"), ("WacOSQuickTime", "QuickTime Player"),
+            ("WacOSTimeMachine", "Time Machine"), ("WacOSMusic", "Music"), ("WacOSQuickTime", "QuickTime Player"),
         ];
         for (exe, nome) in NOSSOS {
             let caminho = dir.join(format!("{exe}.exe"));
@@ -355,13 +360,18 @@ fn loader() {
             }
             let low = format!("{exe}.exe").to_lowercase();
             if !found.iter().any(|a| a.parsing.to_lowercase().ends_with(&low)) {
-                let label = if exe == "WacOSGames" { crate::apps::our_name(nomes::EXE_GAMES) } else { nome.to_string() };
-                found.push(LApp { name: label, parsing: caminho.to_string_lossy().into_owned(), proprio: true, ..Default::default() });
+                found.push(LApp { name: nome.to_string(), parsing: caminho.to_string_lossy().into_owned(), proprio: true, ..Default::default() });
             }
         }
     }
     found.sort_by_key(|a| a.name.to_lowercase());
     found.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
+    if let Some(games) = game_catalog::for_loader(s().foto.is_some() || shell::foto()) {
+        let duplicate = game_catalog::duplicates(&games);
+        found.retain(|a| !duplicate(&a.name, &a.parsing));
+        found.extend(games.iter().map(|g| LApp { name: g.name.clone(), parsing: g.target(), ..Default::default() }));
+        found.sort_by_cached_key(|a| a.name.to_lowercase());
+    }
     // tamanho em que os ícones aparecem (108 de 1080 da altura da tela, com folga): guardar a 256 px custava ~90 MB
     let keep = ((unsafe { GetSystemMetrics(SM_CYSCREEN) } as f32 * 0.1 * 1.15).ceil() as u32).clamp(96, 256);
     // nova leitura: os ícones de quem já estava na lista são reaproveitados (menos quando um ícone próprio mudou)
@@ -388,6 +398,14 @@ fn loader() {
     let foto = s().foto.is_some();
     for a in found.iter_mut() {
         if !a.px.is_empty() || (foto && escondido(&a.name, &a.parsing)) {
+            continue;
+        }
+        if let Some(game) = game_catalog::find(&a.parsing) {
+            if let Some(mut img) = game.icon(256) {
+                ui::trim_to_square(&mut img);
+                ui::downscale(&mut img, keep);
+                (a.w, a.h, a.px) = (img.w, img.h, img.px);
+            }
             continue;
         }
         let png = apps::pack_icon_by_name(&a.name, &exe_de(&a.parsing));
@@ -428,7 +446,10 @@ fn scan() {
         while SCAN_AGAIN.swap(false, Ordering::Relaxed) {
             loader();
         }
-        SCANNING.store(false, Ordering::Relaxed);
+        SCANNING.store(false, Ordering::SeqCst);
+        if SCAN_AGAIN.load(Ordering::SeqCst) {
+            scan();
+        }
     });
 }
 /// a lista nova entra aqui, na thread que cria e desenha os bitmaps
@@ -441,9 +462,11 @@ fn take_pending() {
     }
 }
 // ---- categorias (as fichas do Apps do Tahoe): o Windows não diz a categoria de um app; sai do nome. 0 = todos
-const CATS: [&str; 9] = ["Todos", "Produtividade", "Criatividade", "Utilitários", "Desenvolvimento", "Entretenimento", "Social", "Jogos", "Outros"];
-const NCATS: i32 = 9;
-const WORDS: [&[&str]; 8] = [
+const CATS: [&str; 10] = ["Todos", "Produtividade", "Criatividade", "Utilitários", "Desenvolvimento", "Entretenimento", "Social", "Jogos", "Inicializadores de jogos", "Outros"];
+const NCATS: i32 = CATS.len() as i32;
+const GAMES: i32 = 7;
+const LAUNCHERS: i32 = 8;
+const WORDS: [&[&str]; 7] = [
     &[],
     &["word", "excel", "powerpoint", "outlook", "onenote", "office", "teams", "notion", "notas", "notes", "calendário", "calendar", "mail", "acrobat", "pdf", "to do", "todo", "zoom", "chrome", "edge", "firefox", "opera", "brave", "vivaldi", "navegador"],
     &[
@@ -458,9 +481,14 @@ const WORDS: [&[&str]; 8] = [
     &["visual studio", "vs code", " code", "git", "python", "node", "android studio", "intellij", "pycharm", "docker", "wsl", "ubuntu", "claude", "cursor", "postman", "sql", "unity", "unreal", "godot", "java", "developer", "sdk"],
     &["spotify", "netflix", "prime video", "youtube", "vlc", "música", "music", " tv", "filmes", "movies", "media player", "twitch", "deezer", "disney", "plex", "kindle", "podcast"],
     &["discord", "whatsapp", "telegram", "instagram", "facebook", "messenger", "twitter", " x ", "signal", "skype", "slack", "reddit"],
-    &["steam", "epic games", "xbox", "game", "jogo", "minecraft", "roblox", "battle.net", "riot", "valorant", "league of", "ea app", "ubisoft", "gog", "solitaire", "paciência", "fortnite"],
 ];
-fn category_of(name: &str) -> i32 {
+pub fn category(name: &str, target: &str) -> i32 {
+    if game_catalog::game_target(target) || game_catalog::native_game(target) {
+        return GAMES;
+    }
+    if game_catalog::launcher(name, target) {
+        return LAUNCHERS;
+    }
     let n = format!(" {} ", name.to_lowercase());
     for (k, ws) in WORDS.iter().enumerate().skip(1) {
         if ws.iter().any(|w| n.contains(w)) {
@@ -468,9 +496,6 @@ fn category_of(name: &str) -> i32 {
         }
     }
     NCATS - 1
-}
-pub fn category(name: &str) -> i32 {
-    category_of(name)
 }
 pub fn category_count() -> i32 {
     NCATS
@@ -482,6 +507,10 @@ pub fn category_name(k: i32) -> String {
         String::new()
     }
 }
+pub fn category_matches(selected: i32, name: &str, target: &str) -> bool {
+    selected == 0 || category(name, target) == selected
+}
+
 fn filter() {
     let st = s();
     let q = st.query.to_lowercase();
@@ -489,7 +518,9 @@ fn filter() {
     st.view = (0..st.all.len())
         .filter(|&i| {
             let a = &st.all[i];
-            !(cats && category_of(&a.name) != st.cat) && !escondido(&a.name, &a.parsing) && (q.is_empty() || a.name.to_lowercase().contains(&q))
+            (!cats || category_matches(st.cat, &a.name, &a.parsing))
+                && !escondido(&a.name, &a.parsing)
+                && (q.is_empty() || a.name.to_lowercase().contains(&q) || nome_de(a).to_lowercase().contains(&q))
         })
         .collect();
     st.page = st.page.min(pages() - 1);
@@ -571,12 +602,14 @@ fn cat_rects(g: &Geo) -> Vec<RectF> {
     let tfs = s().tf.as_ref().unwrap().1.clone();
     let (gap, h, y) = (8.0 * g.k, 30.0 * g.k, 80.0 * g.k);
     let w: Vec<f32> = CATS.iter().map(|c| ui::text_width(&tfs, &tr(c)) + 30.0 * g.k).collect();
-    let total: f32 = w.iter().sum::<f32>() + gap * (w.len() - 1) as f32;
+    let total = w.iter().sum::<f32>() + gap * (w.len() - 1) as f32;
+    let scale = ((g.w - 24.0).max(0.0) / total).min(1.0);
+    let total = total * scale;
     let mut x = g.w / 2.0 - total / 2.0;
     w.iter()
         .map(|&wi| {
-            let r = rf(x, y, x + wi, y + h);
-            x += wi + gap;
+            let r = rf(x, y, x + wi * scale, y + h);
+            x += (wi + gap) * scale;
             r
         })
         .collect()
@@ -859,6 +892,14 @@ fn launch(i: usize) {
     }
 }
 fn launch_app(app: &LApp) {
+    if let Some(game) = game_catalog::find(&app.parsing) {
+        close();
+        game.open(false);
+        return;
+    }
+    if game_catalog::game_target(&app.parsing) {
+        return;
+    }
     if app.proprio {
         // app nosso sem atalho: o exe direto
         unsafe {
@@ -965,6 +1006,23 @@ fn right_click(h: HWND, l: LPARAM) {
     }
     let app = st.all[st.view[hit as usize]].clone();
     let (name, exe, parsing) = (&app.name, exe_de(&app.parsing), &app.parsing);
+    if let Some(game) = game_catalog::find(parsing) {
+        let (items, app_menu) = game.menu();
+        match ctxmenu::show_items(h, sp, &items) {
+            1 => launch_app(&app),
+            2 => {
+                ocultar(name);
+                filter();
+                paint();
+            }
+            3 => {
+                close();
+                game.open(true);
+            }
+            command => game.context_action(command, app_menu, close),
+        }
+        return;
+    }
     let menu = crate::app_menu::AppMenu::new(parsing);
     let mut items = vec![MItem::new(tr("Abrir"), 1).icon(0xE8E5)];
     menu.append(&mut items, false);

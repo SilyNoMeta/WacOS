@@ -426,7 +426,6 @@
 { L"Alterar pasta de destino…", L"Changer le dossier de destination…" },
 { L"Restaurar pasta padrão", L"Rétablir le dossier par défaut" },
 { L"Não foi possível acessar a pasta de destino.", L"Impossible d’accéder au dossier de destination." },
-{ L"Jogos|Games", L"Jeux" },
 { L"Jogos", L"Jeux" },
 { L"Mostrar destino no Finder", L"Afficher la cible dans le Finder" },
 { L"Mostrar atalho no Finder", L"Afficher le raccourci dans le Finder" },
@@ -465,3 +464,4 @@
 { L"Cafeína desligada • clique para ativar, clique direito para opções", L"Caféine inactive · Cliquez pour activer, clic droit pour les options" },
 { L"Cafeína ativa • clique para parar, clique direito para opções", L"Caféine active · Cliquez pour arrêter, clic droit pour les options" },
 { L"Parar com bateria fraca (≤ {limite}%)", L"Arrêter sur batterie faible (≤ {limite} %)" },
+{ L"Inicializadores de jogos", L"Lanceurs de jeux" },

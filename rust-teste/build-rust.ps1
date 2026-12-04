@@ -70,7 +70,12 @@ $d64 = Join-Path $tgt $sdll
 $t32 = Join-Path $tgt "i686-pc-windows-msvc\$sdll"
 $bin = Join-Path $dist 'bin'
 New-Item -ItemType Directory -Force $bin | Out-Null
-Get-ChildItem $t64 -Filter 'WacOS*.exe' | Where-Object { -not ($Unica -and $_.Name -eq 'WacOSTroca.exe') } | Copy-Item -Destination $bin -Force  # na única não há outra edição para trocar
+# A pasta de saída pode ainda conter o executável da biblioteca de jogos de uma build anterior.
+$gamesAntigo = Join-Path $bin 'WacOSGames.exe'
+if (Test-Path -LiteralPath $gamesAntigo -PathType Leaf) {
+    Remove-Item -LiteralPath $gamesAntigo -Force
+}
+Get-ChildItem $t64 -Filter 'WacOS*.exe' | Where-Object { $_.Name -ne 'WacOSGames.exe' -and -not ($Unica -and $_.Name -eq 'WacOSTroca.exe') } | Copy-Item -Destination $bin -Force  # na única não há outra edição para trocar
 Copy-Item (Join-Path $d64 'WacOSWindow.dll') $bin -Force
 Copy-Item (Join-Path $d64 'DialogoMac.dll') $bin -Force
 Copy-Item (Join-Path $t32 'WacOSWindow.dll') (Join-Path $bin 'WacOSWindow32.dll') -Force

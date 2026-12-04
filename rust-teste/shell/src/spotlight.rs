@@ -45,6 +45,7 @@ use crate::siri;
 use crate::indice;
 use crate::voz;
 use crate::launchpad;
+use crate::launchpad::game_catalog;
 use crate::quicklook;
 use crate::{anim, apps, backdrop, dock, liquid, log, menubar, shell, sombras::PanelShadow, ui, vidro};
 
@@ -971,7 +972,6 @@ const OWN: &[(&str, &str, &str)] = &[
     (nomes::EXE_WEATHER, "Clima", "weather tempo previsao temperatura chuva"),
     (nomes::EXE_CONTACTS, "Contatos", "contacts agenda telefones pessoas vcard"),
     (nomes::EXE_PHOTOS, "Fotos", "photos imagens galeria fotografias"),
-    (nomes::EXE_GAMES, "Jogos", "jogos jeux games steam gog epic bibliothèque gaming"),
     (nomes::EXE_QUICKTIME, "QuickTime Player", "quicktime video filme player assistir mp4 mov"),
     (nomes::EXE_MUSIC, "Música", "music musicas player mp3 album artista tocar"),
     (nomes::EXE_TIMEMACHINE, "Time Machine", "backup historico de arquivos copia de seguranca restaurar"),
@@ -992,7 +992,7 @@ fn load_apps() {
                     CoTaskMemFree(Some(parse.0 as *const c_void));
                     // atalho do Menu Iniciar para um programa que não existe mais: fica de fora
                     let quebrado = p.as_bytes().get(1) == Some(&b':') && p.as_bytes().get(2) == Some(&b'\\') && !std::path::Path::new(&p).exists();
-                    if !skip(&n) && !quebrado {
+                    if !skip(&n) && !quebrado && !game_catalog::old_games_app(&n, &p) {
                         found.push(LApp { lower: fold(&n), name: n, parsing: p, ..Default::default() });
                     }
                 }
@@ -1014,6 +1014,14 @@ fn load_apps() {
     }
     let selfp = format!("{dir}\\{}", nomes::EXE_SHELL).to_lowercase();
     found.retain(|a| a.parsing.to_lowercase() != selfp && a.name != "WacOS");
+    if let Some(games) = game_catalog::for_loader(shell::foto()) {
+        let duplicate = game_catalog::duplicates(&games);
+        found.retain(|a| !duplicate(&a.name, &a.parsing));
+        found.extend(games.iter().map(|g| {
+            let name = g.display_name();
+            LApp { lower: fold(&name), name, parsing: g.target(), ..Default::default() }
+        }));
+    }
     load_learned();
     let ua = user_assist_counts();
     {
@@ -1058,7 +1066,10 @@ fn scan_apps() {
         while APPS_AGAIN.swap(false, Ordering::Relaxed) {
             load_apps();
         }
-        APPS_SCANNING.store(false, Ordering::Relaxed);
+        APPS_SCANNING.store(false, Ordering::SeqCst);
+        if APPS_AGAIN.load(Ordering::SeqCst) {
+            scan_apps();
+        }
     });
 }
 // ---- calculadora: + - × ÷ ^ %, parênteses, vírgula ou ponto decimal
@@ -1411,27 +1422,34 @@ fn load_icon(r: &Res, key: &str, px: i32) {
     let mut lowres = false;
     match r.kind {
         Kind::App => {
-            let exe = if r.target.to_lowercase().ends_with(".exe") { r.target.clone() } else { String::new() };
-            let png = apps::pack_icon_by_name(&r.name, &exe);
-            if !png.is_empty() {
-                got = ui::load_png(&png);
-            }
-            if got.is_none() {
-                let t = format!("shell:AppsFolder\\{}", r.target);
-                got = ui::shell_image(&t, 256, true).or_else(|| ui::shell_image(&t, px, false)).or_else(|| if exe.is_empty() { None } else { ui::shell_image(&exe, 256, true) });
-                if let Some(mut i) = got.take() {
-                    let before = i.w;
-                    ui::trim_to_square(&mut i);
-                    lowres = i.w < 96 && i.w < before;
-                    if !lowres && framed(i.w, &i.px) {
-                        // só ícone pequeno: no tamanho grande o Windows põe uma moldura; vale o de 48 no quadrado cinza
-                        if let Some(mut s48) = ui::shell_image(&t, 48, true) {
-                            ui::trim_to_square(&mut s48);
-                            i = s48;
+            if let Some(game) = game_catalog::find(&r.target) {
+                got = game.icon(256);
+                if let Some(img) = got.as_mut() {
+                    ui::trim_to_square(img);
+                }
+            } else {
+                let exe = if r.target.to_lowercase().ends_with(".exe") { r.target.clone() } else { String::new() };
+                let png = apps::pack_icon_by_name(&r.name, &exe);
+                if !png.is_empty() {
+                    got = ui::load_png(&png);
+                }
+                if got.is_none() {
+                    let t = format!("shell:AppsFolder\\{}", r.target);
+                    got = ui::shell_image(&t, 256, true).or_else(|| ui::shell_image(&t, px, false)).or_else(|| if exe.is_empty() { None } else { ui::shell_image(&exe, 256, true) });
+                    if let Some(mut i) = got.take() {
+                        let before = i.w;
+                        ui::trim_to_square(&mut i);
+                        lowres = i.w < 96 && i.w < before;
+                        if !lowres && framed(i.w, &i.px) {
+                            // só ícone pequeno: no tamanho grande o Windows põe uma moldura; vale o de 48 no quadrado cinza
+                            if let Some(mut s48) = ui::shell_image(&t, 48, true) {
+                                ui::trim_to_square(&mut s48);
+                                i = s48;
+                            }
+                            lowres = true;
                         }
-                        lowres = true;
+                        got = Some(i);
                     }
-                    got = Some(i);
                 }
             }
         }
@@ -1676,14 +1694,14 @@ fn list_top() -> f32 {
         st.field_h + 1.0 + st.gg_gap + if has_chips() { CHIPS_H } else { 0.0 }
     }
 }
-fn chip_allows(k: Kind, name: &str) -> bool {
+fn chip_allows(k: Kind, name: &str, target: &str) -> bool {
     let st = s();
     let gg_all = liquid::golden() && st.mode == 0;
     if st.chip == 0 || (!mode_panel() && !gg_all) {
         return true;
     }
     if st.mode == 1 {
-        return k != Kind::App || launchpad::category(name) == st.chip;
+        return k != Kind::App || launchpad::category_matches(st.chip, name, target);
     }
     if st.mode == 2 || gg_all {
         const KS: [Kind; 6] = [Kind::Other, Kind::Doc, Kind::Folder, Kind::Image, Kind::Media, Kind::Other];
@@ -1735,7 +1753,7 @@ fn recent_files(max: usize) -> Vec<Res> {
             let tp = from_w(&target);
             let Ok(md) = std::fs::metadata(&tp) else { continue };
             let k = kind_of(&tp, md.is_dir());
-            if !chip_allows(k, "") {
+            if !chip_allows(k, "", "") {
                 continue;
             }
             let (d, n) = tp.rsplit_once('\\').unwrap_or(("", &tp));
@@ -1762,7 +1780,7 @@ fn recent_by_date(max: usize) -> Vec<Res> {
             }
             let full = format!("{dir}\\{n}");
             let k = kind_of(&full, md.is_dir());
-            if !chip_allows(k, "") {
+            if !chip_allows(k, "", "") {
                 continue;
             }
             all.push((md.modified().unwrap_or(std::time::UNIX_EPOCH), res(k, &n, &full, &dir, 0)));
@@ -1866,7 +1884,7 @@ fn build_mode() {
     let st = s();
     match st.mode {
         1 => {
-            let mut v: Vec<Res> = with_dados(|d| d.apps.iter().filter(|a| chip_allows(Kind::App, &a.name) && !launchpad::escondido(&a.name, &a.parsing)).map(|a| res(Kind::App, &a.name, &a.parsing, "", a.usage)).collect());
+            let mut v: Vec<Res> = with_dados(|d| d.apps.iter().filter(|a| chip_allows(Kind::App, &a.name, &a.parsing) && !launchpad::escondido(&a.name, &a.parsing)).map(|a| res(Kind::App, &a.name, &a.parsing, "", a.usage)).collect());
             v.sort_by_key(|a| a.name.to_lowercase());
             if golden_launchpad() && st.chip > 0 && !v.is_empty() {
                 st.rows.push(row(&launchpad::category_name(st.chip), -1, RowType::Head));
@@ -1981,7 +1999,9 @@ fn rebuild() {
                     sc = 95;
                 }
             }
-            if sc == 0 || !chip_allows(Kind::App, &a.name) {
+            if sc == 0 || !chip_allows(Kind::App, &a.name, &a.parsing)
+                || (st.mode == 1 && launchpad::escondido(&a.name, &a.parsing))
+            {
                 continue;
             }
             if sc == 80 {
@@ -2048,7 +2068,7 @@ fn rebuild() {
         }
     }
     if let Some(t) = &top {
-        if !mode_allows(t.kind) || !chip_allows(t.kind, &t.name) {
+        if !mode_allows(t.kind) || !chip_allows(t.kind, &t.name, &t.target) {
             top = None;
         }
     }
@@ -2060,7 +2080,7 @@ fn rebuild() {
         let max = if st.more.contains(&(k as i32)) { 200 } else { max };
         let mut o = Vec::new();
         for r in v {
-            if r.kind != k || !chip_allows(r.kind, &r.name) {
+            if r.kind != k || !chip_allows(r.kind, &r.name, &r.target) {
                 continue;
             }
             if top.as_ref().is_some_and(|t| r.kind == t.kind && r.target == t.target) {
@@ -2839,9 +2859,53 @@ pub fn paint() {
     let _ = pieces;
     backdrop::fade(st.back, fade, scale, st.w * k / 2.0, st.field_h * k / 2.0);
 }
+fn app_chip_strip() -> bool {
+    s().mode == 1 && liquid::on() && has_chips()
+}
+
+fn app_chip_middle(st: &S) -> f32 {
+    if golden_launchpad() { st.field_h + LAUNCHPAD_CHIPS / 2.0 }
+    else { st.field_h + 1.0 + st.gg_gap + CHIPS_H / 2.0 }
+}
+
 fn launchpad_chip_arrows(st: &S) -> (RectF, RectF) {
-    let y = st.field_h + LAUNCHPAD_CHIPS / 2.0;
+    let y = app_chip_middle(st);
     (rf(15.0, y - 14.0, 37.0, y + 14.0), rf(st.w - 39.0, y - 14.0, st.w - 17.0, y + 14.0))
+}
+
+fn clicked_chip(rects: &[RectF], point: Ponto, selected: i32) -> Option<i32> {
+    let hit = rects.iter().position(|r| inside(r, point))? as i32 + 1;
+    Some(if hit == selected { 0 } else { hit })
+}
+
+#[cfg(test)]
+mod game_chip_tests {
+    use super::*;
+
+    #[test]
+    fn clicking_a_category_filters_titles_and_clients_separately() {
+        let empty = rf(0.0, 0.0, 0.0, 0.0);
+        let mut chips = vec![empty; (launchpad::category_count() - 1) as usize];
+        chips[6] = rf(100.0, 20.0, 160.0, 46.0);
+        chips[7] = rf(165.0, 20.0, 306.0, 46.0);
+        let apps = [
+            ("Counter-Strike 2", "launchpad-game:steam:730"),
+            ("GTA VI", "launchpad-game:local:gtavi"),
+            ("Steam", "steam.exe"),
+            ("HoYoPlay", "C:\\Games\\HoYoPlay\\launcher.exe"),
+            ("Steam FPS Monitor", "Steam.App.1011730"),
+        ];
+        let visible = |selected| apps.iter().filter(|(name, target)| launchpad::category_matches(selected, name, target)).count();
+        let games = clicked_chip(&chips, pt(120.0, 33.0), 0).unwrap();
+        assert_eq!(visible(games), 2);
+        assert!(launchpad::category_matches(games, apps[0].0, apps[0].1));
+        assert!(!launchpad::category_matches(games, apps[4].0, apps[4].1));
+        let launchers = clicked_chip(&chips, pt(200.0, 33.0), games).unwrap();
+        assert_eq!(visible(launchers), 2);
+        assert!(launchpad::category_matches(launchers, apps[2].0, apps[2].1));
+        assert_eq!(clicked_chip(&chips, pt(200.0, 33.0), launchers), Some(0));
+        assert_eq!(clicked_chip(&chips, pt(307.0, 33.0), launchers), None);
+    }
 }
 
 fn scroll_launchpad_chips(delta: f32) {
@@ -2874,7 +2938,7 @@ unsafe fn paint_launchpad_chips(dc: &ID2D1DeviceContext, rt: &ID2D1RenderTarget,
             st.chip_offset = st.chip_offset.max(to - (right - left)).min(from).min(st.chip_max_offset);
         }
     }
-    let middle = st.field_h + LAUNCHPAD_CHIPS / 2.0;
+    let middle = app_chip_middle(st);
     let mut x = left - st.chip_offset;
     st.chip_r.clear();
     dc.PushAxisAlignedClip(&rf(left, middle - 15.0, right, middle + 15.0), D2D1_ANTIALIAS_MODE_ALIASED);
@@ -3175,7 +3239,7 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext, in_glass: bool, fade: f32, scale: f3
             dc.SetTransform(&mat::mul(&mat::trans(0.0, if gg { 0.0 } else { (1.0 - lin) * 10.0 }), &list_old));
             push_op(dc, (if gg { 1.0 } else { lin }) * gg_in, None);
         }
-        if launchpad && has_chips() {
+        if app_chip_strip() {
             paint_launchpad_chips(dc, &rt, &br, &p, dark);
         } else if has_chips() {
             // Tahoe: fileira de filtros (categorias / tipos), pílulas de vidro fracas
@@ -3900,7 +3964,13 @@ fn open_result(r: Res, reveal: bool) {
     let st = s();
     if r.kind == Kind::App && reveal {
         close(false);
-        crate::app_menu::reveal(&r.target);
+        if game_catalog::game_target(&r.target) {
+            if let Some(game) = game_catalog::find(&r.target) {
+                game.open(true);
+            }
+        } else {
+            crate::app_menu::reveal(&r.target);
+        }
         return;
     }
     match r.kind {
@@ -3943,6 +4013,12 @@ fn open_result(r: Res, reveal: bool) {
     crate::apps::espera_abrir(); // o app aberto fica na frente quando o Spotlight some (issue #268)
     match r.kind {
         Kind::App => {
+            if game_catalog::game_target(&r.target) {
+                if let Some(game) = game_catalog::find(&r.target) {
+                    game.open(false);
+                }
+                return;
+            }
             let target = format!("shell:AppsFolder\\{}", r.target);
             if !reveal && r.target.contains(":\\") && r.target.to_lowercase().ends_with(".exe") {
                 if r.target.to_lowercase().ends_with(&nomes::EXE_SETTINGS.to_lowercase()) {
@@ -4220,6 +4296,16 @@ fn row_menu(h: HWND, l: LPARAM, i: i32) {
         let _ = comum::windows::Win32::Graphics::Gdi::ClientToScreen(h, &mut sp);
     }
     if r.kind == Kind::App {
+        if let Some(game) = game_catalog::find(&r.target) {
+            let (items, app_menu) = game.menu();
+            match ctxmenu::show_items(h, sp, &items) {
+                1 => open_result(r, false),
+                2 => hide_named_app(&r.name),
+                3 => open_result(r, true),
+                command => game.context_action(command, app_menu, || close(false)),
+            }
+            return;
+        }
         let menu = crate::app_menu::AppMenu::new(&r.target);
         let mut items = vec![MItem::new(tr("Abrir"), 1).shortcut("Enter").icon(0xE8E5)];
         menu.append(&mut items, true);
@@ -4472,7 +4558,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                     }
                 }
                 VK_RETURN => open_row(st.sel, ctrl),
-                VK_PRIOR | VK_NEXT if ctrl && golden_launchpad() && has_chips() => {
+                VK_PRIOR | VK_NEXT if ctrl && app_chip_strip() => {
                     let step = if VIRTUAL_KEY(vk) == VK_PRIOR { -1 } else { 1 };
                     st.chip = (st.chip + step).rem_euclid(launchpad::category_count());
                     if st.chip == 0 { st.chip_offset = 0.0; }
@@ -4610,15 +4696,15 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
                 return LRESULT(0);
             }
             if has_chips() && p.y > st.field_h && p.y < list_top() {
-                if golden_launchpad() && st.chip_max_offset > 0.0 {
+                if app_chip_strip() && st.chip_max_offset > 0.0 {
                     let (left, right) = launchpad_chip_arrows(st);
                     if inside(&left, p) || inside(&right, p) {
                         scroll_launchpad_chips(if inside(&left, p) { -155.0 } else { 155.0 });
                         return LRESULT(0);
                     }
                 }
-                if let Some(c) = st.chip_r.iter().position(|r| inside(r, p)) {
-                    st.chip = if st.chip == c as i32 + 1 { 0 } else { c as i32 + 1 };
+                if let Some(chip) = clicked_chip(&st.chip_r, p, st.chip) {
+                    st.chip = chip;
                     st.scroll = 0.0;
                     if golden_launchpad() { st.scroll_now = 0.0; }
                     mode_changed();
@@ -4709,7 +4795,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
             if liquid::on() && st.open {
                 let was = st.sp_hover.y >= 0.0 && st.sp_hover.y < st.field_h;
                 let now = p.y < st.field_h;
-                let chip_hover_changed = golden_launchpad() && has_chips() && {
+                let chip_hover_changed = app_chip_strip() && {
                     let hover = |point| {
                         let (left, right) = launchpad_chip_arrows(st);
                         if inside(&left, point) { Some(usize::MAX - 1) }
@@ -4855,13 +4941,13 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, mut l: LPARAM) -> LR
             paint();
             return LRESULT(0);
         }
-        WM_MOUSEHWHEEL if golden_launchpad() && has_chips() => {
+        WM_MOUSEHWHEEL if app_chip_strip() => {
             let steps = ((w.0 >> 16) as i16) as f32 / 120.0;
             scroll_launchpad_chips(steps * 80.0);
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
-            if golden_launchpad() && has_chips() && st.chip_max_offset > 0.0 {
+            if app_chip_strip() && st.chip_max_offset > 0.0 {
                 let mut mouse = POINT { x: get_x_lparam(l), y: get_y_lparam(l) };
                 let _ = ScreenToClient(h, &mut mouse);
                 let y = mouse.y as f32 / sc();

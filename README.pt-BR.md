@@ -124,6 +124,7 @@ O visual Aqua de 2007, desenhado do zero (sem reutilizar elementos dos temas mod
 - **Gerenciamento de memória como no macOS**: pressão de memória, App Nap e memória recuperável.
 - **Temas**: macOS 27 Golden Gate, macOS Tahoe, macOS Sequoia e Mac OS X Leopard.
 - **Dynamic Island** (opcional, Ajustes do Sistema > Central de Controle): música, temporizadores, notificações e volume em uma cápsula ou em um **recorte** na parte superior da tela, além de um **histórico da área de transferência** com suas últimas 20 cópias (textos e arquivos), mantido entre reinicializações e criptografado para seu usuário do Windows.
+- **Jogos** no Launchpad e no Spotlight reúne os jogos instalados. Os clientes das lojas ficam em **Inicializadores de jogos**.
 - **Modo de Jogo** como no macOS: quando um jogo fica em primeiro plano, o WacOS desativa os recursos que mais consomem recursos (vidro real, efeitos do mouse, Cantos Ativos e indexação de arquivos) até que o jogo seja encerrado. Inicializadores de jogos (Riot Client, EA app, Ubisoft Connect, Battle.net e outros) não são considerados jogos. Ajustes do Sistema > Energia.
 - **Launchpad**: oculte qualquer aplicativo (clique com o botão direito > Ocultar do Launchpad) ou todas as ferramentas de sistema do Windows de uma só vez.
 - **Estilos de ícones** (Padrão, Escuro, Transparente e Colorido), cores de destaque e aparência clara e escura.

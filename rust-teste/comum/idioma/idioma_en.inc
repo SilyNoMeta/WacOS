@@ -621,7 +621,6 @@
 { L"Alterar pasta de destino…", L"Change Destination Folder…" },
 { L"Restaurar pasta padrão", L"Reset to Default Folder" },
 { L"Não foi possível acessar a pasta de destino.", L"The destination folder could not be accessed." },
-{ L"Jogos|Games", L"Games" },
 { L"Jogos", L"Games" },
 { L"Mostrar destino no Finder", L"Show Target in Finder" },
 { L"Mostrar atalho no Finder", L"Show Shortcut in Finder" },
@@ -660,3 +659,4 @@
 { L"Cafeína desligada • clique para ativar, clique direito para opções", L"Caffeine is off · Click to start, right-click for options" },
 { L"Cafeína ativa • clique para parar, clique direito para opções", L"Caffeine is on · Click to stop, right-click for options" },
 { L"Parar com bateria fraca (≤ {limite}%)", L"Stop on low battery (≤ {limite}%)" },
+{ L"Inicializadores de jogos", L"Game Launchers" },
