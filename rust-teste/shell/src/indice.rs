@@ -6,7 +6,9 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ffi::OsStr;
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -19,7 +21,7 @@ use comum::windows::Win32::System::Threading::*;
 use comum::windows::Win32::UI::Shell::*;
 use comum::*;
 
-use crate::{jogo, log};
+use crate::{game_library::{indexed_candidate_name, manifest_watch_dirs}, jogo, launchpad::game_catalog, log};
 
 const ROOT: u32 = u32::MAX;
 const LOCAL: u32 = 0x8000_0000;
@@ -56,6 +58,7 @@ static READY: AtomicBool = AtomicBool::new(false);
 static DEAD: AtomicU64 = AtomicU64::new(0);
 static ULTIMA_COMPLETA: AtomicU64 = AtomicU64::new(0);
 static FILE: OnceLock<String> = OnceLock::new();
+static INSTALLED_CHANGED: AtomicBool = AtomicBool::new(false);
 const PREFIX_CACHE_SIZE: usize = 6;
 const PREFIX_CANDIDATE_LIMIT: usize = 180_000;
 struct Prefix {
@@ -152,23 +155,65 @@ fn roots() -> Vec<(String, bool)> {
 fn ft(f: &FILETIME) -> u64 {
     ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64
 }
+fn local_volumes() -> Vec<(PathBuf, u32)> {
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26)
+        .filter(|&d| mask & (1 << d) != 0)
+        .filter_map(|d| {
+            let root = format!("{}:\\", (b'A' + d as u8) as char);
+            let wide = wz(&root);
+            if !matches!(unsafe { GetDriveTypeW(pc(&wide)) }, 2 | 3) {
+                return None; // DRIVE_REMOVABLE or DRIVE_FIXED
+            }
+            let mut serial = 0;
+            unsafe { GetVolumeInformationW(pc(&wide), None, Some(&mut serial), None, None, None) }.ok()?;
+            Some((PathBuf::from(root), serial))
+        })
+        .collect()
+}
+
+fn game_dir(name: &str, path: &str, top: bool) -> bool {
+    let excluded = [
+        ".git", ".svn", ".hg", ".cache", ".vs", ".venv", "__pycache__", "node_modules", "$Recycle.Bin",
+        "System Volume Information", "$WinREAgent", "$SysReset", "Windows.old", "$WINDOWS.~BT",
+        "$WINDOWS.~WS", "$GetCurrent", "Recovery", "PerfLogs", "Config.Msi", "MSOCache", "AppData",
+        "WindowsApps", "steamapps",
+    ];
+    static WINDOWS: OnceLock<Option<String>> = OnceLock::new();
+    !excluded.iter().any(|entry| name.eq_ignore_ascii_case(entry))
+        && !(top && name.eq_ignore_ascii_case("ProgramData"))
+        && !WINDOWS.get_or_init(|| std::env::var("SystemRoot").ok())
+            .as_ref().is_some_and(|windows| path.eq_ignore_ascii_case(windows))
+}
+
 /// filhos de uma pasta, com os filtros da varredura (sem pastas do sistema, junções e as puladas)
 fn list(path: &str, top: bool, profile: bool, mut f: impl FnMut(&[u16], bool, u64)) {
+    list_raw(path, |name, attr, mtime| {
+        let dir = attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+        if !dir || (attr & (FILE_ATTRIBUTE_SYSTEM.0 | FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
+            && !skip_dir(&String::from_utf16_lossy(name), top, profile))
+        {
+            f(name, dir, mtime);
+        }
+    });
+}
+
+fn list_raw(path: &str, mut f: impl FnMut(&[u16], u32, u64)) -> bool {
+    let path = path.trim_end_matches('\\');
+    let pattern = if path.len() > 240 && path.as_bytes().get(1) == Some(&b':') {
+        format!("\\\\?\\{path}\\*")
+    } else {
+        format!("{path}\\*")
+    };
     unsafe {
         let mut fd = WIN32_FIND_DATAW::default();
-        let Ok(h) = FindFirstFileExW(pc(&wz(&format!("{path}\\*"))), FindExInfoBasic, &mut fd as *mut _ as *mut _, FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH) else { return };
+        let Ok(h) = FindFirstFileExW(pc(&wz(&pattern)), FindExInfoBasic, &mut fd as *mut _ as *mut _, FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH) else { return false };
         loop {
             let n = fd.cFileName.iter().position(|&c| c == 0).unwrap_or(260);
             let name = &fd.cFileName[..n];
             let dot = name == [b'.' as u16] || name == [b'.' as u16, b'.' as u16];
-            let attr = fd.dwFileAttributes;
-            let dir = attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
-            let skip = dot
-                || (dir && attr & FILE_ATTRIBUTE_SYSTEM.0 != 0)
-                || (dir && attr & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0) // junções (evita voltas)
-                || (dir && skip_dir(&String::from_utf16_lossy(name), top, profile));
-            if !skip {
-                f(name, dir, ft(&fd.ftLastWriteTime));
+            if !dot {
+                f(name, fd.dwFileAttributes, ft(&fd.ftLastWriteTime));
             }
             if FindNextFileW(h, &mut fd).is_err() {
                 break;
@@ -176,6 +221,7 @@ fn list(path: &str, top: bool, profile: bool, mut f: impl FnMut(&[u16], bool, u6
         }
         let _ = FindClose(h);
     }
+    true
 }
 fn path_join(p: &str, n: &[u16]) -> String {
     format!("{p}\\{}", String::from_utf16_lossy(n))
@@ -195,11 +241,58 @@ fn crawl_from(ix: &mut Index, parent_ref: u32, path: &str, top: bool, profile: b
     }
 }
 fn crawl(ix: &mut Index, root: &str, profile: bool) {
+    let root_id = push_root(ix, root);
+    crawl_from(ix, root_id, root, true, profile);
+}
+fn push_root(ix: &mut Index, root: &str) -> u32 {
     let root_id = ix.nodes.len() as u32;
     let w_: Vec<u16> = root.encode_utf16().collect();
     ix.nodes.push(Node { parent: ROOT, name: ix.names.len() as u32, len: w_.len() as u16, dir: 1, mtime: 0 });
     ix.names.extend_from_slice(&w_);
-    crawl_from(ix, root_id, root, true, profile);
+    root_id
+}
+
+/// Percorre os mesmos diretórios uma vez. Diretórios exclusivos dos jogos não entram no Spotlight.
+fn crawl_games(
+    ix: &mut Index,
+    parent: Option<u32>,
+    root: &str,
+    profile: bool,
+    game_root: bool,
+    skip_profile: Option<&str>,
+    paths: &mut Vec<PathBuf>,
+) -> bool {
+    let mut stack = vec![(parent, root.to_owned(), true, true)];
+    let mut root_opened = false;
+    while let Some((parent, path, top, collect)) = stack.pop() {
+        let opened = list_raw(&path, |name, attr, mtime| {
+            let dir = attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+            let ordinary = attr & (FILE_ATTRIBUTE_SYSTEM.0 | FILE_ATTRIBUTE_REPARSE_POINT.0) == 0;
+            let label = String::from_utf16_lossy(name);
+            let indexed = parent.filter(|id| !dir || (ordinary && !skip_dir(&label, top && id & LOCAL == 0, profile)));
+            let child = indexed.map(|parent| {
+                let id = ix.nodes.len() as u32;
+                ix.nodes.push(Node { parent, name: ix.names.len() as u32, len: name.len() as u16, dir: dir as u16, mtime });
+                ix.names.extend_from_slice(name);
+                id | (parent & LOCAL)
+            });
+            if dir && (ordinary || child.is_some()) && (child.is_some() || collect) {
+                let next = path_join(&path, name);
+                let collect = collect
+                    && game_dir(&label, &next, top && game_root)
+                    && !skip_profile.is_some_and(|profile| next.eq_ignore_ascii_case(profile));
+                if child.is_some() || collect {
+                    stack.push((child, next, false, collect));
+                }
+            } else if !dir && collect && ordinary && indexed_candidate_name(OsStr::new(&label)) {
+                paths.push(PathBuf::from(path_join(&path, name)));
+            }
+        });
+        if top {
+            root_opened = opened;
+        }
+    }
+    root_opened
 }
 fn name_of(ix: &Index, n: &Node) -> String {
     String::from_utf16_lossy(&ix.names[n.name as usize..n.name as usize + n.len as usize])
@@ -256,14 +349,34 @@ fn load(ix: &mut Index) -> bool {
     let sb = unsafe { std::slice::from_raw_parts_mut(ix.names.as_mut_ptr() as *mut u8, ix.names.len() * 2) };
     f.read_exact(nb).is_ok() && f.read_exact(sb).is_ok()
 }
-fn rebuild() {
+fn rebuild(volumes: &[(PathBuf, u32)]) {
     let t0 = unsafe { GetTickCount() };
     let mut ix = Index { nodes: Vec::with_capacity(200_000), names: Vec::new() };
     let mut per_root = String::new();
-    for (root, profile) in roots() {
+    let mut paths = Vec::new();
+    let rts = roots();
+    let profile = rts.iter().find(|(_, profile)| *profile).map(|(root, _)| root.as_str());
+    if let Some(profile) = profile {
+        let id = push_root(&mut ix, profile);
+        if volumes.iter().any(|(root, _)| contains_path(root, Path::new(profile))) {
+            crawl_games(&mut ix, Some(id), profile, true, false, None, &mut paths);
+            if let Some(programs) = local_programs(volumes) {
+                crawl_games(&mut ix, None, &programs, false, false, None, &mut paths);
+            }
+        } else {
+            crawl_from(&mut ix, id, profile, true, true);
+        }
+    }
+    let mut scopes = Vec::new();
+    for (volume, _) in volumes {
+        let root = volume.to_str().unwrap().trim_end_matches('\\');
         let before = ix.nodes.len();
-        crawl(&mut ix, &root, profile);
-        per_root += &format!(" {} {}", if profile { "usuário" } else { &root }, ix.nodes.len() - before);
+        let parent = rts.iter().any(|(indexed, profile)| !profile && indexed == root)
+            .then(|| push_root(&mut ix, root));
+        if crawl_games(&mut ix, parent, root, false, true, profile, &mut paths) {
+            scopes.push(volume.clone());
+        }
+        per_root += &format!(" {root} {}", ix.nodes.len() - before);
     }
     let n = ix.nodes.len();
     ix.nodes.shrink_to_fit(); // sem a folga do crescimento
@@ -274,6 +387,137 @@ fn rebuild() {
     DEAD.store(0, Ordering::Relaxed);
     READY.store(true, Ordering::Relaxed);
     log!("índice: {n} itens em {} ms ({per_root})", unsafe { GetTickCount() } - t0);
+    game_catalog::refresh_all_indexed(paths, scopes, volumes.to_vec());
+}
+
+fn local_programs(volumes: &[(PathBuf, u32)]) -> Option<String> {
+    let path = PathBuf::from(known(&FOLDERID_LocalAppData)).join("Programs");
+    if path.is_absolute() && volumes.iter().any(|(volume, _)| contains_path(volume, &path)) {
+        return path.into_os_string().into_string().ok();
+    }
+    None
+}
+
+fn contains_path(parent: &Path, path: &Path) -> bool {
+    let mut path = path.components();
+    parent.components().all(|component| {
+        path.next().is_some_and(|next| {
+            component.as_os_str().eq_ignore_ascii_case(next.as_os_str())
+        })
+    })
+}
+
+fn games_from_index(ix: &Index, volumes: &[PathBuf]) -> Vec<PathBuf> {
+    let mut included = Vec::with_capacity(ix.nodes.len());
+    let mut paths = Vec::new();
+    for (id, node) in ix.nodes.iter().enumerate() {
+        let valid = node.len != 0 && node.name as usize + node.len as usize <= ix.names.len();
+        let include = valid && if node.parent == ROOT {
+            let root = name_of(ix, node);
+            let root = if root.ends_with(':') { PathBuf::from(format!("{root}\\")) } else { PathBuf::from(root) };
+            volumes.iter().any(|volume| contains_path(volume, &root))
+        } else {
+            included.get(node.parent as usize).copied().unwrap_or(false)
+        };
+        included.push(include);
+        if include && node.parent != ROOT && node.dir == 0
+            && indexed_candidate_name(OsStr::new(&name_of(ix, node)))
+        {
+            paths.push(PathBuf::from(path_of(ix, id as u32)));
+        }
+    }
+    paths
+}
+
+/// Na migração, reutiliza os arquivos já indexados e completa as áreas excluídas do Spotlight.
+fn games_from_existing_index(volumes: &[(PathBuf, u32)]) {
+    let rts = roots();
+    let fixed: Vec<_> = volumes.iter().filter(|(volume, _)| {
+        rts.iter().any(|(root, profile)| !profile && volume.to_string_lossy().trim_end_matches('\\') == root)
+    }).map(|(volume, _)| volume.clone()).collect();
+    let mut paths = games_from_index(&IDX.read().unwrap(), &fixed);
+    let mut scratch = Index::default();
+    let profile = rts.iter().find(|(_, profile)| *profile).map(|(root, _)| root.as_str());
+    if let Some(programs) = local_programs(volumes) {
+        crawl_games(&mut scratch, None, &programs, false, false, None, &mut paths);
+    }
+    let mut scopes = Vec::new();
+    for (volume, _) in volumes {
+        let root = volume.to_str().unwrap().trim_end_matches('\\');
+        let opened = if fixed.contains(volume) {
+            list_raw(root, |name, attr, _| {
+                let label = String::from_utf16_lossy(name);
+                let next = path_join(root, name);
+                if attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+                    && attr & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+                    && (attr & FILE_ATTRIBUTE_SYSTEM.0 != 0 || skip_dir(&label, true, false))
+                    && game_dir(&label, &next, true)
+                    && !profile.is_some_and(|profile| next.eq_ignore_ascii_case(profile))
+                {
+                    crawl_games(&mut scratch, None, &next, false, false, profile, &mut paths);
+                }
+            })
+        } else {
+            crawl_games(&mut scratch, None, root, false, true, None, &mut paths)
+        };
+        if opened {
+            scopes.push(volume.clone());
+        }
+    }
+    game_catalog::refresh_indexed(paths, scopes, volumes.to_vec());
+}
+
+/// Só os volumes que entraram ou mudaram de identidade precisam ser lidos do disco.
+fn volumes_changed(previous: &[(PathBuf, u32)], current: &[(PathBuf, u32)]) {
+    let rts = roots();
+    let mut added = Index::default();
+    let mut scopes = Vec::new();
+    let mut paths = Vec::new();
+    let added_volumes: Vec<_> = current.iter().filter(|volume| !previous.contains(volume)).cloned().collect();
+    if let Some(programs) = local_programs(&added_volumes) {
+        crawl_games(&mut added, None, &programs, false, false, None, &mut paths);
+    }
+    for (volume, _) in &added_volumes {
+        let root = volume.to_str().unwrap().trim_end_matches('\\');
+        let parent = rts.iter().any(|(indexed, profile)| !profile && indexed == root)
+            .then(|| push_root(&mut added, root));
+        if crawl_games(&mut added, parent, root, false, true, None, &mut paths) {
+            scopes.push(volume.clone());
+        }
+    }
+
+    let removed: Vec<_> = previous.iter().filter(|volume| !current.contains(volume))
+        .map(|(root, _)| root.to_string_lossy().trim_end_matches('\\').to_owned()).collect();
+    if !removed.is_empty() || !added.nodes.is_empty() {
+        let mut ix = IDX.write().unwrap();
+        let mut gone = Vec::with_capacity(ix.nodes.len());
+        for id in 0..ix.nodes.len() {
+            let node = &ix.nodes[id];
+            let dead = if node.parent == ROOT {
+                removed.iter().any(|root| root.eq_ignore_ascii_case(&name_of(&ix, node)))
+            } else {
+                gone.get(node.parent as usize).copied().unwrap_or(false)
+            };
+            gone.push(dead);
+            if dead && ix.nodes[id].len > 0 {
+                ix.nodes[id].len = 0;
+                ix.nodes[id].dir = 0;
+                DEAD.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let base = ix.nodes.len() as u32;
+        let name_base = ix.names.len() as u32;
+        ix.nodes.extend(added.nodes.into_iter().map(|mut node| {
+            if node.parent != ROOT {
+                node.parent += base;
+            }
+            node.name += name_base;
+            node
+        }));
+        ix.names.extend_from_slice(&added.names);
+        clear_prefixes();
+    }
+    game_catalog::refresh_indexed(paths, scopes, current.to_vec());
 }
 // ---- atualização só do que mudou: o aviso diz QUAL pasta mudou; só os filhos dela são relidos e comparados. O que
 // sumiu fica apagado (nome vazio: a busca pula); o que é novo entra no fim. A varredura completa só volta para limpar
@@ -300,7 +544,12 @@ fn relevant(rel: &str, profile: bool) -> bool {
     false
 }
 /// relê os filhos destas pastas e aplica a diferença no índice. false: não deu (refazer tudo)
-fn incremental(dirs: &[String]) -> bool {
+fn incremental(
+    dirs: &[String],
+    volumes: &[(PathBuf, u32)],
+    game_paths: &mut Vec<PathBuf>,
+    game_scopes: &mut Vec<PathBuf>,
+) -> bool {
     let t0 = unsafe { GetTickCount() };
     let rts = roots();
     struct Target {
@@ -400,7 +649,16 @@ fn incremental(dirs: &[String]) -> bool {
             add.nodes.push(Node { parent: t.id, name: add.names.len() as u32, len: n.len() as u16, dir: dir as u16, mtime: mt });
             add.names.extend_from_slice(n);
             if dir {
-                crawl_from(&mut add, id | LOCAL, &path_join(&t.path, n), false, t.profile);
+                let path = path_join(&t.path, n);
+                if game_dir(&key, &path, false)
+                    && volumes.iter().any(|(root, _)| contains_path(root, Path::new(&path)))
+                {
+                    if crawl_games(&mut add, Some(id | LOCAL), &path, t.profile, false, None, game_paths) {
+                        game_scopes.push(PathBuf::from(path));
+                    }
+                } else {
+                    crawl_from(&mut add, id | LOCAL, &path, false, t.profile);
+                }
             }
         });
         for (k, v) in &old {
@@ -471,27 +729,32 @@ struct Watch {
     ov: Box<OVERLAPPED>,
     base: String,
     root: String,
-    profile: bool,
+    profile: Option<bool>,
     recursive: bool,
+    installed: bool,
     buf: Vec<u8>,
 }
 fn arm(w_: &mut Watch) -> bool {
     unsafe {
         let _ = ResetEvent(w_.ev);
         *w_.ov = OVERLAPPED { hEvent: w_.ev, ..Default::default() };
-        ReadDirectoryChangesW(w_.dir, w_.buf.as_mut_ptr() as *mut _, w_.buf.len() as u32, w_.recursive, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME, None, Some(&mut *w_.ov), None).is_ok()
+        let mut filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME;
+        if w_.installed {
+            filter |= FILE_NOTIFY_CHANGE_LAST_WRITE;
+        }
+        ReadDirectoryChangesW(w_.dir, w_.buf.as_mut_ptr() as *mut _, w_.buf.len() as u32, w_.recursive, filter, None, Some(&mut *w_.ov), None).is_ok()
     }
 }
-fn make_watches() -> Vec<Watch> {
+fn make_watches(volumes: &[(PathBuf, u32)], manifests: &[PathBuf]) -> Vec<Watch> {
     let mut ws: Vec<Watch> = Vec::new();
-    let add = |ws: &mut Vec<Watch>, path: String, root: &str, profile: bool, rec: bool| {
-        if ws.len() >= 64 {
-            return; // MAXIMUM_WAIT_OBJECTS
-        }
+    let add = |ws: &mut Vec<Watch>, path: String, root: &str, profile: Option<bool>, rec: bool, installed: bool| {
         unsafe {
             let Ok(d) = CreateFileW(pc(&wz(&path)), FILE_LIST_DIRECTORY.0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, None) else { return };
-            let ev = CreateEventW(None, true, false, None).unwrap_or_default();
-            let mut w_ = Watch { dir: d, ev, ov: Box::default(), base: path, root: root.to_string(), profile, recursive: rec, buf: vec![0u8; 64 * 1024] };
+            let Ok(ev) = CreateEventW(None, true, false, None) else {
+                let _ = CloseHandle(d);
+                return;
+            };
+            let mut w_ = Watch { dir: d, ev, ov: Box::default(), base: path, root: root.to_string(), profile, recursive: rec, installed, buf: vec![0u8; 64 * 1024] };
             if !arm(&mut w_) {
                 let _ = CloseHandle(w_.dir);
                 let _ = CloseHandle(w_.ev);
@@ -500,8 +763,22 @@ fn make_watches() -> Vec<Watch> {
             ws.push(w_);
         }
     };
+    for path in manifests {
+        if let Some(path) = path.to_str() {
+            add(&mut ws, path.to_owned(), path, None, false, true);
+        }
+    }
+    if let Some(programs) = local_programs(volumes) {
+        add(&mut ws, programs.clone(), &programs, None, true, false);
+    }
+    for (volume, _) in volumes {
+        let root = volume.to_str().unwrap();
+        if unsafe { GetDriveTypeW(pc(&wz(root))) } == 2 {
+            add(&mut ws, root.to_owned(), root.trim_end_matches('\\'), None, true, false);
+        }
+    }
     for (root, profile) in roots() {
-        add(&mut ws, format!("{root}\\"), &root, profile, false); // a própria raiz, sem subpastas
+        add(&mut ws, format!("{root}\\"), &root, Some(profile), false, false); // a própria raiz, sem subpastas
         let Ok(rd) = std::fs::read_dir(format!("{root}\\")) else { continue };
         for e in rd.flatten() {
             let Ok(md) = e.metadata() else { continue };
@@ -512,17 +789,104 @@ fn make_watches() -> Vec<Watch> {
             }
             let n = e.file_name().to_string_lossy().to_string();
             if skip_dir(&n, true, profile) {
+                let path = format!("{root}\\{n}");
+                if !profile && game_dir(&n, &path, true)
+                    && !n.eq_ignore_ascii_case("Users")
+                {
+                    add(&mut ws, path, &root, None, true, false);
+                }
                 continue;
             }
-            add(&mut ws, format!("{root}\\{n}"), &root, profile, true);
+            add(&mut ws, format!("{root}\\{n}"), &root, Some(profile), true, false);
         }
     }
     ws
+}
+fn wait_watch(ws: &[Watch], cursor: &mut usize) -> Option<usize> {
+    const GROUP_SIZE: usize = 64; // MAXIMUM_WAIT_OBJECTS
+    let groups = ws.len().div_ceil(GROUP_SIZE);
+    if groups == 0 {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        return None;
+    }
+    let start = *cursor % groups;
+    for step in 0..groups {
+        let group = (start + step) % groups;
+        let base = group * GROUP_SIZE;
+        let evs: Vec<_> = ws[base..ws.len().min(base + GROUP_SIZE)].iter().map(|watch| watch.ev).collect();
+        let timeout = if groups == 1 { 2000 } else if step == 0 { 125 } else { 0 };
+        let result = unsafe { WaitForMultipleObjects(&evs, false, timeout) }.0 as usize;
+        if result < evs.len() {
+            *cursor = group + 1;
+            return Some(base + result);
+        }
+    }
+    None
+}
+fn game_change_scope(path: &Path) -> PathBuf {
+    let Some(name) = path.file_name() else { return path.to_path_buf() };
+    let mut scope = if indexed_candidate_name(name) { path.parent().unwrap_or(path) } else { path };
+    let mut unreal = false;
+    // Os marcadores e executáveis de Unreal e Unity ficam às vezes em subpastas do jogo.
+    while scope.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        unreal |= matches!(name.as_str(), "binaries" | "paks");
+        matches!(name.as_str(), "binaries" | "win64" | "win32" | "x64" | "x86" | "plugins" | "mono" | "data" | "paks" | "content" | "projectsettings")
+            || name.ends_with("_data")
+    }) {
+        scope = scope.parent().unwrap();
+    }
+    if unreal {
+        if let Some(enclosing) = scope.parent().filter(|parent| parent.join("Engine").is_dir()) {
+            scope = enclosing;
+        }
+    }
+    scope.to_path_buf()
+}
+
+fn refresh_game_changes(
+    changes: &BTreeSet<PathBuf>,
+    volumes: &[(PathBuf, u32)],
+    mut paths: Vec<PathBuf>,
+    mut scopes: Vec<PathBuf>,
+) {
+    let mut scratch = Index::default();
+    for path in changes {
+        if !volumes.iter().any(|(volume, _)| volume != path && contains_path(volume, path))
+            || scopes.iter().any(|scope| contains_path(scope, path))
+        {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else { continue };
+        let Some(path_text) = path.to_str() else { continue };
+        if !game_dir(name, path_text, false) {
+            continue;
+        }
+        use std::os::windows::fs::MetadataExt;
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 => {
+                if crawl_games(&mut scratch, None, path_text, false, false, None, &mut paths) {
+                    scopes.push(path.clone());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => scopes.push(path.clone()),
+            _ => {}
+        }
+    }
+    if !scopes.is_empty() {
+        log!("jogos: {} pasta(s) atualizadas", scopes.len());
+        game_catalog::refresh_indexed(paths, scopes, volumes.to_vec());
+    }
+}
+
+pub fn installed_changed() {
+    INSTALLED_CHANGED.store(true, Ordering::Release);
 }
 fn free_watches(ws: &mut Vec<Watch>) {
     for w_ in ws.drain(..) {
         unsafe {
             let _ = CancelIo(w_.dir);
+            let _ = GetOverlappedResult(w_.dir, &*w_.ov, &mut 0, true);
             let _ = CloseHandle(w_.dir);
             let _ = CloseHandle(w_.ev);
         }
@@ -542,46 +906,85 @@ fn le_vivo() -> Option<(u64, u64)> {
     }
     Some((u64::from_le_bytes(b[0..8].try_into().ok()?), u64::from_le_bytes(b[8..16].try_into().ok()?)))
 }
-fn watcher() {
-    let mut ws = make_watches();
+fn watcher(mut volumes: Vec<(PathBuf, u32)>) {
+    let mut manifests = manifest_watch_dirs();
+    let mut ws = make_watches(&volumes, &manifests);
     let mut drives = unsafe { GetLogicalDrives() };
     let (mut last_change, mut last_build, mut last_save) = (0u32, unsafe { GetTickCount() }, unsafe { GetTickCount() });
     let mut pending: BTreeSet<String> = BTreeSet::new(); // pastas que mudaram (caminho completo)
+    let mut games_pending = BTreeSet::new();
+    let mut last_volume_poll = unsafe { GetTickCount() };
+    let mut watch_changed = false;
+    let mut manifest_changed_at: Option<u32> = None;
+    let mut game_changes_at: Option<(u32, u32)> = None;
     let (mut full, mut unsaved) = (false, false);
     let mut vivo_at = 0u32;
+    let mut watch_cursor = 0;
     loop {
         let now0 = unsafe { GetTickCount() };
         if vivo_at == 0 || now0.wrapping_sub(vivo_at) > 60000 {
             vivo_at = now0 | 1;
             grava_vivo();
         }
-        let evs: Vec<HANDLE> = ws.iter().map(|w_| w_.ev).collect();
-        let r = if evs.is_empty() {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            WAIT_TIMEOUT.0
-        } else {
-            unsafe { WaitForMultipleObjects(&evs, false, 2000).0 }
-        };
-        if (r as usize) < evs.len() {
-            let w_ = &mut ws[r as usize];
+        if let Some(ready) = wait_watch(&ws, &mut watch_cursor) {
+            let w_ = &mut ws[ready];
             let mut got = 0u32;
             if unsafe { GetOverlappedResult(w_.dir, &*w_.ov, &mut got, false) }.is_err() || got == 0 {
-                full = true; // estourou: perdeu avisos
+                if w_.installed {
+                    manifest_changed_at = Some(now0);
+                } else {
+                    full = true; // estourou: perdeu avisos
+                }
             } else {
                 let mut off = 0usize;
                 loop {
                     let fi = unsafe { &*(w_.buf.as_ptr().add(off) as *const FILE_NOTIFY_INFORMATION) };
                     let nlen = fi.FileNameLength as usize / 2;
                     let rel = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(fi.FileName.as_ptr(), nlen) });
+                    if w_.installed {
+                        let label = rel.to_ascii_lowercase();
+                        if matches!(label.as_str(), "libraryfolders.vdf" | "steamapps" | "manifests" | "steam" | "epic" | "epicgameslauncher" | "data")
+                            || label.starts_with("appmanifest_") && label.ends_with(".acf")
+                            || label.ends_with(".item")
+                        {
+                            manifest_changed_at = Some(now0);
+                        }
+                        if fi.NextEntryOffset == 0 {
+                            break;
+                        }
+                        off += fi.NextEntryOffset as usize;
+                        continue;
+                    }
                     let full_path = format!("{}{}{rel}", w_.base, if w_.base.ends_with('\\') { "" } else { "\\" });
                     let from_root = if full_path.len() > w_.root.len() + 1 { full_path[w_.root.len() + 1..].to_string() } else { String::new() };
-                    if !from_root.is_empty() && relevant(&from_root, w_.profile) {
+                    if w_.profile.is_some_and(|profile| !from_root.is_empty() && relevant(&from_root, profile)) {
                         let mut parent = full_path[..full_path.rfind('\\').unwrap_or(0)].to_string();
                         if parent.len() <= w_.root.len() {
                             parent = w_.root.clone(); // mudou direto na raiz ("C:")
                         }
                         pending.insert(parent);
                         last_change = unsafe { GetTickCount() };
+                    }
+                    let path = Path::new(&full_path);
+                    let mut ancestor = PathBuf::from(format!("{}\\", w_.root));
+                    if !from_root.is_empty() && from_root.split('\\').enumerate().all(|(i, name)| {
+                        ancestor.push(name);
+                        game_dir(name, &ancestor.to_string_lossy(), i == 0 && w_.root.ends_with(':'))
+                    }) {
+                        let candidate = path.file_name().is_some_and(indexed_candidate_name);
+                        let is_added_dir = matches!(fi.Action, FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME)
+                            && !candidate && !noise_file(path.file_name().and_then(OsStr::to_str).unwrap_or_default())
+                            && path.is_dir();
+                        // Para remoções não é possível consultar o atributo de diretório.
+                        let scope = game_change_scope(path);
+                        let removed = matches!(fi.Action, FILE_ACTION_REMOVED | FILE_ACTION_RENAMED_OLD_NAME)
+                            && !candidate && game_catalog::has_indexed_game_under(&scope);
+                        if candidate || is_added_dir || removed {
+                            games_pending.insert(scope);
+                            let time = unsafe { GetTickCount() };
+                            game_changes_at = Some((game_changes_at.map_or(time, |(first, _)| first), time));
+                            watch_changed |= !w_.recursive && (is_added_dir || (removed && !candidate));
+                        }
                     }
                     if fi.NextEntryOffset == 0 {
                         break;
@@ -590,24 +993,41 @@ fn watcher() {
                 }
             }
             if !arm(w_) {
-                full = true;
+                watch_changed = true;
             }
-            continue;
         }
         let (now, d) = unsafe { (GetTickCount(), GetLogicalDrives()) };
-        let drives_changed = d != drives;
+        if d != drives || now.wrapping_sub(last_volume_poll) >= 30000 {
+            last_volume_poll = now;
+            drives = d;
+            let current = local_volumes();
+            if current != volumes {
+                unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN); }
+                volumes_changed(&volumes, &current);
+                unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END); }
+                volumes = current;
+                manifests = manifest_watch_dirs();
+                watch_changed = true;
+                unsaved = true;
+            }
+        }
         let calm = now.wrapping_sub(last_change) > 3000;
+        let games_calm = game_changes_at.is_some_and(|(first, last)| {
+            now.wrapping_sub(last) > 3000 || now.wrapping_sub(first) > 15000
+        });
         // modo jogo: as pastas ficam anotadas em `pending` e entram quando o jogo fechar
-        if jogo::ativo() && !drives_changed {
+        if jogo::ativo() {
             continue;
         }
-        if drives_changed || (full && calm && now.wrapping_sub(last_build) > 120000) || (!full && !pending.is_empty() && calm) {
+        let mut game_paths = Vec::new();
+        let mut game_scopes = Vec::new();
+        if (full && calm && now.wrapping_sub(last_build) > 120000) || (!full && !pending.is_empty() && calm) {
             unsafe {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN); // CPU e disco em prioridade de fundo
             }
-            let mut ok = !drives_changed && !full && pending.len() <= 300;
+            let mut ok = !full && pending.len() <= 300;
             if ok {
-                ok = incremental(&pending.iter().cloned().collect::<Vec<_>>());
+                ok = incremental(&pending.iter().cloned().collect::<Vec<_>>(), &volumes, &mut game_paths, &mut game_scopes);
                 let total = IDX.read().unwrap().nodes.len() as u64;
                 if ok && DEAD.load(Ordering::Relaxed) * 6 > total {
                     ok = false; // muito apagado: limpa com a varredura completa
@@ -617,10 +1037,11 @@ fn watcher() {
                 }
             }
             if !ok {
-                if drives_changed {
-                    std::thread::sleep(std::time::Duration::from_secs(3)); // o disco recém-ligado ainda está montando
-                }
-                rebuild();
+                rebuild(&volumes);
+                games_pending.clear();
+                game_changes_at = None;
+                game_paths.clear();
+                game_scopes.clear();
                 last_build = unsafe { GetTickCount() };
                 last_save = last_build;
                 unsaved = false;
@@ -630,11 +1051,28 @@ fn watcher() {
             }
             pending.clear();
             full = false;
-            if drives_changed {
-                drives = d;
-                free_watches(&mut ws);
-                ws = make_watches();
+        }
+        if games_calm || !game_scopes.is_empty() {
+            unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN); }
+            refresh_game_changes(&games_pending, &volumes, game_paths, game_scopes);
+            unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END); }
+            games_pending.clear();
+            game_changes_at = None;
+        }
+        let manifest_is_calm = manifest_changed_at.is_some_and(|change| now.wrapping_sub(change) > 3000);
+        if INSTALLED_CHANGED.swap(false, Ordering::AcqRel) || manifest_is_calm {
+            game_catalog::refresh_installed();
+            manifest_changed_at = None;
+            let current = manifest_watch_dirs();
+            if manifests != current {
+                manifests = current;
+                watch_changed = true;
             }
+        }
+        if calm && watch_changed {
+            free_watches(&mut ws);
+            ws = make_watches(&volumes, &manifests);
+            watch_changed = false;
         }
         if unsaved && unsafe { GetTickCount() }.wrapping_sub(last_save) > 10 * 60 * 1000 {
             // o arquivo salvo, no máximo a cada 10 min
@@ -657,9 +1095,6 @@ pub fn start() {
             replace_index(ix);
             READY.store(true, Ordering::Relaxed);
             log!("índice: {n} itens lidos do disco");
-            // com o índice salvo a busca já funciona: a varredura nova espera o login assentar
-            let t = if unsafe { GetTickCount64() } < 10 * 60 * 1000 { 4 * 60 } else { 30 };
-            std::thread::sleep(std::time::Duration::from_secs(t));
         }
         // o Shell só reiniciou (o índice foi gravado há pouco pelo vigia): vai direto para o vigia
         let mut recente = false;
@@ -669,28 +1104,46 @@ pub fn start() {
             if let Some((vivo, completa)) = le_vivo() {
                 ULTIMA_COMPLETA.store(completa, Ordering::Relaxed);
                 // o vigia estava rodando há menos de 15 min e a última varredura completa tem menos de 24 h
-                recente = agora > vivo && agora - vivo < 15 * min && completa != 0 && agora - completa < 24 * 60 * min;
+                recente = agora > vivo && agora - vivo < 15 * min && completa != 0
+                    && agora.saturating_sub(completa) < 24 * 60 * min;
             } else if let Ok(m) = std::fs::metadata(file()) {
                 use std::os::windows::fs::MetadataExt;
                 let f = m.last_write_time();
                 recente = agora > f && agora - f < 15 * min;
             }
         }
+        let mut volumes = local_volumes();
         if recente {
             log!("índice: gravado há pouco (o Shell só reiniciou): sem a varredura completa");
+            if !game_catalog::indexed_cache_ready(&volumes) {
+                unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN); }
+                if let Some(previous) = game_catalog::indexed_cached_roots() {
+                    volumes_changed(&previous, &volumes);
+                    save(&IDX.read().unwrap());
+                } else {
+                    games_from_existing_index(&volumes);
+                }
+                unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END); }
+            }
         } else {
+            if loaded {
+                // Com o índice salvo a busca já funciona: a varredura nova espera o login assentar.
+                let t = if unsafe { GetTickCount64() } < 10 * 60 * 1000 { 4 * 60 } else { 30 };
+                std::thread::sleep(std::time::Duration::from_secs(t));
+                volumes = local_volumes();
+            }
             while jogo::ativo() {
                 std::thread::sleep(std::time::Duration::from_secs(5)); // a varredura da abertura espera o jogo fechar
             }
             unsafe {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
             }
-            rebuild(); // atualiza o que mudou enquanto o Shell estava fechado
+            rebuild(&volumes); // atualiza o que mudou enquanto o Shell estava fechado
             unsafe {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
             }
         }
-        watcher();
+        watcher(volumes);
     });
 }
 pub fn ready() -> bool {
@@ -818,6 +1271,51 @@ mod tests {
         let mut hits = Vec::new();
         search(query, 2, || false, &mut hits);
         hits.into_iter().map(|hit| (hit.path, hit.name, hit.score, hit.dir)).collect()
+    }
+
+    #[test]
+    fn game_migration_uses_matching_local_roots_and_candidate_names() {
+        let ix = fixture(["Jogo.exe".into(), "Jogo.pck".into(), "readme.txt".into()]);
+        assert_eq!(
+            games_from_index(&ix, &[PathBuf::from("c:\\")]),
+            [PathBuf::from("C:\\Fixture\\Jogo.exe"), PathBuf::from("C:\\Fixture\\Jogo.pck")]
+        );
+        assert!(games_from_index(&ix, &[PathBuf::from("D:\\")]).is_empty());
+        assert!(!contains_path(Path::new("C:\\Games"), Path::new("C:\\GamesBackup\\Jogo.exe")));
+    }
+
+    #[test]
+    fn game_scope_covers_related_payload_without_crawling_the_whole_library() {
+        for changed in [
+            "H:\\Downloads\\Jogo\\Jogo.exe",
+            "H:\\Downloads\\Jogo\\Jogo_Data\\globalgamemanagers",
+            "H:\\Downloads\\Jogo\\Jogo_Data",
+        ] {
+            assert_eq!(game_change_scope(Path::new(changed)), PathBuf::from("H:\\Downloads\\Jogo"));
+        }
+        assert_eq!(
+            game_change_scope(Path::new("H:\\Downloads\\Jogo")),
+            PathBuf::from("H:\\Downloads\\Jogo")
+        );
+    }
+
+    #[test]
+    fn waits_include_watches_after_the_windows_handle_limit() {
+        let mut ws = Vec::new();
+        for i in 0..65 {
+            let ev = unsafe { CreateEventW(None, true, i == 64, None) }.unwrap();
+            ws.push(Watch {
+                ev, dir: HANDLE::default(), ov: Box::default(), base: String::new(),
+                root: String::new(), profile: None, recursive: false, installed: false,
+                buf: Vec::new(),
+            });
+        }
+        let mut cursor = 0;
+        let ready = wait_watch(&ws, &mut cursor);
+        for watch in ws {
+            unsafe { let _ = CloseHandle(watch.ev); }
+        }
+        assert_eq!(ready, Some(64));
     }
 
     #[test]

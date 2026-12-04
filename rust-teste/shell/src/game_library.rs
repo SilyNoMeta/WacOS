@@ -6,7 +6,7 @@ use comum::windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives
 use comum::windows::Win32::System::Registry::*;
 use comum::windows::Win32::UI::Shell::ShellExecuteW;
 use comum::windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -18,7 +18,10 @@ use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+mod indexed;
+pub(crate) use indexed::indexed_candidate_name;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Store {
     Steam,
     Epic,
@@ -43,14 +46,14 @@ impl Store {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Launch {
     Uri(String),
     Executable(PathBuf),
     Unavailable,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Game {
     pub id: String,
     pub name: String,
@@ -85,30 +88,12 @@ impl Game {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Preferences {
-    manual_folders: Vec<PathBuf>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
 struct Metadata {
     art: Option<PathBuf>,
 }
 
 fn shell_data(name: &str) -> Option<PathBuf> {
     Some(env_path("APPDATA")?.join("Shell").join(name))
-}
-
-fn manual_folders(path: &Path) -> Vec<PathBuf> {
-    // As versões antigas aceitavam uma lista de pastas e executáveis no mesmo campo.
-    json_file::<Preferences>(path)
-        .unwrap_or_default()
-        .manual_folders
-}
-
-pub fn scan_installed() -> Vec<Game> {
-    let folders = shell_data("games.json").map_or_else(Vec::new, |path| manual_folders(&path));
-    scan(&folders)
 }
 
 const FILE_LIMIT: u64 = 4 * 1024 * 1024;
@@ -663,7 +648,7 @@ fn exe_launch(exe: Option<&PathBuf>) -> Launch {
     exe.map_or(Launch::Unavailable, |p| Launch::Executable(p.clone()))
 }
 
-fn steam_roots() -> Vec<PathBuf> {
+fn steam_locations() -> impl Iterator<Item = PathBuf> {
     let from_registry = [
         (
             HKEY_CURRENT_USER,
@@ -682,14 +667,17 @@ fn steam_roots() -> Vec<PathBuf> {
     .filter_map(|(root, path, name, view)| {
         registry_text(root, path, name, view).map(PathBuf::from)
     });
+    from_registry.chain(
+        ["ProgramFiles(x86)", "ProgramFiles"]
+            .into_iter()
+            .filter_map(env_path)
+            .map(|p| p.join("Steam")),
+    )
+}
+
+fn steam_roots() -> Vec<PathBuf> {
     let mut seen = HashSet::new();
-    from_registry
-        .chain(
-            ["ProgramFiles(x86)", "ProgramFiles"]
-                .into_iter()
-                .filter_map(env_path)
-                .map(|p| p.join("Steam")),
-        )
+    steam_locations()
         .filter(|root| root.join("steamapps").is_dir() && seen.insert(path_key(root)))
         .collect()
 }
@@ -995,9 +983,44 @@ fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn epic_manifest_dir(program_data: &Path) -> PathBuf {
+    program_data.join(r"Epic\EpicGamesLauncher\Data\Manifests")
+}
+
+fn watch_manifest_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut watched = HashSet::new();
+    let mut dirs = Vec::new();
+    for path in paths {
+        // Watch the parent as well so deletion and recreation change the watched set.
+        // Before installation, the nearest existing parent observes directory creation.
+        let parent = path.ancestors().skip(1).find(|parent| parent.is_dir());
+        for dir in [path.is_dir().then_some(path.as_path()), parent]
+            .into_iter()
+            .flatten()
+        {
+            if watched.insert(path_key(dir)) {
+                dirs.push(dir.to_path_buf());
+            }
+        }
+    }
+    dirs.sort_unstable();
+    dirs
+}
+
+pub(crate) fn manifest_watch_dirs() -> Vec<PathBuf> {
+    let libraries = steam_roots()
+        .iter()
+        .flat_map(|root| steam_libraries(root))
+        .collect::<Vec<_>>();
+    let steam = steam_locations()
+        .chain(libraries)
+        .map(|path| path.join("steamapps"));
+    let epic = env_path("ProgramData").map(|path| epic_manifest_dir(&path));
+    watch_manifest_paths(steam.chain(epic))
+}
+
 fn epic_games(program_data: &Path) -> Vec<Game> {
-    let manifests = program_data.join(r"Epic\EpicGamesLauncher\Data\Manifests");
-    entries(&manifests)
+    entries(&epic_manifest_dir(program_data))
         .take(8_000)
         .filter_map(|entry| {
             let path = entry.path();
@@ -1120,19 +1143,13 @@ fn shelf_store(name: &str) -> Option<Store> {
     })
 }
 
-fn folder_game(directory: &Path, store: Store, picked: Option<PathBuf>) -> Option<Game> {
-    let name = picked
-        .as_ref()
-        .and_then(|path| path.file_stem())
-        .map_or_else(
-            || folder_name(directory),
-            |name| name.to_string_lossy().into_owned(),
-        );
+fn folder_game(directory: &Path, store: Store) -> Option<Game> {
+    let name = folder_name(directory);
     if client_or_tool(&name) {
         return None;
     }
-    let key = hash_key(&path_key(picked.as_deref().unwrap_or(directory)));
-    let executable = picked.or_else(|| executable_in(directory, &name))?;
+    let key = hash_key(&path_key(directory));
+    let executable = executable_in(directory, &name)?;
     Some(game(
         store,
         &key,
@@ -1173,14 +1190,7 @@ fn auxiliary_directory(name: &str) -> bool {
         || (shelf_store(name).is_none() && client_or_tool(name))
 }
 
-fn scan_shelf(
-    path: &Path,
-    store: Store,
-    depth: u8,
-    manual: bool,
-    budget: &mut usize,
-    out: &mut Vec<Game>,
-) {
+fn scan_shelf(path: &Path, store: Store, depth: u8, budget: &mut usize, out: &mut Vec<Game>) {
     if depth > 3 || *budget == 0 {
         return;
     }
@@ -1191,49 +1201,25 @@ fn scan_shelf(
         .take(1_000)
         .filter(|child| !auxiliary_directory(&folder_name(child)))
         .collect();
-    if own_shelf.is_none() && manual && !client_or_tool(&folder_name(path)) {
-        let candidate = folder_game(path, store, None);
-        let has_direct_exe = candidate
-            .as_ref()
-            .and_then(|game| game.executable.as_ref())
-            .and_then(|exe| exe.parent())
-            == Some(path);
-        if has_direct_exe {
-            out.extend(candidate);
-            return;
-        }
-        let found: Vec<_> = children
-            .iter()
-            .filter_map(|child| folder_game(child, store, None))
-            .collect();
-        if found.len() >= 2 {
-            out.extend(found);
-            return;
-        }
-        if let Some(game) = candidate {
-            out.push(game);
-            return;
-        }
-    }
     for entry in children {
         if *budget == 0 {
             break;
         }
         let name = folder_name(&entry);
         if shelf_store(&name).is_some() {
-            scan_shelf(&entry, store, depth + 1, manual, budget, out);
-        } else if let Some(detected) = folder_game(&entry, store, None) {
+            scan_shelf(&entry, store, depth + 1, budget, out);
+        } else if let Some(detected) = folder_game(&entry, store) {
             *budget -= 1;
             out.push(detected);
         } else {
-            scan_shelf(&entry, store, depth + 1, manual, budget, out);
+            scan_shelf(&entry, store, depth + 1, budget, out);
         }
     }
 }
 
-fn shelf(path: &Path, store: Store, manual: bool, out: &mut Vec<Game>) {
+fn shelf(path: &Path, store: Store, out: &mut Vec<Game>) {
     if shelf_store(&folder_name(path)).is_some() || !client_or_tool(&folder_name(path)) {
-        scan_shelf(path, store, 0, manual, &mut 2_500, out);
+        scan_shelf(path, store, 0, &mut 2_500, out);
     }
 }
 
@@ -1277,7 +1263,7 @@ fn common_shelves() -> Vec<PathBuf> {
     .collect()
 }
 
-pub fn scan(manual_folders: &[PathBuf]) -> Vec<Game> {
+pub fn scan_installed() -> Vec<Game> {
     let mut out = Vec::new();
     for root in steam_roots() {
         out.extend(steam_games(&root));
@@ -1291,38 +1277,30 @@ pub fn scan(manual_folders: &[PathBuf]) -> Vec<Game> {
         r"SOFTWARE\Ubisoft\Launcher\Installs",
     ));
     let store_entries = out.len();
-    let mut explicit_pick_count = 0;
-    for path in manual_folders
-        .iter()
-        .filter(|path| path.is_file() && has_ext(path, "exe"))
-    {
-        if let Some(game) = path
-            .parent()
-            .and_then(|p| folder_game(p, Store::Local, Some(path.clone())))
-        {
-            out.push(game);
-            explicit_pick_count += 1;
-        }
-    }
-    for path in manual_folders {
-        if path.is_dir() {
-            shelf(path, Store::Local, true, &mut out);
-        }
-    }
     for path in common_shelves() {
-        shelf(&path, Store::Local, false, &mut out);
+        shelf(&path, Store::Local, &mut out);
     }
-    retain_distinct(&mut out, store_entries, explicit_pick_count);
-    for game in &mut out {
+    retain_distinct(&mut out, store_entries);
+    finish_scan(&mut out);
+    out
+}
+
+pub fn scan_indexed(paths: impl IntoIterator<Item = PathBuf>, installed: &[Game]) -> Vec<Game> {
+    let mut out = indexed::discover_games(paths, installed);
+    finish_scan(&mut out);
+    out
+}
+
+fn finish_scan(out: &mut [Game]) {
+    for game in out.iter_mut() {
         if game.art.is_none() {
             game.art = cached_cover(game);
         }
     }
     out.sort_by_cached_key(|game| game.name.to_lowercase());
-    out
 }
 
-fn retain_distinct(games: &mut Vec<Game>, store_entries: usize, explicit_pick_count: usize) {
+fn retain_distinct(games: &mut Vec<Game>, store_entries: usize) {
     let (mut ids, mut folders, mut titled_folders, mut executables) = (
         HashSet::new(),
         HashSet::new(),
@@ -1332,7 +1310,6 @@ fn retain_distinct(games: &mut Vec<Game>, store_entries: usize, explicit_pick_co
     let mut index = 0;
     games.retain(|game| {
         let store_entry = index < store_entries;
-        let explicit = !store_entry && index < store_entries + explicit_pick_count;
         index += 1;
         let folder = path_key(&game.install_dir);
         let exe = game.executable.as_deref().map(path_key);
@@ -1340,15 +1317,13 @@ fn retain_distinct(games: &mut Vec<Game>, store_entries: usize, explicit_pick_co
         if ids.contains(&game.id)
             || titled_folders.contains(&title)
             || (!store_entry
-                && (folders.contains(&folder) && !explicit
+                && (folders.contains(&folder)
                     || exe.as_ref().is_some_and(|path| executables.contains(path))))
         {
             return false;
         }
         ids.insert(game.id.clone());
-        if !explicit {
-            folders.insert(folder);
-        }
+        folders.insert(folder);
         titled_folders.insert(title);
         executables.extend(exe);
         true
@@ -1515,6 +1490,18 @@ mod tests {
     }
 
     #[test]
+    fn manifest_watches_follow_directory_creation_and_include_existing_parents() {
+        let tree = Tree::new();
+        let epic = epic_manifest_dir(&tree.0);
+        assert_eq!(watch_manifest_paths([epic.clone()]), [tree.0.clone()]);
+        tree.write("Epic/EpicGamesLauncher/Data/anything", []);
+        let data = epic.parent().unwrap().to_path_buf();
+        assert_eq!(watch_manifest_paths([epic.clone()]), [data.clone()]);
+        tree.write("Epic/EpicGamesLauncher/Data/Manifests/game.item", []);
+        assert_eq!(watch_manifest_paths([epic.clone()]), [data, epic]);
+    }
+
+    #[test]
     fn nested_shelves_separate_playable_games_from_clients_and_helpers() {
         let tree = Tree::new();
         for file in [
@@ -1537,7 +1524,7 @@ mod tests {
             tree.write(file, []);
         }
         let mut games = Vec::new();
-        shelf(&tree.path("Games"), Store::Local, false, &mut games);
+        shelf(&tree.path("Games"), Store::Local, &mut games);
         let filenames: HashSet<_> = games
             .iter()
             .filter_map(|game| game.executable.as_ref()?.file_name()?.to_str())
@@ -1551,6 +1538,114 @@ mod tests {
                 "ZenlessZoneZero.exe"
             ])
         );
+    }
+
+    #[test]
+    fn indexed_games_recognize_packaged_builds_outside_known_shelves() {
+        let tree = Tree::new();
+        let files = [
+            "Vault/Studio/My Adventure/My Adventure.exe",
+            "Vault/Studio/My Adventure/My Adventure_Data/globalgamemanagers",
+            "Vault/Studio/My Adventure/UnityCrashHandler64.exe",
+            "Volume/Deep/Unusual/Forest.exe",
+            "Volume/Deep/Unusual/Forest/Content/Paks/Forest-Windows.utoc",
+            "Volume/Deep/Unusual/Forest/Binaries/Win64/Forest-Win64-Shipping.exe",
+            "Anywhere/Another Directory/Starlight.exe",
+            "Anywhere/Another Directory/Starlight.pck",
+        ];
+        let paths = files
+            .into_iter()
+            .map(|file| {
+                tree.write(file, []);
+                tree.path(file)
+            })
+            .collect::<Vec<_>>();
+        let games = scan_indexed(paths.into_iter().rev(), &[]);
+        assert_eq!(
+            games.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
+            ["Forest", "My Adventure", "Starlight"]
+        );
+        assert_eq!(
+            games[0].executable.as_ref(),
+            Some(&tree.path("Volume/Deep/Unusual/Forest.exe"))
+        );
+    }
+
+    #[test]
+    fn indexed_discovery_skips_tools_source_projects_and_known_installations() {
+        let tree = Tree::new();
+        let files = [
+            "Apps/Desktop App/Desktop App.exe",
+            "Apps/Desktop App/resources/app.pak",
+            "Apps/Render Editor/Render Editor.exe",
+            "Apps/Render Editor/Render Editor_Data/globalgamemanagers",
+            "Dev/Godot/game.exe",
+            "Dev/Godot/game.pck",
+            "Dev/Godot/project.godot",
+            "Dev/Unity/ProjectSettings/ProjectVersion.txt",
+            "Dev/Unity/Build/Play.exe",
+            "Dev/Unity/Build/Play_Data/globalgamemanagers",
+            "Backup/Arcade/Arcade.exe",
+            "Backup/Arcade/Arcade.pck",
+            "Steam/steamapps/common/Tool/Tool.exe",
+            "Steam/steamapps/common/Tool/Tool.pck",
+            "Library/Owned/Owned.exe",
+            "Library/Owned/bin/Owned.exe",
+            "Library/Owned/bin/Owned.pck",
+        ];
+        let paths = files
+            .into_iter()
+            .map(|file| {
+                tree.write(file, []);
+                let path = tree.path(file);
+                assert!(indexed_candidate_name(path.file_name().unwrap()));
+                path
+            })
+            .collect::<Vec<_>>();
+        let installed = folder_game(&tree.path("Library/Owned"), Store::Gog).unwrap();
+        assert!(scan_indexed(paths, &[installed]).is_empty());
+        assert!(!indexed_candidate_name(OsStr::new("desktop.ini")));
+    }
+
+    #[test]
+    fn detected_oculus_game_uses_its_installed_launcher() {
+        let tree = Tree::new();
+        let install = "Oculus/Software/example-game";
+        let files = [
+            format!("{install}/Adventure.exe"),
+            format!("{install}/Adventure_Data/globalgamemanagers"),
+            format!("{install}/launch.exe"),
+        ];
+        let paths = files
+            .iter()
+            .map(|file| {
+                tree.write(file, []);
+                tree.path(file)
+            })
+            .collect::<Vec<_>>();
+        let manifest = "Oculus/Manifests/example-game.json";
+        tree.write(
+            manifest,
+            r#"{
+            "packageType":"APP", "canonicalName":"example-game",
+            "launchFile":"launch.exe", "launchParameters":"--vr"
+        }"#,
+        );
+        let games = scan_indexed(paths.clone(), &[]);
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].executable, Some(tree.path(&files[2])));
+        assert_eq!(games[0].arguments.as_deref(), Some("--vr"));
+
+        tree.write("Oculus/Software/other.exe", []);
+        tree.write(
+            manifest,
+            r#"{
+            "packageType":"APP", "canonicalName":"example-game",
+            "launchFile":"../other.exe"
+        }"#,
+        );
+        let games = scan_indexed(paths, &[]);
+        assert_eq!(games[0].executable, Some(tree.path(&files[0])));
     }
 
     #[test]
@@ -1575,9 +1670,9 @@ mod tests {
             Launch::Uri("steam://rungameid/2".into()),
             Some(exe),
         );
-        let duplicate = folder_game(&directory, Store::Local, None).unwrap();
+        let duplicate = folder_game(&directory, Store::Local).unwrap();
         let mut games = vec![one, two, duplicate];
-        retain_distinct(&mut games, 2, 0);
+        retain_distinct(&mut games, 2);
         assert_eq!(
             games.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
             ["steam:1", "steam:2"]
@@ -1588,7 +1683,7 @@ mod tests {
     fn generic_exe_launch_is_only_used_when_path_preserves_the_original_command() {
         let tree = Tree::new();
         tree.write("Game/bin/Game.exe", []);
-        let mut game = folder_game(&tree.path("Game"), Store::Local, None).unwrap();
+        let mut game = folder_game(&tree.path("Game"), Store::Local).unwrap();
         assert_eq!(
             game.direct_executable(),
             Some(tree.path("Game/bin/Game.exe").as_path())
@@ -1598,18 +1693,5 @@ mod tests {
         game.working_dir = Some(tree.path("Game/bin"));
         game.arguments = Some("--start offline".into());
         assert!(game.direct_executable().is_none());
-    }
-
-    #[test]
-    fn reads_legacy_manual_roots_without_rewriting_settings() {
-        let tree = Tree::new();
-        let json = r#"{"favorites": ["steam:620"], "manual_folders": ["Arcade", "Other.exe"]}"#;
-        tree.write("games.json", json);
-        let file = tree.path("games.json");
-        assert_eq!(
-            manual_folders(&file),
-            [PathBuf::from("Arcade"), PathBuf::from("Other.exe")]
-        );
-        assert_eq!(fs::read_to_string(file).unwrap(), json);
     }
 }

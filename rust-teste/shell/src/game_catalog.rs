@@ -1,37 +1,128 @@
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use comum::ctxmenu::Item;
 use comum::windows::core::*;
+use comum::windows::Win32::Storage::FileSystem::{GetLogicalDrives, GetVolumeInformationW};
 use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::UI::Shell::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use comum::*;
+use serde::{Deserialize, Serialize};
 
-use crate::{alertas, apps, game_library, menubar, shell, ui};
+use crate::{alertas, apps, game_library, log, menubar, shell, ui};
 
 const TARGET_PREFIX: &str = "launchpad-game:";
+const CATALOG_VERSION: u32 = 1;
 pub(crate) type Entries = Arc<Vec<Entry>>;
-static CATALOG: Mutex<Option<(Instant, Entries)>> = Mutex::new(None);
-static SCANNING: Mutex<()> = Mutex::new(());
-static REFRESHING: AtomicBool = AtomicBool::new(false);
+static CATALOG: LazyLock<Mutex<Option<Catalog>>> = LazyLock::new(|| Mutex::new(load_cached_catalog()));
+static UPDATING: Mutex<()> = Mutex::new(());
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum Source {
     Installed(game_library::Game),
     Shortcut(PathBuf),
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Entry {
     id: String,
     pub name: String,
     source: Source,
     aliases: Vec<(String, String)>,
+}
+
+struct Catalog {
+    entries: Entries,
+    file: CatalogFile,
+    persisted: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+struct CatalogFile {
+    version: u32,
+    roots: Vec<(PathBuf, u32)>,
+    indexed: Vec<game_library::Game>,
+    installed: Vec<game_library::Game>,
+    shortcuts: Vec<(PathBuf, String)>,
+}
+
+impl Default for CatalogFile {
+    fn default() -> Self {
+        Self { version: CATALOG_VERSION, roots: Vec::new(), indexed: Vec::new(), installed: Vec::new(), shortcuts: Vec::new() }
+    }
+}
+
+fn cache_path() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Shell").join("game-catalog.json"))
+}
+
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+fn normalized_roots(roots: &[(PathBuf, u32)]) -> Vec<(String, u32)> {
+    let mut keys: Vec<_> = roots.iter().map(|(root, serial)| (path_key(root), *serial)).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+fn drive_present(path: &Path, mask: u32) -> bool {
+    if mask == 0 {
+        return true;
+    }
+    let Some(std::path::Component::Prefix(prefix)) = path.components().next() else { return true };
+    match prefix.kind() {
+        std::path::Prefix::Disk(drive) | std::path::Prefix::VerbatimDisk(drive) => {
+            mask & (1 << (drive.to_ascii_uppercase() - b'A')) != 0
+        }
+        _ => true,
+    }
+}
+
+fn read_catalog(path: &Path) -> Option<CatalogFile> {
+    let file: CatalogFile = serde_json::from_reader(io::BufReader::new(File::open(path).ok()?)).ok()?;
+    (file.version == CATALOG_VERSION).then_some(file)
+}
+
+fn load_cached_catalog() -> Option<Catalog> {
+    let file = read_catalog(&cache_path()?)?;
+    let mask = unsafe { GetLogicalDrives() };
+    let active_roots: Vec<_> = file.roots.iter().filter_map(|(root, _)| {
+        if !drive_present(root, mask) {
+            return None;
+        }
+        let wide = wz(&root.to_string_lossy());
+        let mut serial = 0;
+        unsafe { GetVolumeInformationW(pc(&wide), None, Some(&mut serial), None, None, None) }.ok()?;
+        Some((root.clone(), serial))
+    }).collect();
+    let mut visible = file.clone();
+    let volumes_changed = remove_unavailable_volumes(&mut visible, &active_roots);
+    visible.installed.retain(|game| drive_present(&game.install_dir, mask));
+    visible.shortcuts.retain(|(path, _)| drive_present(path, mask));
+    Some(Catalog { entries: catalog_entries(&visible), file, persisted: !volumes_changed })
+}
+
+fn write_catalog(path: &Path, file: &CatalogFile) -> io::Result<()> {
+    fs::create_dir_all(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut writer = BufWriter::new(File::create(&temp)?);
+        serde_json::to_writer(&mut writer, file)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        drop(writer);
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
 }
 
 impl Entry {
@@ -70,8 +161,8 @@ impl Entry {
         let Source::Installed(game) = &self.source else { return None };
         let exe = game.direct_executable()?;
         let path = exe.to_string_lossy();
-        let shared = CATALOG.lock().unwrap().as_ref().is_some_and(|(_, entries)| {
-            entries.iter().any(|entry| entry.id != self.id && entry.icon_path().eq_ignore_ascii_case(&path))
+        let shared = CATALOG.lock().unwrap().as_ref().is_some_and(|catalog| {
+            catalog.entries.iter().any(|entry| entry.id != self.id && entry.icon_path().eq_ignore_ascii_case(&path))
         });
         (!shared).then_some(exe)
     }
@@ -157,7 +248,7 @@ pub(crate) fn game_target(target: &str) -> bool {
 
 pub(crate) fn find(target: &str) -> Option<Entry> {
     let id = target.strip_prefix(TARGET_PREFIX)?;
-    CATALOG.lock().unwrap().as_ref()?.1.iter().find(|e| e.id == id).cloned()
+    CATALOG.lock().unwrap().as_ref()?.entries.iter().find(|e| e.id == id).cloned()
 }
 
 fn steam_id(id: &str) -> Option<String> {
@@ -241,26 +332,53 @@ fn collect_shortcuts(dir: &Path, depth: u8, add: &mut impl FnMut(PathBuf, String
 }
 
 pub(crate) fn for_loader(photo: bool) -> Option<Entries> {
-    if photo {
-        return std::env::args().any(|arg| arg == "--apps-jeux-reels").then(scan);
+    if photo && !std::env::args().any(|arg| arg == "--apps-jeux-reels") {
+        return None;
     }
-    let (fresh, entries) = CATALOG.lock().unwrap().as_ref()
-        .map_or((false, None), |(at, entries)| (at.elapsed() < Duration::from_secs(60), Some(entries.clone())));
-    if !fresh && !REFRESHING.swap(true, Ordering::AcqRel) {
-        if std::thread::Builder::new().name("launchpad-games".into()).spawn(|| {
-            let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-            scan();
-            if com.is_ok() {
-                unsafe { CoUninitialize() };
-            }
-            REFRESHING.store(false, Ordering::Release);
-            super::rescan();
-            crate::spotlight::rescan();
-        }).is_err() {
-            REFRESHING.store(false, Ordering::Release);
-        }
+    CATALOG.lock().unwrap().as_ref().map(|catalog| catalog.entries.clone())
+}
+
+pub(crate) fn indexed_cache_ready(roots: &[(PathBuf, u32)]) -> bool {
+    let roots = normalized_roots(roots);
+    CATALOG.lock().unwrap().as_ref().is_some_and(|catalog| {
+        catalog.persisted && normalized_roots(&catalog.file.roots) == roots
+    })
+}
+
+pub(crate) fn indexed_cached_roots() -> Option<Vec<(PathBuf, u32)>> {
+    CATALOG.lock().unwrap().as_ref().map(|catalog| catalog.file.roots.clone())
+}
+
+pub(crate) fn has_indexed_game_under(path: &Path) -> bool {
+    let scopes = [path_key(path)];
+    CATALOG.lock().unwrap().as_ref().is_some_and(|catalog| {
+        catalog.file.indexed.iter().any(|game| game_in_scopes(game, &scopes))
+    })
+}
+
+fn in_scopes(path: &Path, scopes: &[String]) -> bool {
+    let path = path_key(path);
+    scopes.iter().any(|scope| path == *scope || path.strip_prefix(scope).is_some_and(|suffix| suffix.starts_with('\\')))
+}
+
+fn game_in_scopes(game: &game_library::Game, scopes: &[String]) -> bool {
+    in_scopes(&game.install_dir, scopes)
+        || game.executable.as_deref().is_some_and(|exe| in_scopes(exe, scopes))
+}
+
+fn remove_unavailable_volumes(file: &mut CatalogFile, connected_roots: &[(PathBuf, u32)]) -> bool {
+    let connected = normalized_roots(connected_roots);
+    let removed: Vec<_> = normalized_roots(&file.roots).into_iter()
+        .filter_map(|root| connected.binary_search(&root).is_err().then_some(root.0))
+        .collect();
+    if removed.is_empty() {
+        return false;
     }
-    entries
+    file.roots.retain(|(root, _)| !in_scopes(root, &removed));
+    file.indexed.retain(|game| !game_in_scopes(game, &removed));
+    file.installed.retain(|game| !game_in_scopes(game, &removed));
+    file.shortcuts.retain(|(path, _)| !in_scopes(path, &removed));
+    true
 }
 
 fn edition_key(name: &str, path: Option<&Path>) -> Option<(String, String)> {
@@ -270,6 +388,7 @@ fn edition_key(name: &str, path: Option<&Path>) -> Option<(String, String)> {
 
 fn installed_entries(mut games: Vec<game_library::Game>) -> (Vec<Entry>, HashSet<String>) {
     let mut ids = HashSet::new();
+    let mut seen = HashSet::new();
     games.sort_by_cached_key(|game| {
         let priority = match game.launch {
             game_library::Launch::Uri(_) => 0,
@@ -281,12 +400,15 @@ fn installed_entries(mut games: Vec<game_library::Game>) -> (Vec<Entry>, HashSet
     let mut editions = HashMap::<(String, String), usize>::new();
     let mut entries: Vec<Entry> = Vec::new();
     for game in games {
+        if !seen.insert(game.id.clone()) {
+            continue;
+        }
+        ids.insert(game.id.clone());
         if let game_library::Launch::Uri(uri) = &game.launch {
             if let Some(id) = uri_id(uri) {
                 ids.insert(id);
             }
         }
-        ids.insert(game.id.clone());
         if let Some((key, path)) = game.executable.as_deref().and_then(|path| Some((edition_key(&game.name, Some(path))?, path))) {
             if let Some(&index) = editions.get(&key) {
                 entries[index].aliases.push((game.id, path.to_string_lossy().into_owned()));
@@ -299,12 +421,9 @@ fn installed_entries(mut games: Vec<game_library::Game>) -> (Vec<Entry>, HashSet
     (entries, ids)
 }
 
-fn scan() -> Entries {
-    let _scan = SCANNING.lock().unwrap();
-    if let Some(entries) = CATALOG.lock().unwrap().as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(60)).map(|(_, e)| e.clone()) {
-        return entries;
-    }
-    let (mut entries, mut ids) = installed_entries(game_library::scan_installed());
+fn scan_shortcuts() -> Vec<(PathBuf, String)> {
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let mut shortcuts = Vec::new();
     for (folder, depth) in [
         (FOLDERID_Programs, 4), (FOLDERID_CommonPrograms, 4), (FOLDERID_Desktop, 0), (FOLDERID_PublicDesktop, 0),
     ] {
@@ -315,17 +434,109 @@ fn scan() -> Entries {
         collect_shortcuts(Path::new(&dir), depth, &mut |path, id| {
             // O catálogo da Steam é quem confirma a instalação e distingue
             // jogos de ferramentas e atalhos antigos de produtos removidos.
-            if id.starts_with("steam:") || !ids.insert(id.clone()) {
-                return;
+            if !id.starts_with("steam:") {
+                shortcuts.push((path, id));
             }
-            let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            entries.push(Entry { id, name, source: Source::Shortcut(path), aliases: Vec::new() });
         });
     }
-    entries.sort_by_cached_key(|e| e.name.to_lowercase());
-    let entries = Arc::new(entries);
-    *CATALOG.lock().unwrap() = Some((Instant::now(), entries.clone()));
-    entries
+    if com.is_ok() {
+        unsafe { CoUninitialize() };
+    }
+    shortcuts.sort_unstable();
+    shortcuts.dedup();
+    shortcuts
+}
+
+fn catalog_entries(file: &CatalogFile) -> Entries {
+    let installed_dirs: HashSet<_> = file.installed.iter().map(|g| path_key(&g.install_dir)).collect();
+    let indexed = file.indexed.iter().filter(|game| {
+        !game.install_dir.ancestors().any(|dir| installed_dirs.contains(&path_key(dir)))
+    });
+    let games = file.installed.iter().chain(indexed).cloned().collect();
+    let (mut entries, mut ids) = installed_entries(games);
+    for (path, id) in &file.shortcuts {
+        if ids.insert(id.clone()) {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            entries.push(Entry { id: id.clone(), name, source: Source::Shortcut(path.clone()), aliases: Vec::new() });
+        }
+    }
+    entries.sort_by_cached_key(|e| (e.name.to_lowercase(), e.id.clone()));
+    Arc::new(entries)
+}
+
+fn current_file() -> Option<CatalogFile> {
+    CATALOG.lock().unwrap().as_ref().map(|catalog| catalog.file.clone())
+}
+
+fn update_installed(file: &mut CatalogFile) {
+    file.installed = game_library::scan_installed();
+    file.installed.sort_by_cached_key(|game| (game.id.clone(), path_key(&game.install_dir)));
+    file.shortcuts = scan_shortcuts();
+}
+
+pub(crate) fn refresh_installed() {
+    let _update = UPDATING.lock().unwrap();
+    let mut file = current_file().unwrap_or_default();
+    update_installed(&mut file);
+    publish(file);
+}
+
+pub(crate) fn refresh_indexed(paths: Vec<PathBuf>, scopes: Vec<PathBuf>, connected_roots: Vec<(PathBuf, u32)>) {
+    update_indexed(paths, scopes, connected_roots, false);
+}
+
+pub(crate) fn refresh_all_indexed(paths: Vec<PathBuf>, scopes: Vec<PathBuf>, connected_roots: Vec<(PathBuf, u32)>) {
+    update_indexed(paths, scopes, connected_roots, true);
+}
+
+fn update_indexed(paths: Vec<PathBuf>, scopes: Vec<PathBuf>, connected_roots: Vec<(PathBuf, u32)>, refresh_stores: bool) {
+    let _update = UPDATING.lock().unwrap();
+    let previous = current_file();
+    let first_scan = previous.is_none();
+    let mut file = previous.unwrap_or_default();
+    let scopes: Vec<_> = scopes.iter().map(|scope| path_key(scope)).collect();
+    let volumes_changed = normalized_roots(&file.roots) != normalized_roots(&connected_roots);
+    remove_unavailable_volumes(&mut file, &connected_roots);
+    if refresh_stores || first_scan || volumes_changed {
+        update_installed(&mut file);
+    }
+    for (root, serial) in connected_roots {
+        let key = path_key(&root);
+        if scopes.contains(&key) && !file.roots.iter().any(|(old, _)| path_key(old) == key) {
+            file.roots.push((root, serial));
+        }
+    }
+    file.roots.sort_unstable();
+    file.indexed.retain(|game| !game_in_scopes(game, &scopes));
+    file.indexed.extend(game_library::scan_indexed(paths, &file.installed));
+    file.indexed.sort_by_cached_key(|game| (game.id.clone(), path_key(&game.install_dir)));
+    file.indexed.dedup();
+    publish(file);
+}
+
+fn publish(file: CatalogFile) {
+    let entries = catalog_entries(&file);
+    let (changed, needs_write) = {
+        let old = CATALOG.lock().unwrap();
+        let changed = old.as_ref().is_none_or(|catalog| catalog.entries != entries);
+        let needs_write = old.as_ref().is_none_or(|catalog| !catalog.persisted || catalog.file != file);
+        (changed, needs_write)
+    };
+    if !needs_write {
+        return;
+    }
+    let persisted = cache_path().is_some_and(|path| match write_catalog(&path, &file) {
+        Ok(()) => true,
+        Err(error) => {
+            log!("game_catalog: erro ao gravar catálogo: {error}");
+            false
+        }
+    });
+    *CATALOG.lock().unwrap() = Some(Catalog { entries, file, persisted });
+    if changed {
+        super::rescan();
+        crate::spotlight::rescan();
+    }
 }
 
 fn folded(name: &str) -> String {
@@ -397,6 +608,67 @@ pub(crate) fn duplicates(entries: &[Entry]) -> impl Fn(&str, &str) -> bool + '_ 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn example_game(drive: &str) -> game_library::Game {
+        let exe = format!("{drive}:/Games/Example/Example.exe");
+        serde_json::from_value(serde_json::json!({
+            "id": format!("local:{drive}"),
+            "name": "Example",
+            "store": "Local",
+            "install_dir": format!("{drive}:/Games/Example"),
+            "launch": { "Executable": exe },
+            "executable": exe,
+        })).unwrap()
+    }
+
+    #[test]
+    fn snapshot_replaces_the_previous_version_and_rejects_bad_data() {
+        let dir = std::env::temp_dir().join(format!(
+            "wacos-game-catalog-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let path = dir.join("catalog.json");
+        let mut file = CatalogFile::default();
+        write_catalog(&path, &file).unwrap();
+        file.shortcuts.push((PathBuf::from("C:/Desktop/Game.url"), "uplay://launch/1".into()));
+        file.indexed.push(example_game("D"));
+        write_catalog(&path, &file).unwrap();
+        let reloaded = read_catalog(&path).unwrap();
+        let entries = catalog_entries(&reloaded);
+        assert_eq!(entries[0].target(), "launchpad-game:local:D");
+        assert_eq!(entries[0].icon_path(), "D:/Games/Example/Example.exe");
+        assert_eq!(entries[1].target(), "launchpad-game:uplay://launch/1");
+
+        file.version += 1;
+        write_catalog(&path, &file).unwrap();
+        assert!(read_catalog(&path).is_none());
+        fs::write(&path, "{").unwrap();
+        assert!(read_catalog(&path).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cache_drops_removed_and_replaced_volumes_and_preserves_others() {
+        let mut file = CatalogFile {
+            roots: vec![(PathBuf::from("C:\\"), 1), (PathBuf::from("D:\\"), 2), (PathBuf::from("E:\\"), 3)],
+            indexed: ["C", "D", "E"].into_iter().map(example_game).collect(),
+            shortcuts: vec![
+                (PathBuf::from("c:/Desktop/Keep.url"), "keep".into()),
+                (PathBuf::from("d:/Desktop/Remove.url"), "remove".into()),
+                (PathBuf::from("e:/Desktop/Replace.url"), "replace".into()),
+            ],
+            ..CatalogFile::default()
+        };
+        assert!(remove_unavailable_volumes(&mut file, &[(PathBuf::from("c:/"), 1), (PathBuf::from("e:/"), 4)]));
+        assert_eq!(file.roots, [(PathBuf::from("C:\\"), 1)]);
+        assert_eq!(file.indexed.len(), 1);
+        assert_eq!(file.indexed[0].id, "local:C");
+        assert_eq!(file.shortcuts.len(), 1);
+        assert_eq!(file.shortcuts[0].1, "keep");
+        assert!(in_scopes(Path::new("C:/Games/Game/game.exe"), &["c:\\games\\game".into()]));
+        assert!(!in_scopes(Path::new("C:/Games/Game Tools/tool.exe"), &["c:\\games\\game".into()]));
+    }
 
     #[test]
     fn only_playable_shortcuts_pass_and_steam_matches_installed_identity() {

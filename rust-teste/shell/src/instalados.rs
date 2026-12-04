@@ -15,6 +15,7 @@ use crate::{launchpad, log, menubar, shell, spotlight};
 const STORE_KEY: &str = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
 
 fn rescan() {
+    crate::indice::installed_changed();
     spotlight::rescan();
     launchpad::rescan();
 }

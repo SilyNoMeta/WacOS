@@ -977,6 +977,17 @@ const OWN: &[(&str, &str, &str)] = &[
     (nomes::EXE_TIMEMACHINE, "Time Machine", "backup historico de arquivos copia de seguranca restaurar"),
 ];
 static APPS_AT: AtomicU64 = AtomicU64::new(0);
+
+fn append_catalog_games(found: &mut Vec<LApp>) {
+    if let Some(games) = game_catalog::for_loader(shell::foto()) {
+        let duplicate = game_catalog::duplicates(&games);
+        found.retain(|a| !duplicate(&a.name, &a.parsing));
+        found.extend(games.iter().map(|g| {
+            let name = g.display_name();
+            LApp { lower: fold(&name), name, parsing: g.target(), ..Default::default() }
+        }));
+    }
+}
 fn load_apps() {
     let mut found: Vec<LApp> = Vec::new();
     unsafe {
@@ -1014,14 +1025,7 @@ fn load_apps() {
     }
     let selfp = format!("{dir}\\{}", nomes::EXE_SHELL).to_lowercase();
     found.retain(|a| a.parsing.to_lowercase() != selfp && a.name != "WacOS");
-    if let Some(games) = game_catalog::for_loader(shell::foto()) {
-        let duplicate = game_catalog::duplicates(&games);
-        found.retain(|a| !duplicate(&a.name, &a.parsing));
-        found.extend(games.iter().map(|g| {
-            let name = g.display_name();
-            LApp { lower: fold(&name), name, parsing: g.target(), ..Default::default() }
-        }));
-    }
+    append_catalog_games(&mut found);
     load_learned();
     let ua = user_assist_counts();
     {
@@ -5180,7 +5184,15 @@ fn open_with(mode: i32) {
     st.open = true;
     menubar::sound_changed(false);
     let at = APPS_AT.load(Ordering::Relaxed);
-    if at != 0 && unsafe { GetTickCount64() } - at > 5 * 60 * 1000 {
+    if at == 0 && with_dados(|d| d.apps.is_empty()) {
+        let mut games = Vec::new();
+        append_catalog_games(&mut games);
+        with_dados(|d| {
+            if d.apps.is_empty() {
+                d.apps = games;
+            }
+        });
+    } else if at != 0 && unsafe { GetTickCount64() } - at > 5 * 60 * 1000 {
         scan_apps();
     }
     if mode >= 0 {

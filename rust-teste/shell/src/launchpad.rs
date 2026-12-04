@@ -320,6 +320,15 @@ fn skip(n: &str) -> bool {
     let l = n.to_lowercase();
     ["uninstall", "desinstalar", "remover ", "readme", "leia-me", "read me", "website", "manual", "documentation", "documentação", "help", "ajuda", "release notes", "license", "licença"].iter().any(|w| l.contains(w))
 }
+fn append_catalog_games(found: &mut Vec<LApp>, photo: bool) {
+    if let Some(games) = game_catalog::for_loader(photo) {
+        let duplicate = game_catalog::duplicates(&games);
+        found.retain(|a| !duplicate(&a.name, &a.parsing));
+        found.extend(games.iter().map(|g| LApp { name: g.name.clone(), parsing: g.target(), ..Default::default() }));
+        found.sort_by_cached_key(|a| a.name.to_lowercase());
+    }
+}
+
 /// thread de fundo: lista os apps e já carrega os ícones
 fn loader() {
     let mut found: Vec<LApp> = Vec::new();
@@ -366,12 +375,7 @@ fn loader() {
     }
     found.sort_by_key(|a| a.name.to_lowercase());
     found.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
-    if let Some(games) = game_catalog::for_loader(s().foto.is_some() || shell::foto()) {
-        let duplicate = game_catalog::duplicates(&games);
-        found.retain(|a| !duplicate(&a.name, &a.parsing));
-        found.extend(games.iter().map(|g| LApp { name: g.name.clone(), parsing: g.target(), ..Default::default() }));
-        found.sort_by_cached_key(|a| a.name.to_lowercase());
-    }
+    append_catalog_games(&mut found, s().foto.is_some() || shell::foto());
     // tamanho em que os ícones aparecem (108 de 1080 da altura da tela, com folga): guardar a 256 px custava ~90 MB
     let keep = ((unsafe { GetSystemMetrics(SM_CYSCREEN) } as f32 * 0.1 * 1.15).ceil() as u32).clamp(96, 256);
     // nova leitura: os ícones de quem já estava na lista são reaproveitados (menos quando um ícone próprio mudou)
@@ -1426,6 +1430,9 @@ pub fn toggle() {
         scan();
     }
     take_pending();
+    if st.all.is_empty() && at == 0 {
+        append_catalog_games(&mut st.all, shell::foto());
+    }
     filter();
     st.open = true;
     DESCEU.store(false, std::sync::atomic::Ordering::Relaxed);
