@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_Link_TargetParsingPath};
+use windows::Win32::Storage::FileSystem::{GetVolumeNameForVolumeMountPointW, GetVolumePathNameW};
 use windows::Win32::Storage::Packaging::Appx::{
     GetPackagePathByFullName, GetPackagesByPackageFamily,
 };
@@ -87,6 +88,28 @@ impl PlanoDesinstalacao {
             Acao::ReciclarPasta(pasta, exe) => reciclar_pasta(pasta, exe),
         }
     }
+
+    /// O chamador deve confirmar a exclusão definitiva separadamente.
+    pub fn excluir_pasta_definitivamente(&self, owner: HWND) -> Result<()> {
+        let Acao::ReciclarPasta(pasta, exe) = &self.0 else {
+            return Err(Error::from(E_ACCESSDENIED));
+        };
+        validar_pasta_para_remocao(pasta, exe)?;
+        unsafe {
+            let item: IShellItem = SHCreateItemFromParsingName(pc(&path_wide(pasta)), None)?;
+            let operacao: IFileOperation =
+                CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            operacao.SetOwnerWindow(owner)?;
+            operacao.SetOperationFlags(FOF_NOCONFIRMATION)?;
+            operacao.DeleteItem(&item, None)?;
+            let resultado = operacao.PerformOperations();
+            if operacao.GetAnyOperationsAborted()?.as_bool() {
+                return Err(Error::from(HRESULT::from_win32(ERROR_CANCELLED.0)));
+            }
+            resultado?;
+        }
+        confirmar_pasta_removida(pasta)
+    }
 }
 
 fn validar_instalacao_local(pasta: &Path, exe: &Path) -> Option<(PathBuf, PathBuf)> {
@@ -136,28 +159,55 @@ fn sem_redirecionamento(path: &Path) -> bool {
     })
 }
 
-fn arvore_sem_redirecionamento(pasta: &Path) -> std::io::Result<bool> {
+fn tamanho_arvore_sem_redirecionamento(pasta: &Path) -> Result<u64> {
     let mut pastas = vec![pasta.to_path_buf()];
+    let mut tamanho = 0u64;
     while let Some(pasta) = pastas.pop() {
         for item in fs::read_dir(pasta)? {
             let path = item?.path();
             let meta = fs::symlink_metadata(&path)?;
             if meta.file_attributes() & 0x400 != 0 {
-                return Ok(false);
+                return Err(Error::from(E_ACCESSDENIED));
             }
             if meta.is_dir() {
                 pastas.push(path);
+            } else {
+                tamanho = tamanho.saturating_add(meta.len());
             }
         }
     }
-    Ok(true)
+    Ok(tamanho)
+}
+
+fn validar_pasta_para_remocao(pasta: &Path, exe: &Path) -> Result<u64> {
+    if plano_jogo_local(pasta, exe).is_none_or(|plano| plano.pasta_para_reciclar().is_none()) {
+        return Err(Error::from(E_ACCESSDENIED));
+    }
+    tamanho_arvore_sem_redirecionamento(pasta)
+}
+
+fn limite_lixeira(pasta: &Path) -> Option<u64> {
+    // O Explorer guarda o limite definido pelo usuário, em MiB, por GUID do volume.
+    // Quando não há um limite explícito, a operação de reciclagem decide.
+    let mut ponto = [0u16; 32768];
+    let mut volume = [0u16; 64];
+    unsafe {
+        GetVolumePathNameW(pc(&path_wide(pasta)), &mut ponto).ok()?;
+        GetVolumeNameForVolumeMountPointW(pc(&ponto), &mut volume).ok()?;
+    }
+    let nome = from_w(&volume);
+    let guid = nome.strip_prefix(r"\\?\Volume")?.strip_suffix('\\')?;
+    let path =
+        format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}");
+    let chave = abrir_chave(HKEY_CURRENT_USER, &path, REG_SAM_FLAGS(0))?;
+    let mib = reg_numero(chave.0, "MaxCapacity")?;
+    (mib > 0).then_some(u64::from(mib) * 1024 * 1024)
 }
 
 fn reciclar_pasta(pasta: &Path, exe: &Path) -> Result<()> {
-    if plano_jogo_local(pasta, exe).is_none_or(|plano| plano.pasta_para_reciclar().is_none())
-        || !arvore_sem_redirecionamento(pasta)?
-    {
-        return Err(Error::from(E_ACCESSDENIED));
+    let tamanho = validar_pasta_para_remocao(pasta, exe)?;
+    if limite_lixeira(pasta).is_some_and(|limite| tamanho > limite) {
+        return Err(Error::from(COPYENGINE_E_RECYCLE_SIZE_TOO_BIG));
     }
     unsafe {
         let item: IShellItem = SHCreateItemFromParsingName(pc(&path_wide(pasta)), None)?;
@@ -166,10 +216,15 @@ fn reciclar_pasta(pasta: &Path, exe: &Path) -> Result<()> {
         let bin: IShellItem = SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)?;
         source.RecycleItem(&item, &bin, TSF_NORMAL.0 as u32)?;
     }
-    if pasta.exists() {
-        return Err(Error::from(E_FAIL));
+    confirmar_pasta_removida(pasta)
+}
+
+fn confirmar_pasta_removida(pasta: &Path) -> Result<()> {
+    match pasta.try_exists() {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(Error::from(E_FAIL)),
+        Err(erro) => Err(erro.into()),
     }
-    Ok(())
 }
 
 fn path_wide(p: &Path) -> Vec<u16> {
@@ -1200,9 +1255,10 @@ mod tests {
         fs::create_dir_all(&redist).unwrap();
         let app = root.join("Game.exe");
         let bundled = redist.join("uninstall.exe");
-        fs::write(&app, []).unwrap();
-        fs::write(&bundled, []).unwrap();
+        fs::write(&app, [0; 8]).unwrap();
+        fs::write(&bundled, [0; 16]).unwrap();
         assert!(plano_jogo_local(&root, &app).unwrap().pasta_para_reciclar().is_some());
+        assert_eq!(validar_pasta_para_remocao(&root, &app).unwrap(), 24);
 
         for nome in ["uninstall.exe", "unins000.exe"] {
             let uninstaller = root.join(nome);

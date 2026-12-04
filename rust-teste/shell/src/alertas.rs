@@ -573,12 +573,19 @@ fn paint() {
             return;
         };
         let rt: ID2D1RenderTarget = dc.cast().unwrap();
-        if st.foto && !leo() {
-            backdrop::foto_vidro(&dc, rf(0.0, 0.0, aw(), h), if golden_wide() { 16.0 } else { r_ }, tint().0);
-        }
         if leo() {
             paint_leopard(&dc, &br, h, r_);
         } else {
+            let panel = rf(0.0, 0.0, aw(), h);
+            if st.foto {
+                backdrop::foto_vidro(&dc, panel, r_, tint().0);
+            } else {
+                // A captura de janela vê só este cartão. A base dá contraste ao texto
+                // e ainda deixa aparecer o vidro da janela de fundo.
+                let base = Cor { a: 0.68, ..tint().0 };
+                br.SetColor(&base);
+                dc.FillRoundedRectangle(&rr(panel, r_, r_), &br);
+            }
             if !backdrop::liquid() || !backdrop::real() {
                 // com o vidro real o próprio vidro desenha o contorno
                 if liquid::on() {
@@ -1125,6 +1132,10 @@ fn show(mut cx: i32, mut cy: i32) {
 }
 /// pergunta do próprio Shell (Esvaziar Lixeira do Dock, Desligar...): o mesmo alerta, no meio da tela
 pub fn confirm(titulo: &str, texto: &str, botao: &str, ok: Box<dyn FnOnce()>, icone: &str) {
+    show_own(titulo, texto, botao, Some(ok), icone);
+}
+
+fn show_own(titulo: &str, texto: &str, botao: &str, ok: Option<Box<dyn FnOnce()>>, icone: &str) {
     let st = g();
     if !st.target.0.is_null() {
         return; // já tem um alerta aberto
@@ -1133,7 +1144,8 @@ pub fn confirm(titulo: &str, texto: &str, botao: &str, ok: Box<dyn FnOnce()>, ic
     st.info = texto.into();
     st.yes = botao.into();
     st.no = tr("Cancelar");
-    st.on_yes = Some(ok);
+    st.single = ok.is_none();
+    st.on_yes = Some(ok.unwrap_or_else(|| Box::new(|| {})));
     set_icon(icone);
     let mut c = POINT::default();
     let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -1146,9 +1158,7 @@ pub fn confirm(titulo: &str, texto: &str, botao: &str, ok: Box<dyn FnOnce()>, ic
 }
 /// aviso do próprio Shell com um botão só (o "Sobre" dos apps do WacOS, issue #548): fecha no OK, Esc ou Enter
 pub fn informar(titulo: &str, texto: &str, icone: &str) {
-    confirm(titulo, texto, &tr("OK"), Box::new(|| {}), icone);
-    g().single = true;
-    paint();
+    show_own(titulo, texto, &tr("OK"), None, icone);
 }
 fn is_delete_dialog(h: HWND) -> bool {
     if class_of(h) != "#32770" {

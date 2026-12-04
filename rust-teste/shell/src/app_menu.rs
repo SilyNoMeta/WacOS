@@ -6,6 +6,11 @@ use comum::tr;
 use comum::windows::core::{Error, Result, HRESULT};
 use comum::windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_CANCELLED, HWND};
 use comum::windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use comum::windows::Win32::UI::Shell::{
+    COPYENGINE_E_RECYCLE_BIN_NOT_FOUND, COPYENGINE_E_RECYCLE_FORCE_NUKE,
+    COPYENGINE_E_RECYCLE_PATH_TOO_LONG, COPYENGINE_E_RECYCLE_SIZE_TOO_BIG,
+    COPYENGINE_E_USER_CANCELLED,
+};
 use comum::windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::{alertas, apps, shell};
@@ -170,17 +175,12 @@ impl AppMenu {
                         .replace("{nome}", name)
                         .replace("{pasta}", &path.to_string_lossy());
                     let exe = self.resolved.cible;
+                    let name = name.to_owned();
                     alertas::confirm(
                         &tr("Desinstalar…"),
                         &body,
                         &tr("Excluir"),
-                        Box::new(move || {
-                            std::thread::spawn(move || {
-                                if let Err(error) = reciclar_jogo_local(exe, &path) {
-                                    shell::na_interface(Box::new(move || informar_erro(error)));
-                                }
-                            });
-                        }),
+                        Box::new(move || remover_jogo_local(name, exe, path, false)),
                         "",
                     );
                 }
@@ -191,7 +191,9 @@ impl AppMenu {
 }
 
 fn informar_erro(error: Error) {
-    if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+    if error.code() == COPYENGINE_E_USER_CANCELLED
+        || error.code() == HRESULT::from_win32(ERROR_CANCELLED.0)
+    {
         return;
     }
     alertas::informar(
@@ -201,14 +203,55 @@ fn informar_erro(error: Error) {
     );
 }
 
-fn reciclar_jogo_local(exe: Option<PathBuf>, root: &Path) -> Result<()> {
+fn remover_jogo_local(name: String, exe: Option<PathBuf>, path: PathBuf, definitiva: bool) {
+    std::thread::spawn(move || {
+        if let Err(error) = executar_remocao(exe.as_deref(), &path, definitiva) {
+            shell::na_interface(Box::new(move || {
+                if !definitiva && exige_exclusao_definitiva(error.code()) {
+                    let mensagem = if error.code() == COPYENGINE_E_RECYCLE_SIZE_TOO_BIG {
+                        "Esta pasta excede a capacidade da Lixeira. Excluir definitivamente?\n\n{pasta}"
+                    } else {
+                        "Não é possível mover a pasta de “{nome}” para a Lixeira. Excluir definitivamente?\n\n{pasta}"
+                    };
+                    let body = tr(mensagem)
+                        .replace("{nome}", &name)
+                        .replace("{pasta}", &path.to_string_lossy());
+                    alertas::confirm(
+                        &tr("Desinstalar…"),
+                        &body,
+                        &tr("Excluir"),
+                        Box::new(move || remover_jogo_local(name, exe, path, true)),
+                        "",
+                    );
+                } else {
+                    informar_erro(error);
+                }
+            }));
+        }
+    });
+}
+
+fn exige_exclusao_definitiva(code: HRESULT) -> bool {
+    matches!(
+        code,
+        COPYENGINE_E_RECYCLE_SIZE_TOO_BIG
+            | COPYENGINE_E_RECYCLE_FORCE_NUKE
+            | COPYENGINE_E_RECYCLE_PATH_TOO_LONG
+            | COPYENGINE_E_RECYCLE_BIN_NOT_FOUND
+    )
+}
+
+fn executar_remocao(exe: Option<&Path>, root: &Path, definitiva: bool) -> Result<()> {
     let plan = exe
-        .as_deref()
         .and_then(|exe| crate::launchpad::game_catalog::plano_jogo_local(exe, true))
         .filter(|plan| plan.pasta_para_reciclar() == Some(root))
         .ok_or_else(|| Error::from(E_ACCESSDENIED))?;
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
-    let result = plan.executar(HWND::default());
+    let result = if definitiva {
+        plan.excluir_pasta_definitivamente(HWND::default())
+    } else {
+        plan.executar(HWND::default())
+    };
     unsafe { CoUninitialize() };
     result?;
     crate::launchpad::game_catalog::pasta_reciclada(root);
@@ -244,6 +287,14 @@ pub fn reveal(parsing: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclusao_definitiva_so_e_oferecida_quando_a_lixeira_recusa_a_pasta() {
+        assert!(exige_exclusao_definitiva(COPYENGINE_E_RECYCLE_SIZE_TOO_BIG));
+        assert!(exige_exclusao_definitiva(COPYENGINE_E_RECYCLE_FORCE_NUKE));
+        assert!(!exige_exclusao_definitiva(COPYENGINE_E_USER_CANCELLED));
+        assert!(!exige_exclusao_definitiva(E_ACCESSDENIED));
+    }
 
     #[test]
     #[ignore = "verificação de leitura no catálogo local desta sessão Windows"]

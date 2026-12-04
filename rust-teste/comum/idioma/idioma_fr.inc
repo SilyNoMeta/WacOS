@@ -451,6 +451,8 @@
 { L"Mover para a Lixeira", L"Mettre à la Corbeille" },
 { L"Excluir", L"Supprimer" },
 { L"Mover a pasta de “{nome}” para a Lixeira?\n\n{pasta}", L"Mettre le dossier de « {nome} » à la Corbeille ?\n\n{pasta}" },
+{ L"Não é possível mover a pasta de “{nome}” para a Lixeira. Excluir definitivamente?\n\n{pasta}", L"Impossible de mettre le dossier de « {nome} » à la Corbeille. Le supprimer définitivement ?\n\n{pasta}" },
+{ L"Esta pasta excede a capacidade da Lixeira. Excluir definitivamente?\n\n{pasta}", L"Ce dossier dépasse la capacité de la Corbeille. Le supprimer définitivement ?\n\n{pasta}" },
 { L"Não foi possível desinstalar o aplicativo.", L"Impossible de désinstaller l’application." },
 { L"Não foi possível abrir o local.", L"Impossible d’ouvrir cet emplacement." },
 { L"Encerrar “{nome}”? O trabalho não salvo pode ser perdido.", L"Arrêter « {nome} » ? Le travail non enregistré risque d’être perdu." },

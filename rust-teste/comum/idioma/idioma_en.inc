@@ -646,6 +646,8 @@
 { L"Mover para a Lixeira", L"Move to Recycle Bin" },
 { L"Excluir", L"Delete" },
 { L"Mover a pasta de “{nome}” para a Lixeira?\n\n{pasta}", L"Move the folder for “{nome}” to the Recycle Bin?\n\n{pasta}" },
+{ L"Não é possível mover a pasta de “{nome}” para a Lixeira. Excluir definitivamente?\n\n{pasta}", L"The folder for “{nome}” can’t be moved to the Recycle Bin. Delete it permanently?\n\n{pasta}" },
+{ L"Esta pasta excede a capacidade da Lixeira. Excluir definitivamente?\n\n{pasta}", L"This folder is too large for the Recycle Bin. Delete it permanently?\n\n{pasta}" },
 { L"Não foi possível desinstalar o aplicativo.", L"Couldn’t uninstall the application." },
 { L"Não foi possível abrir o local.", L"Couldn’t open this location." },
 { L"Encerrar “{nome}”? O trabalho não salvo pode ser perdido.", L"End “{nome}”? Unsaved work may be lost." },
