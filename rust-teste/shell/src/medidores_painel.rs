@@ -9,7 +9,8 @@ use comum::monitor::MonitorTab;
 use comum::windows::core::{w, PCWSTR};
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FONT_WEIGHT_BOLD as BOLD, DWRITE_FONT_WEIGHT_NORMAL as NORMAL,
+    DWRITE_FONT_WEIGHT_BOLD as BOLD, DWRITE_FONT_WEIGHT_MEDIUM as MEDIUM,
+    DWRITE_FONT_WEIGHT_NORMAL as NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD as SEMIBOLD,
 };
 use comum::windows::Win32::Graphics::Gdi::*;
@@ -53,6 +54,7 @@ struct Panel {
     notch_x: f32,
     dark: bool,
     font: String,
+    display_font: Option<(&'static str, f32)>,
     config: Cell<bool>,
     config_row: Cell<usize>,
     in_menu: Cell<bool>,
@@ -316,7 +318,8 @@ impl Panel {
         let size = if emphasized { 21.0 } else { 16.5 };
         let value_size = if emphasized { 21.0 } else { 18.5 };
         let weight = if emphasized { BOLD } else { SEMIBOLD };
-        let value_width = (paint.label_width(value, value_size) + 10.0).clamp(120.0, right * 0.5);
+        let value_width = (paint.label_width_with_weight(value, value_size, weight) + 10.0)
+            .clamp(120.0, right * 0.5);
         let top = self.top() + y - 15.0;
         paint.label(
             key,
@@ -679,16 +682,17 @@ impl Panel {
         let value = bytes(value, true);
         let (amount, unit) = value.split_once(' ').unwrap_or((&value, ""));
         let available = right - x;
-        let width =
-            paint.label_width(amount, 33.0) * 1.06 + paint.label_width(unit, 27.5) * 1.08 + 9.0;
+        let width = paint.label_width_with_weight(amount, 33.0, SEMIBOLD)
+            + paint.label_width_with_weight(unit, 27.5, MEDIUM)
+            + 10.0;
         let scale = (available / width).min(1.0);
-        let amount_width = paint.label_width(amount, 33.0 * scale) * 1.06;
+        let amount_width = paint.label_width_with_weight(amount, 33.0 * scale, SEMIBOLD);
         let unit_left = (x + amount_width + 8.0).min(right);
         paint.label(
             amount,
             rf(x, top + 107.0, unit_left, top + 150.0),
             33.0 * scale,
-            BOLD,
+            SEMIBOLD,
             self.ink(),
             LEFT,
         );
@@ -697,7 +701,7 @@ impl Panel {
                 unit,
                 rf(unit_left, top + 112.0, right, top + 149.0),
                 27.5 * scale,
-                SEMIBOLD,
+                MEDIUM,
                 self.muted(),
                 LEFT,
             );
@@ -708,7 +712,7 @@ impl Panel {
         SAMPLES.with_borrow(|history| {
             let empty = Detalhes::default();
             let d = history.back().map(|(_, d)| d).unwrap_or(&empty);
-            capture_paint::draw_with_family(dc, area, self.scale, &self.font, |paint| {
+            capture_paint::draw_with_fonts(dc, area, self.scale, &self.font, self.display_font, |paint| {
                 self.paint_material(paint, 0.0, 0.0);
                 let top = self.top();
                 self.frame(paint);
@@ -724,7 +728,7 @@ impl Panel {
                     &name(self.tab),
                     title,
                     if gpu { 23.0 } else { 25.0 },
-                    BOLD,
+                    SEMIBOLD,
                     self.ink(),
                     LEFT,
                 );
@@ -1453,7 +1457,7 @@ impl Panel {
         let id = item.CtlID as usize;
         let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
         let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
-        capture_paint::draw_with_family(item.hDC, item.rcItem, self.scale, &self.font, |paint| {
+        capture_paint::draw_with_fonts(item.hDC, item.rcItem, self.scale, &self.font, self.display_font, |paint| {
             let (w, h) = (paint.width, paint.height);
             let [x, y, _, _] = self.visual_control(id);
             self.paint_material(paint, x, y + self.top());
@@ -1596,15 +1600,15 @@ impl Panel {
                     SELECT_DISK => {
                         paint.label(
                             &text,
-                            rf(12.0, 0.0, w - 30.0, h),
-                            16.0,
-                            NORMAL,
-                            self.muted(),
+                            rf(8.0, 0.0, w - 19.0, h),
+                            14.0,
+                            MEDIUM,
+                            self.ink(),
                             LEFT,
                         );
                         stroke(
                             paint,
-                            w - 23.0,
+                            w - 18.0,
                             h / 2.0,
                             &[(0.0, -2.0), (4.5, 2.5), (9.0, -2.0)],
                             self.ink(),
@@ -2091,6 +2095,8 @@ pub(super) fn abrir(owner: HWND, anchor: RECT, tab: MonitorTab, above: bool, sam
             above,
             dark: ui::dark(),
             font: ui::family(),
+            display_font: (!comum::semaforo::leopard() && comum::app2d::has_font("SF Pro Display"))
+                .then_some(("SF Pro Display", 20.0)),
             notch_x: ((point.x - x) as f32 / scale).clamp(23.0, width - 23.0),
             config: Cell::new(false),
             config_row: Cell::new(0),
@@ -2298,9 +2304,8 @@ mod tests {
 
     unsafe fn click(id: usize) {
         let hwnd = WINDOW.get();
-        let _ = SetActiveWindow(hwnd);
         let button = GetDlgItem(hwnd, id as i32).unwrap();
-        SendMessageW(button, BM_CLICK, WPARAM(0), LPARAM(0));
+        SendMessageW(hwnd, WM_COMMAND, WPARAM(id), LPARAM(button.0 as isize));
     }
 
     fn metric(which: &str) -> usize {
@@ -2309,7 +2314,7 @@ mod tests {
                 .unwrap()
                 .metrics()
                 .position(|(id, _)| id == which)
-                .unwrap()
+                .unwrap_or_else(|| panic!("missing metric {which}"))
     }
 
     unsafe fn assert_checked(which: &str, checked: bool) {
@@ -2428,8 +2433,10 @@ mod tests {
             USE_FIXTURE_MATERIAL.set(true);
             shell::settings_foto(&[
                 ("tema", "claro"),
+                ("barra_gpu_layout", "livre"),
                 ("barra_gpu_linha_superior", "nome"),
                 ("barra_gpu_linha_inferior", "uso"),
+                ("barra_memoria_layout", "livre"),
                 ("barra_memoria_linha_superior", "nome"),
                 ("barra_memoria_linha_inferior", "uso"),
                 ("liquid_glass", "1"),
@@ -2595,6 +2602,9 @@ mod tests {
             abrir(owner, anchor, MonitorTab::Disk, false, &sample);
             let state = current().unwrap();
             let hwnd = WINDOW.get();
+            if output.is_some() {
+                let _ = render(&path("performance-disk-all-dark.png"));
+            }
             state.disk.replace(Some(DEVICE.into()));
             let selector = GetDlgItem(hwnd, SELECT_DISK as i32).unwrap();
             SetWindowTextW(selector, pc(&wz(&state.control_name(SELECT_DISK)))).unwrap();

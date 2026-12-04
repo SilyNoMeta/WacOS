@@ -1,5 +1,4 @@
 use crate::{center, in_rc, localized, recording::Source};
-use comum::windows::core::w;
 use comum::windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use comum::windows::Win32::Graphics::Gdi::*;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -199,21 +198,11 @@ impl Surface {
                 return None;
             };
             let previous = SelectObject(dc, bitmap);
-            let font = CreateFontW(
+            let font = comum::app2d::gdi_font(
+                &comum::app2d::family(),
                 -(height as i32 * 46 / 100),
-                0,
-                0,
-                0,
-                FW_SEMIBOLD.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET.0 as u32,
-                0,
-                0,
-                ANTIALIASED_QUALITY.0 as u32,
-                0,
-                w!("Segoe UI"),
+                FW_SEMIBOLD,
+                ANTIALIASED_QUALITY,
             );
             Some(Self {
                 dc,

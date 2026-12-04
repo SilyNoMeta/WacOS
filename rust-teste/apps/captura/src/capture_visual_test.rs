@@ -39,7 +39,7 @@ fn capture_surfaces_in_both_themes_with_scaled_geometry() {
         .unwrap();
         *A.get() = Some(App {
             wic,
-            family: "Segoe UI".to_owned(),
+            family: app2d::family(),
             fonts: Vec::new(),
             cfg: Cfg::default(),
             msg: HWND::default(),

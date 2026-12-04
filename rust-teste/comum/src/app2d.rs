@@ -110,18 +110,47 @@ pub fn family() -> String {
     s().family.clone()
 }
 
+pub fn gdi_font(family: &str, height: i32, weight: FONT_WEIGHT, quality: FONT_QUALITY) -> HFONT {
+    let name = wz(family);
+    unsafe {
+        CreateFontW(
+            height, 0, 0, 0, weight.0 as i32, 0, 0, 0, DEFAULT_CHARSET.0 as u32, 0, 0,
+            quality.0 as u32, 0, pc(&name),
+        )
+    }
+}
+
 pub fn has_font(nome: &str) -> bool {
+    system_fonts(dw()).is_some_and(|fonts| has_font_in(&fonts, nome))
+}
+
+fn system_fonts(write: &IDWriteFactory) -> Option<IDWriteFontCollection> {
     unsafe {
         let mut c: Option<IDWriteFontCollection> = None;
-        if dw().GetSystemFontCollection(&mut c, false).is_err() {
-            return false;
-        }
-        let Some(c) = c else { return false };
+        write.GetSystemFontCollection(&mut c, false).ok()?;
+        c
+    }
+}
+
+fn has_font_in(fonts: &IDWriteFontCollection, nome: &str) -> bool {
+    unsafe {
         let (mut i, mut ex) = (0u32, BOOL(0));
         let n = wz(nome);
-        let _ = c.FindFamilyName(pc(&n), &mut i, &mut ex);
+        let _ = fonts.FindFamilyName(pc(&n), &mut i, &mut ex);
         ex.as_bool()
     }
+}
+
+pub fn resolve_family(write: &IDWriteFactory) -> &'static str {
+    let Some(fonts) = system_fonts(write) else { return "Segoe UI" };
+    // O tema Leopard mantém Lucida como fonte de interface.
+    if crate::semaforo::leopard() && has_font_in(&fonts, "Lucida Sans Unicode") {
+        return "Lucida Sans Unicode";
+    }
+    ["SF Pro Text", "SF Pro", "Inter", "Segoe UI Variable Text"]
+        .into_iter()
+        .find(|name| has_font_in(&fonts, name))
+        .unwrap_or("Segoe UI")
 }
 
 pub fn init() -> bool {
@@ -133,17 +162,7 @@ pub fn init() -> bool {
         if s().d2d.is_none() || s().dw.is_none() {
             return false;
         }
-        // issue #283: no tema Mac OS X (Leopard) o texto é em Lucida, não a SF do macOS novo
-        s().family = if crate::semaforo::leopard() && has_font("Lucida Sans Unicode") {
-            "Lucida Sans Unicode"
-        } else if has_font("SF Pro Text") {
-            "SF Pro Text"
-        } else if has_font("Inter") {
-            "Inter"
-        } else {
-            "Segoe UI"
-        }
-        .into();
+        s().family = resolve_family(dw()).into();
         true
     }
 }

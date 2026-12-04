@@ -3678,7 +3678,7 @@ fn main() {
         let _ = OleInitialize(None);
     }
     let Ok(wic) = (unsafe { CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }) else { std::process::exit(1) };
-    let family = ["SF Pro Text", "SF Pro", "Segoe UI Variable Text", "Segoe UI"].into_iter().find(|f| app2d::has_font(f)).unwrap_or("Segoe UI").to_string();
+    let family = app2d::family();
     *A.get() = Some(App {
         wic,
         family,

@@ -1497,6 +1497,11 @@ unsafe extern "system" fn edit_panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
             s().edit_panel = HWND::default();
             paint_all();
         }
+        WM_NCDESTROY => {
+            let font = HFONT(SetWindowLongPtrW(h, GWLP_USERDATA, 0) as _);
+            let _ = DeleteObject(font);
+            return DefWindowProcW(h, m, wp, lp);
+        }
         _ => return DefWindowProcW(h, m, wp, lp),
     }
     LRESULT(0)
@@ -1526,7 +1531,8 @@ fn organize_widgets() {
         ) else { return };
         apps::ours().push(h);
         s().edit_panel = h;
-        let font = GetStockObject(DEFAULT_GUI_FONT);
+        let font = app2d::gdi_font(&ui::family(), -px(12.0), FW_NORMAL, CLEARTYPE_QUALITY);
+        SetWindowLongPtrW(h, GWLP_USERDATA, font.0 as isize);
         let note = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), pc(&wz(&tr("Arraste os widgets para reposicioná-los."))),
             WS_CHILD | WS_VISIBLE, px(16.0), px(12.0), px(338.0), px(18.0), h, None, hi, None);
         let done = CreateWindowExW(WINDOW_EX_STYLE(0), w!("BUTTON"), pc(&wz(&tr("Finalizar"))),

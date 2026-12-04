@@ -491,7 +491,12 @@ fn prompt_size(parent: HWND, selection: RECT, bounds: RECT) -> Option<(i32, i32)
             0,
             dpi,
         );
-        let font = CreateFontIndirectW(&metrics.lfMessageFont);
+        let font = comum::app2d::gdi_font(
+            &comum::app2d::family(),
+            metrics.lfMessageFont.lfHeight,
+            FONT_WEIGHT(metrics.lfMessageFont.lfWeight as u32),
+            CLEARTYPE_QUALITY,
+        );
         let child = |class, label: &str, id: usize, style, ex, rect: [i32; 4]| {
             let [x, y, width, height] = rect.map(px);
             let control = CreateWindowExW(

@@ -17,7 +17,7 @@ use comum::windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use comum::windows::Win32::System::SystemServices::SS_OWNERDRAW;
 use comum::windows::Win32::UI::Accessibility::NotifyWinEvent;
 use comum::windows::Win32::UI::Controls::*;
-use comum::windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, SystemParametersInfoForDpi};
+use comum::windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::{pc, wz};
@@ -114,22 +114,9 @@ thread_local! {
 }
 
 unsafe fn message_font(scale: f32, title: bool) -> HFONT {
-    let mut metrics = NONCLIENTMETRICSW {
-        cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
-        ..Default::default()
-    };
-    let _ = SystemParametersInfoForDpi(
-        SPI_GETNONCLIENTMETRICS.0,
-        metrics.cbSize,
-        Some((&mut metrics as *mut NONCLIENTMETRICSW).cast()),
-        0,
-        (scale * 96.0).round() as u32,
-    );
-    metrics.lfMessageFont.lfHeight = -((if title { 18.0 } else { 14.0 }) * scale).round() as i32;
-    if title {
-        metrics.lfMessageFont.lfWeight = 600;
-    }
-    CreateFontIndirectW(&metrics.lfMessageFont)
+    let height = -((if title { 18.0 } else { 14.0 }) * scale).round() as i32;
+    let weight = if title { FW_SEMIBOLD } else { FW_NORMAL };
+    comum::app2d::gdi_font(&comum::app2d::family(), height, weight, CLEARTYPE_QUALITY)
 }
 
 unsafe fn relayout(ui: Controls, suggested: RECT, dpi: u32) {

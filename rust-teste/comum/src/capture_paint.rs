@@ -13,7 +13,8 @@ use crate::{ell, pt, rf, rgb, rr, w};
 struct Resources {
     factory: Option<ID2D1Factory>,
     write: Option<IDWriteFactory>,
-    fonts: BTreeMap<String, BTreeMap<(u32, i32, bool), IDWriteTextFormat>>,
+    family: Option<&'static str>,
+    fonts: BTreeMap<String, BTreeMap<(u32, i32), IDWriteTextFormat>>,
 }
 
 thread_local! {
@@ -29,9 +30,10 @@ pub struct Paint<'a> {
     pub height: f32,
     factory: &'a ID2D1Factory,
     family: &'a str,
+    display: Option<(&'a str, f32)>,
     target: &'a ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
-    fonts: &'a mut BTreeMap<(u32, i32, bool), IDWriteTextFormat>,
+    fonts: &'a mut BTreeMap<String, BTreeMap<(u32, i32), IDWriteTextFormat>>,
     write: &'a IDWriteFactory,
 }
 
@@ -40,21 +42,17 @@ pub const CENTER: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_CENTER;
 pub const RIGHT: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_TRAILING;
 
 pub fn draw(dc: HDC, area: RECT, scale: f32, render: impl FnOnce(&mut Paint<'_>)) {
-    draw_with_family(dc, area, scale, "", render)
+    draw_with_fonts(dc, area, scale, "", None, render)
 }
 
-pub fn draw_with_family(
+pub fn draw_with_fonts(
     dc: HDC,
     area: RECT,
     scale: f32,
     family: &str,
+    display: Option<(&str, f32)>,
     render: impl FnOnce(&mut Paint<'_>),
 ) {
-    let family = if family.is_empty() {
-        "Segoe UI Variable Text"
-    } else {
-        family
-    };
     if area.right <= area.left || area.bottom <= area.top {
         return;
     }
@@ -81,6 +79,11 @@ pub fn draw_with_family(
         let Some(write) = resources.write.as_ref() else {
             return;
         };
+        let family = if family.is_empty() {
+            *resources.family.get_or_insert_with(|| crate::app2d::resolve_family(write))
+        } else {
+            family
+        };
         if target.BindDC(dc, &area).is_err() {
             return;
         }
@@ -95,9 +98,10 @@ pub fn draw_with_family(
             height: (area.bottom - area.top) as f32 / scale,
             factory,
             family,
+            display,
             target: &target,
             brush,
-            fonts: resources.fonts.entry(family.to_owned()).or_default(),
+            fonts: &mut resources.fonts,
             write,
         };
         render(&mut paint);
@@ -314,15 +318,17 @@ impl Paint<'_> {
         weight: DWRITE_FONT_WEIGHT,
         icon: bool,
     ) -> Option<IDWriteTextFormat> {
-        let key = (size.to_bits(), weight.0, icon);
-        if let Some(format) = self.fonts.get(&key) {
-            return Some(format.clone());
-        }
         let family = if icon {
             "Segoe MDL2 Assets"
         } else {
-            self.family
+            self.display
+                .filter(|&(_, min_size)| size >= min_size)
+                .map_or(self.family, |(family, _)| family)
         };
+        let key = (size.to_bits(), weight.0);
+        if let Some(format) = self.fonts.get(family).and_then(|fonts| fonts.get(&key)) {
+            return Some(format.clone());
+        }
         let format = crate::cjk::format(
             self.write,
             family,
@@ -343,16 +349,25 @@ impl Paint<'_> {
                 ellipsis.as_ref(),
             );
         }
-        self.fonts.insert(key, format.clone());
+        self.fonts.entry(family.to_owned()).or_default().insert(key, format.clone());
         Some(format)
     }
 
     pub fn label_width(&mut self, label: &str, size: f32) -> f32 {
-        let Some(format) = self.font(size, DWRITE_FONT_WEIGHT_NORMAL, false) else {
+        self.label_width_with_weight(label, size, DWRITE_FONT_WEIGHT_NORMAL)
+    }
+
+    pub fn label_width_with_weight(
+        &mut self,
+        label: &str,
+        size: f32,
+        weight: DWRITE_FONT_WEIGHT,
+    ) -> f32 {
+        let Some(format) = self.font(size, weight, false) else {
             return 0.0;
         };
         unsafe {
-            let Ok(layout) = self.write.CreateTextLayout(&w(label), &format, 300.0, 60.0) else {
+            let Ok(layout) = self.write.CreateTextLayout(&w(label), &format, 4096.0, 60.0) else {
                 return 0.0;
             };
             let mut metrics = DWRITE_TEXT_METRICS::default();

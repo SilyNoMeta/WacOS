@@ -57,9 +57,7 @@ pub fn init() -> bool {
     if !app2d::init() {
         return false;
     }
-    // issue #283: no tema Mac OS X (Leopard) todo o texto é em Lucida (a Lucida Sans Unicode do Windows), não a SF
-    let primeira = if comum::semaforo::leopard() { "Lucida Sans Unicode" } else { "SF Pro Text" };
-    *FAMILY.get() = [primeira, "SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI"].iter().find(|f| has_family(f)).unwrap_or(&"Segoe UI").to_string();
+    *FAMILY.get() = app2d::family();
     *ICON_FAMILY.get() = if has_family("Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" }.into();
     log!("fonte: {}, ícones: {}", family(), icon_family());
     // fontes carregadas numa thread: o DirectWrite abre o arquivo de cada fonte no primeiro texto desenhado com ela

@@ -876,8 +876,8 @@ fn faixa_linhas(altura_barra: f32) -> [(f32, f32); 2] {
     [(centro - altura, centro), (centro, centro + altura)]
 }
 
-const FONTE_LINHA: f32 = 9.0;
-const FONTE_LINHA_MENOR: f32 = 7.5;
+const FONTE_LINHA: f32 = 9.5;
+const FONTE_LINHA_MENOR: f32 = 8.0;
 fn usa_fonte_menor(altura_barra: f32) -> bool {
     altura_barra < 24.0
 }
@@ -1206,6 +1206,7 @@ mod tests_uso {
             (19.0, "Lucida Sans Unicode"), (22.0, "Lucida Sans Unicode"), (28.0, "Lucida Sans Unicode"),
             (23.0, "Segoe UI"), (26.0, "Segoe UI"), (32.0, "Segoe UI"),
             (27.0, "Segoe UI"), (30.0, "Segoe UI"), (36.0, "Segoe UI"),
+            (23.0, "SF Pro Text"), (24.0, "SF Pro Text"), (26.0, "SF Pro Text"),
         ] {
             let tamanho = if usa_fonte_menor(altura) { FONTE_LINHA_MENOR } else { FONTE_LINHA };
             let fonte = comum::cjk::format(&dw, familia, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, tamanho, "fr-FR").unwrap();

@@ -419,7 +419,8 @@ pub(super) fn start(rect: RECT, monitor: Mon, axis: Axis, clip: bool) {
             101,
             BS_PUSHBUTTON as u32,
         );
-        let font = GetStockObject(DEFAULT_GUI_FONT);
+        let font = app2d::gdi_font(&app2d::family(), -px(12), FW_NORMAL, CLEARTYPE_QUALITY);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, font.0 as isize);
         for child in [label, save, cancel] {
             SendMessageW(child, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(0));
         }
@@ -508,6 +509,11 @@ unsafe extern "system" fn window_proc(
         WM_COMMAND if wparam.0 & 0xFFFF == 100 => close(true),
         WM_COMMAND if wparam.0 & 0xFFFF == 101 => close(false),
         WM_CLOSE => close(false),
+        WM_NCDESTROY => {
+            let font = HFONT(SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as _);
+            let _ = DeleteObject(font);
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        }
         WM_TIMER if wparam.0 == POLL => {
             ACTIVE.with(|state| {
                 let mut state = state.borrow_mut();

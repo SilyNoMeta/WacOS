@@ -594,21 +594,11 @@ unsafe fn create(path: &str, dark: bool) -> Result<()> {
 }
 
 unsafe fn studio_font(dpi: i32) -> HFONT {
-    CreateFontW(
+    comum::app2d::gdi_font(
+        &comum::app2d::family(),
         -(14 * dpi / 96),
-        0,
-        0,
-        0,
-        FW_NORMAL.0 as i32,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET.0 as u32,
-        0,
-        0,
-        CLEARTYPE_QUALITY.0 as u32,
-        0,
-        w!("Segoe UI"),
+        FW_NORMAL,
+        CLEARTYPE_QUALITY,
     )
 }
 
