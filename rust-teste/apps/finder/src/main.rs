@@ -1484,7 +1484,7 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         volumes::WM_APP_VOLUMES => {
             if volumes::current_update(w.0) {
-                if s().volume_sort.is_some() {
+                if current_sort().0.uses_volume_space() {
                     set_timer(T_VOLUME_SORT, 100);
                 }
                 invalidate();
@@ -1757,14 +1757,11 @@ unsafe fn on_lbutton_down(h: HWND, w: WPARAM, l: LPARAM) {
     }
     if let Some(hc) = hit_header(p) {
         // cabeçalho da lista: ordena (de novo na mesma coluna inverte); datas e tamanhos: maior primeiro
-        if matches!(hc, SortCol::FreeSpace | SortCol::Usage) {
-            let (col, asc) = current_sort();
-            s().volume_sort = Some((hc, hc == col && !asc));
-            opcoes::resort_items();
+        if s().tag_view == VIEW_COMPUTER {
+            opcoes::set_volume_sort(hc, true);
             return;
         }
-        let changed_volume_sort = s().volume_sort.is_some() && s().tag_view == VIEW_COMPUTER;
-        if hc == s().sort_col && !changed_volume_sort {
+        if hc == s().sort_col {
             s().sort_asc = !s().sort_asc;
         } else {
             s().sort_col = hc;
@@ -2047,7 +2044,7 @@ unsafe fn on_wheel(h: HWND, w: WPARAM, l: LPARAM) {
 unsafe fn on_timer(h: HWND, id: usize) {
     match id {
         T_VOLUME_SORT => {
-            if s().tag_view != VIEW_COMPUTER || s().volume_sort.is_none() {
+            if s().tag_view != VIEW_COMPUTER || !current_sort().0.uses_volume_space() {
                 let _ = KillTimer(h, T_VOLUME_SORT);
             } else if GetCapture() != h && s().rename_idx < 0 && s().slow_rename_idx < 0 {
                 let _ = KillTimer(h, T_VOLUME_SORT);

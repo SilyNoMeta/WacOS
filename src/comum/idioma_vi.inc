@@ -94,6 +94,8 @@
 { L"Ajustes do Dock…", L"Cài đặt Dock…" },
 { L"Nenhum item", L"Không có mục nào" },
 { L"Abrir no Finder", L"Mở trong Finder" },
+{ L"Propriedades", L"Thuộc tính" },
+{ L"Ejetar", L"Đẩy ra" },
 { L"Resultados", L"Kết quả" },
 { L"Sugestões", L"Gợi ý" },
 { L"Aplicativos", L"Ứng dụng" },

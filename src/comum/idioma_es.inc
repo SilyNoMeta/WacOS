@@ -84,6 +84,8 @@
 { L"Ajustes do Dock…", L"Ajustes del Dock…" },
 { L"Nenhum item", L"Ningún ítem" },
 { L"Abrir no Finder", L"Abrir en el Finder" },
+{ L"Propriedades", L"Propiedades" },
+{ L"Ejetar", L"Expulsar" },
 { L"Resultados", L"Resultados" },
 { L"Sugestões", L"Sugerencias" },
 { L"Aplicativos", L"Aplicaciones" },

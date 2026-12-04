@@ -84,6 +84,8 @@
 { L"Ajustes do Dock…", L"Dock設定…" },
 { L"Nenhum item", L"項目なし" },
 { L"Abrir no Finder", L"Finderで開く" },
+{ L"Propriedades", L"プロパティ" },
+{ L"Ejetar", L"取り出す" },
 { L"Resultados", L"結果" },
 { L"Sugestões", L"候補" },
 { L"Aplicativos", L"アプリケーション" },

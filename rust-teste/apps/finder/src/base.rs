@@ -246,6 +246,13 @@ pub enum SortCol {
     FreeSpace,
     Usage,
 }
+pub const DEFAULT_VOLUME_SORT: (SortCol, bool) = (SortCol::Letter, true);
+
+impl SortCol {
+    pub fn uses_volume_space(self) -> bool {
+        matches!(self, Self::FreeSpace | Self::Usage)
+    }
+}
 #[derive(Clone, Copy, PartialEq, Default)]
 pub enum GroupBy {
     #[default]
@@ -405,20 +412,24 @@ pub fn cmp_logical(a: &str, b: &str) -> std::cmp::Ordering {
 }
 pub fn current_sort() -> (SortCol, bool) {
     if s().tag_view == VIEW_COMPUTER {
-        if let Some(sort) = s().volume_sort {
-            return sort;
-        }
+        return s().volume_sort.unwrap_or(DEFAULT_VOLUME_SORT);
     }
     (s().sort_col, s().sort_asc)
 }
 /// Ordena items na ordem em que aparecem (grupo, depois a coluna escolhida).
 pub fn sort_items() {
     let gb = group_by();
-    let (col, asc) = current_sort();
+    let sort = current_sort();
+    let computer = s().tag_view == VIEW_COMPUTER;
     let mut items = std::mem::take(&mut s().items);
+    sort_entries(&mut items, gb, sort, computer);
+    s().items = items;
+}
+
+fn sort_entries(items: &mut Vec<Entry>, gb: GroupBy, (col, asc): (SortCol, bool), computer: bool) {
     // as chaves de grupo e de tipo, uma vez por item
     let keys: Vec<(i32, String)> = items.iter().map(|e| (if gb != GroupBy::None { group_of(e).0 } else { 0 }, if col == SortCol::Kind { kind_name(e) } else { String::new() })).collect();
-    let spaces: Vec<_> = if matches!(col, SortCol::FreeSpace | SortCol::Usage) {
+    let spaces: Vec<_> = if col.uses_volume_space() {
         items.iter().map(|e| crate::volumes::volume(&e.path).filter(|v| !v.read_only).and_then(|v| v.space)).collect()
     } else {
         Vec::new()
@@ -431,10 +442,7 @@ pub fn sort_items() {
         }
         use std::cmp::Ordering::*;
         let mut c = match col {
-            SortCol::Letter if s().tag_view == VIEW_COMPUTER => {
-                let up = |p: &str| p.chars().next().map(|c| c.to_ascii_uppercase()).unwrap_or(' ');
-                up(&a.path).cmp(&up(&b.path))
-            }
+            SortCol::Letter if computer => crate::volumes::drive_key(&a.path).cmp(&crate::volumes::drive_key(&b.path)),
             SortCol::Name | SortCol::Letter => {
                 // fora de "Este Computador" a ordem por letra vira a por nome
                 if a.dir != b.dir && gb == GroupBy::None {
@@ -475,7 +483,33 @@ pub fn sort_items() {
     for i in idx {
         out.push(taken[i].take().unwrap());
     }
-    s().items = out;
+    *items = out;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computer_defaults_to_drive_letters_and_can_sort_by_name() {
+        let mut drives: Vec<_> = [
+            ("E:\\", "Archive"),
+            ("D:\\", "Media"),
+            ("c:\\", "System"),
+        ]
+        .into_iter()
+        .map(|(path, label)| Entry { path: path.into(), label: label.into(), dir: true, ..Default::default() })
+        .collect();
+        let letters = |drives: &[Entry]| {
+            drives.iter().filter_map(|entry| crate::volumes::drive_key(&entry.path)).collect::<Vec<_>>()
+        };
+        sort_entries(&mut drives, GroupBy::None, DEFAULT_VOLUME_SORT, true);
+        assert_eq!(letters(&drives), b"CDE");
+        sort_entries(&mut drives, GroupBy::None, (SortCol::Name, true), true);
+        assert_eq!(letters(&drives), b"EDC");
+        sort_entries(&mut drives, GroupBy::None, DEFAULT_VOLUME_SORT, true);
+        assert_eq!(letters(&drives), b"CDE");
+    }
 }
 /// Linhas da lista: cabeçalhos de grupo e itens, com a posição vertical de cada uma.
 #[derive(Clone)]

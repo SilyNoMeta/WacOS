@@ -74,13 +74,31 @@ pub fn sort_num(c: SortCol) -> i32 {
         SortCol::FreeSpace | SortCol::Usage => 0,
     }
 }
-/// o último item do menu "Ordenar por": a letra da unidade só em "Este Computador" (PR #294)
-pub fn last_sort() -> i32 {
-    if s().tag_view == VIEW_COMPUTER {
-        5
-    } else {
-        4
+pub const LAST_FILE_SORT: i32 = 4;
+const VOLUME_SORT_COLUMNS: [SortCol; 4] = [SortCol::Letter, SortCol::Name, SortCol::FreeSpace, SortCol::Usage];
+
+pub fn volume_sort_items(first_id: i32) -> Vec<Item> {
+    let (active, _) = current_sort();
+    VOLUME_SORT_COLUMNS.iter().enumerate().map(|(i, &column)| {
+        Item::new(sort_name(column), first_id + i as i32).checked(column == active)
+    }).collect()
+}
+
+pub fn choose_volume_sort(id: i32, first_id: i32, toggle: bool) {
+    if let Some(&column) = VOLUME_SORT_COLUMNS.get((id - first_id) as usize) {
+        set_volume_sort(column, toggle);
     }
+}
+
+pub fn set_volume_sort(column: SortCol, toggle: bool) {
+    let (active, ascending) = current_sort();
+    s().volume_sort = if column == SortCol::Letter {
+        None
+    } else {
+        let ascending = if toggle && active == column { !ascending } else { sort_asc_padrao(column) };
+        Some((column, ascending))
+    };
+    resort_items();
 }
 /// ordem nova escolhida: crescente para nome, tipo e letra
 pub fn sort_asc_padrao(c: SortCol) -> bool {
@@ -262,9 +280,6 @@ pub fn set_icon_size_from_slider(x: f32) {
 }
 /// reordena depois de trocar coluna, sentido ou grupo, mantendo a seleção
 pub fn resort() {
-    if s().tag_view == VIEW_COMPUTER {
-        s().volume_sort = None;
-    }
     note_group_choice();
     resort_items();
     save_options();
@@ -422,7 +437,7 @@ pub unsafe fn draw_view_options(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1
     text(rt, &view_name, &s().f.status.clone(), rf(r.left, y - 8.0, r.right, y + 8.0), &bb);
     y += 6.0;
     dropdown(OPT_GROUP, &tr("Agrupar por:"), &group_name(s().group_by), &mut y, &mut ctls);
-    dropdown(OPT_SORT, &tr("Ordenar por:"), &sort_name(s().sort_col), &mut y, &mut ctls);
+    dropdown(OPT_SORT, &tr("Ordenar por:"), &sort_name(current_sort().0), &mut y, &mut ctls);
     let ts = if s().view == View::Icons { s().label_size } else { s().row_text_size };
     dropdown(OPT_TEXT_SIZE, &tr("Tamanho do texto:"), &format!("{}", ts as i32), &mut y, &mut ctls);
     match s().view {
@@ -501,12 +516,17 @@ pub fn view_opts_click(p: Ponto) -> bool {
             }
         }
         OPT_SORT => {
-            let items: Vec<Item> = (0..=last_sort()).map(|c| Item::new(sort_name(sort_from(c)), 100 + c).checked(sort_num(s().sort_col) == c)).collect();
-            let r = ctxmenu::show_items(s().hwnd, below(), &items);
-            if r >= 100 {
-                s().sort_col = sort_from(r - 100);
-                s().sort_asc = sort_asc_padrao(s().sort_col);
-                resort();
+            if s().tag_view == VIEW_COMPUTER {
+                let r = ctxmenu::show_items(s().hwnd, below(), &volume_sort_items(100));
+                choose_volume_sort(r, 100, false);
+            } else {
+                let items: Vec<Item> = (0..=LAST_FILE_SORT).map(|c| Item::new(sort_name(sort_from(c)), 100 + c).checked(sort_num(s().sort_col) == c)).collect();
+                let r = ctxmenu::show_items(s().hwnd, below(), &items);
+                if r >= 100 {
+                    s().sort_col = sort_from(r - 100);
+                    s().sort_asc = sort_asc_padrao(s().sort_col);
+                    resort();
+                }
             }
         }
         OPT_TEXT_SIZE => {

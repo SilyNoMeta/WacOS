@@ -1107,7 +1107,7 @@ pub fn thumb_alpha(key: &str) -> f32 {
     let a_ = a_.max(0.0);
     a_ * (2.0 - a_) // desacelera no fim
 }
-fn is_drive_root(p: &str) -> bool {
+pub(crate) fn is_drive_root(p: &str) -> bool {
     let b = p.as_bytes();
     b.len() == 3 && b[1] == b':'
 }

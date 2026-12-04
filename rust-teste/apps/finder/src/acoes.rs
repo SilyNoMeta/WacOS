@@ -9,6 +9,7 @@ use std::ffi::c_void;
 use comum::ctxmenu::{Dot, Item};
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
+use comum::windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::DataExchange::*;
 use comum::windows::Win32::System::Ole::CF_HDROP;
@@ -25,6 +26,7 @@ use crate::opcoes::*;
 use crate::painel::new_tab;
 use crate::pasta::*;
 use crate::vistas::*;
+use crate::volumes::{self, VolumeKind};
 use crate::{pastacor, shellmenu, tags};
 
 pub const WM_APP_ZIPDONE: u32 = WM_APP + 30;
@@ -107,9 +109,42 @@ pub fn open_new_window(folder: &str) {
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
     shell_open(&exe, Some(&format!("\"{folder}\"")));
 }
+
+fn show_volume_menu(root: &str, screen: POINT, allow_eject: bool) {
+    let hwnd = s().hwnd;
+    let root_w = wz(root);
+    let kind = volumes::volume(root)
+        .map(|volume| volume.kind)
+        .or_else(|| VolumeKind::from_drive_type(unsafe { GetDriveTypeW(pc(&root_w)) }));
+    let mut items = vec![
+        Item::new(tr("Abrir no Finder"), 1).icon(0xE8E5),
+        Item::new(tr("Propriedades"), 2).icon(0xE946),
+    ];
+    if allow_eject && matches!(kind, Some(VolumeKind::Removable | VolumeKind::Optical)) && ctxmenu::tem_verbo(root, "eject") {
+        items.push(Item::new(tr("Ejetar"), 3));
+    }
+    let failed = match ctxmenu::show_items(hwnd, screen, &items) {
+        1 => {
+            navigate(root, true, "", false);
+            false
+        }
+        2 => !unsafe { SHObjectProperties(hwnd, SHOP_FILEPATH, pc(&root_w), PCWSTR::null()) }.as_bool(),
+        3 => ctxmenu::executar_verbo(hwnd, root, "eject").is_err(),
+        _ => false,
+    };
+    if failed {
+        flash(&tr("Não foi possível concluir a ação"));
+    }
+    crate::invalidate();
+}
+
 /// clique direito num item da barra lateral
 fn show_sidebar_menu(k: usize, screen: POINT) {
     let e = s().side[k].clone();
+    if e.fav < 0 && e.cloud == 0 && crate::desenho::is_drive_root(&e.path) {
+        show_volume_menu(&e.path, screen, true);
+        return;
+    }
     let mut items = vec![Item::new(tr("Abrir"), 1), Item::new(tr("Abrir em Nova Aba"), 6), Item::new(tr("Abrir em Nova Janela"), 2), Item::sep()];
     if e.fav >= 0 {
         items.push(Item::new(tr("Remover da Barra Lateral"), 3));
@@ -537,7 +572,7 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
         items.push(i_(tr("Colar Item"), M_PASTE, 0xE77F).disabled(!can_paste));
         items.push(Item::sep());
         let mut sort = i_(tr("Ordenar Por"), 0, 0xE8CB);
-        for k in 0..=crate::opcoes::last_sort() {
+        for k in 0..=crate::opcoes::LAST_FILE_SORT {
             sort.sub.push(Item::new(sort_name(sort_from(k)), M_SORT0 + k).checked(sort_num(s().sort_col) == k));
         }
         items.push(sort);
@@ -593,7 +628,7 @@ fn show_mac_menu(screen: POINT, folder: &str, paths: &[String]) {
         let t = (id - M_TAG0) as usize;
         set_tag(paths, t as i32, !all_have(t));
     }
-    if (M_SORT0..=M_SORT0 + 5).contains(&id) {
+    if (M_SORT0..=M_SORT0 + crate::opcoes::LAST_FILE_SORT).contains(&id) {
         let k = id - M_SORT0;
         if k == sort_num(s().sort_col) {
             s().sort_asc = !s().sort_asc;
@@ -737,7 +772,7 @@ pub fn show_context_menu(mut screen: POINT, keyboard: bool, keep_point: bool) {
         }
         let i = hit_item(p);
         if i >= 0 {
-            if !s().items[i as usize].sel {
+            if s().tag_view == VIEW_COMPUTER || !s().items[i as usize].sel {
                 select_only(i);
             }
             s().focus = i;
@@ -773,23 +808,18 @@ pub fn show_context_menu(mut screen: POINT, keyboard: bool, keep_point: bool) {
         return;
     }
     if folder.is_empty() && paths.is_empty() && s().tag_view == VIEW_COMPUTER {
-        // Este Computador, no fundo: só a ordem (PR #294)
         crate::render_now();
         let mut sort = Item::new(tr("Ordenar Por"), 0);
-        for k in 0..=5 {
-            sort.sub.push(Item::new(sort_name(sort_from(k)), 100 + k).checked(sort_num(s().sort_col) == k));
-        }
+        sort.sub = crate::opcoes::volume_sort_items(100);
         let id = ctxmenu::show_items(s().hwnd, screen, &[sort]);
-        if (100..=105).contains(&id) {
-            let k = sort_from(id - 100);
-            if k == s().sort_col {
-                s().sort_asc = !s().sort_asc; // de novo na mesma coluna: inverte (como no menu das pastas)
-            } else {
-                s().sort_col = k;
-                s().sort_asc = crate::opcoes::sort_asc_padrao(k);
-            }
-            resort();
-        }
+        crate::opcoes::choose_volume_sort(id, 100, true);
+        return;
+    }
+    if s().tag_view == VIEW_COMPUTER {
+        let Some(first) = paths.first() else { return };
+        let root = s().items.get(s().focus as usize).filter(|e| e.sel).map(|e| e.path.clone()).unwrap_or_else(|| first.clone());
+        crate::render_now();
+        show_volume_menu(&root, screen, paths.len() == 1);
         return;
     }
     if folder.is_empty() {

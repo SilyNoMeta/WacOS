@@ -84,6 +84,8 @@
 { L"Ajustes do Dock…", L"Dock 설정…" },
 { L"Nenhum item", L"항목 없음" },
 { L"Abrir no Finder", L"Finder에서 열기" },
+{ L"Propriedades", L"속성" },
+{ L"Ejetar", L"꺼내기" },
 { L"Resultados", L"결과" },
 { L"Sugestões", L"제안" },
 { L"Aplicativos", L"응용 프로그램" },

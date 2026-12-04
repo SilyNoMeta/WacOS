@@ -104,7 +104,7 @@ fn cache() -> &'static Mutex<Cache> {
     CACHE.get_or_init(|| Mutex::new(Cache::default()))
 }
 
-fn drive_key(path: &str) -> Option<u8> {
+pub fn drive_key(path: &str) -> Option<u8> {
     match path.as_bytes() {
         [letter, b':', b'\\'] if letter.is_ascii_alphabetic() => Some(letter.to_ascii_uppercase()),
         _ => None,

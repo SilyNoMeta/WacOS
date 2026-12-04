@@ -84,6 +84,8 @@
 { L"Ajustes do Dock…", L"Настройки Dock…" },
 { L"Nenhum item", L"Нет объектов" },
 { L"Abrir no Finder", L"Открыть в Finder" },
+{ L"Propriedades", L"Свойства" },
+{ L"Ejetar", L"Извлечь" },
 { L"Resultados", L"Результаты" },
 { L"Sugestões", L"Предложения" },
 { L"Aplicativos", L"Программы" },

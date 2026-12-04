@@ -84,6 +84,8 @@
 { L"Ajustes do Dock…", L"程序坞设置…" },
 { L"Nenhum item", L"无项目" },
 { L"Abrir no Finder", L"在访达中打开" },
+{ L"Propriedades", L"属性" },
+{ L"Ejetar", L"推出" },
 { L"Resultados", L"结果" },
 { L"Sugestões", L"建议" },
 { L"Aplicativos", L"应用程序" },

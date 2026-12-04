@@ -84,6 +84,8 @@
 { L"Ajustes do Dock…", L"Dock-Einstellungen …" },
 { L"Nenhum item", L"Keine Objekte" },
 { L"Abrir no Finder", L"Im Finder öffnen" },
+{ L"Propriedades", L"Eigenschaften" },
+{ L"Ejetar", L"Auswerfen" },
 { L"Resultados", L"Ergebnisse" },
 { L"Sugestões", L"Vorschläge" },
 { L"Aplicativos", L"Programme" },

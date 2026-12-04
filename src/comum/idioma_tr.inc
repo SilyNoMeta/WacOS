@@ -84,6 +84,8 @@
 { L"Ajustes do Dock…", L"Dock Ayarları…" },
 { L"Nenhum item", L"Öğe Yok" },
 { L"Abrir no Finder", L"Finder’da Aç" },
+{ L"Propriedades", L"Özellikler" },
+{ L"Ejetar", L"Çıkar" },
 { L"Resultados", L"Sonuçlar" },
 { L"Sugestões", L"Öneriler" },
 { L"Aplicativos", L"Uygulamalar" },
