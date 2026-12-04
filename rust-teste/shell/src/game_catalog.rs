@@ -168,7 +168,21 @@ impl Entry {
     }
 
     fn app_menu(&self) -> Option<crate::app_menu::AppMenu> {
-        self.direct_executable().map(|exe| crate::app_menu::AppMenu::new(&exe.to_string_lossy()))
+        if let Some(exe) = self.direct_executable() {
+            return Some(crate::app_menu::AppMenu::new(&exe.to_string_lossy()));
+        }
+        let app = match &self.source {
+            Source::Installed(game) => {
+                let game_library::Launch::Uri(uri) = &game.launch else { return None };
+                comum::acoes_app::resolver_jogo(Some(uri), None, &game.install_dir)
+            }
+            Source::Shortcut(_) => {
+                let id = self.id.strip_prefix("steam:")?;
+                let uri = format!("steam://rungameid/{id}");
+                comum::acoes_app::resolver(Path::new(&uri), None)
+            }
+        };
+        crate::app_menu::AppMenu::so_desinstalacao(app)
     }
 
     pub fn menu(&self) -> (Vec<Item>, Option<crate::app_menu::AppMenu>) {
@@ -186,7 +200,7 @@ impl Entry {
         }
         items.push(Item::new(tr("Renomear…"), 6).icon(0xE8AC));
         if let Some(app) = &app {
-            if !apps::list().iter().any(|a| a.pinned && a.exe.eq_ignore_ascii_case(&path)) {
+            if self.direct_executable().is_some() && !apps::list().iter().any(|a| a.pinned && a.exe.eq_ignore_ascii_case(&path)) {
                 items.push(Item::new(tr("Manter no Dock"), 7).icon(0xE718));
             }
             app.append(&mut items, false);
@@ -249,6 +263,31 @@ pub(crate) fn game_target(target: &str) -> bool {
 pub(crate) fn find(target: &str) -> Option<Entry> {
     let id = target.strip_prefix(TARGET_PREFIX)?;
     CATALOG.lock().unwrap().as_ref()?.entries.iter().find(|e| e.id == id).cloned()
+}
+
+pub(crate) fn plano_jogo_local(exe: &Path, verificar: bool) -> Option<comum::acoes_app::PlanoDesinstalacao> {
+    let catalog = CATALOG.lock().unwrap();
+    let file = &catalog.as_ref()?.file;
+    let key = path_key(exe);
+    let mut candidates = file.installed.iter().filter(|game| {
+        game.executable.as_deref().is_some_and(|p| path_key(p) == key)
+    });
+    let game = candidates.next()?;
+    let root = &game.install_dir;
+    let scope = [path_key(root)];
+    if candidates.next().is_some()
+        || file.installed.iter().chain(&file.indexed).any(|other| {
+            other.id != game.id && (game_in_scopes(other, &scope)
+                || in_scopes(root, &[path_key(&other.install_dir)]))
+        })
+    {
+        return None;
+    }
+    let game = game.clone();
+    drop(catalog);
+    game_library::raiz_jogo_local(&game, exe, verificar)
+        .then(|| comum::acoes_app::plano_jogo_local(&game.install_dir, exe))
+        .flatten()
 }
 
 fn steam_id(id: &str) -> Option<String> {
@@ -478,6 +517,15 @@ pub(crate) fn refresh_installed() {
     let _update = UPDATING.lock().unwrap();
     let mut file = current_file().unwrap_or_default();
     update_installed(&mut file);
+    publish(file);
+}
+
+pub(crate) fn pasta_reciclada(root: &Path) {
+    let _update = UPDATING.lock().unwrap();
+    let Some(mut file) = current_file() else { return };
+    let scopes = [path_key(root)];
+    file.installed.retain(|game| !game_in_scopes(game, &scopes));
+    file.indexed.retain(|game| !game_in_scopes(game, &scopes));
     publish(file);
 }
 

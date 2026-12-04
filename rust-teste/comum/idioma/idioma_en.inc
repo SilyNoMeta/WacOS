@@ -644,6 +644,8 @@
 { L"Desinstalar…", L"Uninstall…" },
 { L"Desinstalar", L"Uninstall" },
 { L"Desinstalar “{nome}”?", L"Uninstall “{nome}”?" },
+{ L"Mover para a Lixeira", L"Move to Recycle Bin" },
+{ L"O WacOS moverá para a Lixeira a pasta de “{nome}” e todo o seu conteúdo, incluindo mods e jogos salvos nesta pasta.\n\n{pasta}", L"WacOS will move the folder for “{nome}” and all its contents to the Recycle Bin, including any mods and saved games stored there.\n\n{pasta}" },
 { L"Não foi possível desinstalar o aplicativo.", L"Couldn’t uninstall the application." },
 { L"Não foi possível abrir o local.", L"Couldn’t open this location." },
 { L"Encerrar “{nome}”? O trabalho não salvo pode ser perdido.", L"End “{nome}”? Unsaved work may be lost." },

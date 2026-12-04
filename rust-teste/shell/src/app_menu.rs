@@ -1,9 +1,12 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use comum::acoes_app::{self, AppResolvido};
 use comum::ctxmenu::Item;
 use comum::tr;
+use comum::windows::core::{Error, Result};
+use comum::windows::Win32::Foundation::E_ACCESSDENIED;
 use comum::windows::Win32::Foundation::HWND;
+use comum::windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use comum::windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::{alertas, apps, shell};
@@ -21,8 +24,11 @@ pub struct AppMenu {
 
 impl AppMenu {
     pub fn new(parsing: &str) -> Self {
-        let resolved = resolver(parsing);
+        let mut resolved = resolver(parsing);
         let executable = resolved.cible.as_deref().filter(|path| is_executable(path));
+        if resolved.desinstalacao.is_none() {
+            resolved.desinstalacao = executable.and_then(|exe| crate::launchpad::game_catalog::plano_jogo_local(exe, false));
+        }
         let aumid = format!("aumid:{}", parsing.to_lowercase());
         let running = apps::list()
             .iter()
@@ -35,6 +41,13 @@ impl AppMenu {
             })
             .map(|app| app.id.clone());
         Self { resolved, running }
+    }
+
+    pub fn so_desinstalacao(mut resolved: AppResolvido) -> Option<Self> {
+        resolved.desinstalacao.as_ref()?;
+        resolved.raccourci = None;
+        resolved.cible = None;
+        Some(Self { resolved, running: None })
     }
 
     pub fn append(&self, items: &mut Vec<Item>, keyboard_reveal: bool) {
@@ -146,18 +159,29 @@ impl AppMenu {
                 if let Some(plano) = self.resolved.desinstalacao {
                     close();
                     let name = name.to_owned();
-                    let body = tr("Desinstalar “{nome}”?").replace("{nome}", &name);
+                    let local = plano.pasta_para_reciclar();
+                    let body = if let Some(path) = local {
+                        tr("O WacOS moverá para a Lixeira a pasta de “{nome}” e todo o seu conteúdo, incluindo mods e jogos salvos nesta pasta.\n\n{pasta}")
+                            .replace("{nome}", &name)
+                            .replace("{pasta}", &path.to_string_lossy())
+                    } else {
+                        tr("Desinstalar “{nome}”?").replace("{nome}", &name)
+                    };
+                    let pasta_reciclada = local.map(Path::to_path_buf);
+                    let exe = self.resolved.cible;
                     alertas::confirm(
                         &tr("Desinstalar…"),
                         &body,
-                        &tr("Desinstalar"),
+                        &tr(if pasta_reciclada.is_some() { "Mover para a Lixeira" } else { "Desinstalar" }),
                         Box::new(move || {
-                            if let Err(error) = plano.executar(HWND::default()) {
-                                alertas::informar(
-                                    &tr("Não foi possível desinstalar o aplicativo."),
-                                    &error.to_string(),
-                                    "",
-                                );
+                            if let Some(path) = pasta_reciclada {
+                                std::thread::spawn(move || {
+                                    if let Err(error) = reciclar_jogo_local(exe, &path) {
+                                        shell::na_interface(Box::new(move || informar_erro(error)));
+                                    }
+                                });
+                            } else if let Err(error) = plano.executar(HWND::default()) {
+                                informar_erro(error);
                             }
                         }),
                         "",
@@ -167,6 +191,28 @@ impl AppMenu {
             _ => {}
         }
     }
+}
+
+fn informar_erro(error: Error) {
+    alertas::informar(
+        &tr("Não foi possível desinstalar o aplicativo."),
+        &error.to_string(),
+        "",
+    );
+}
+
+fn reciclar_jogo_local(exe: Option<PathBuf>, root: &Path) -> Result<()> {
+    let plan = exe
+        .as_deref()
+        .and_then(|exe| crate::launchpad::game_catalog::plano_jogo_local(exe, true))
+        .filter(|plan| plan.pasta_para_reciclar() == Some(root))
+        .ok_or_else(|| Error::from(E_ACCESSDENIED))?;
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+    let result = plan.executar(HWND::default());
+    unsafe { CoUninitialize() };
+    result?;
+    crate::launchpad::game_catalog::pasta_reciclada(root);
+    Ok(())
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -192,5 +238,40 @@ pub fn reveal(parsing: &str) {
                 "",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "verificação de leitura no catálogo local desta sessão Windows"]
+    fn jogo_local_real_no_menu() {
+        let exe = std::env::var("WACOS_TEST_LOCAL_GAME_EXE").unwrap();
+        let root = std::env::var("WACOS_TEST_LOCAL_GAME_ROOT").unwrap();
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let target = std::env::var("WACOS_TEST_LOCAL_GAME_TARGET").unwrap_or(exe.clone());
+        let (items, app) = if let Some(game) = crate::launchpad::game_catalog::find(&target) {
+            let (items, app) = game.menu();
+            (items, app.unwrap())
+        } else {
+            let app = AppMenu::new(&target);
+            let mut items = Vec::new();
+            app.append_management(&mut items);
+            (items, app)
+        };
+        assert!(items.iter().any(|item| item.id == UNINSTALL && !item.disabled));
+        assert_eq!(
+            app.resolved.desinstalacao.unwrap().pasta_para_reciclar(),
+            Some(Path::new(&root))
+        );
+        assert_eq!(
+            crate::launchpad::game_catalog::plano_jogo_local(Path::new(&exe), true)
+                .unwrap()
+                .pasta_para_reciclar(),
+            Some(Path::new(&root))
+        );
+        unsafe { CoUninitialize() };
     }
 }

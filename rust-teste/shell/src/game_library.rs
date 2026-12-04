@@ -1263,6 +1263,24 @@ fn common_shelves() -> Vec<PathBuf> {
     .collect()
 }
 
+pub(crate) fn raiz_jogo_local(game: &Game, exe: &Path, verificar: bool) -> bool {
+    let root = &game.install_dir;
+    if game.store != Store::Local
+        || game.direct_executable().is_none_or(|p| path_key(p) != path_key(exe))
+        || shelf_store(&folder_name(root)).is_some()
+        || !root.parent().is_some_and(|parent| {
+            common_shelves().iter().any(|shelf| {
+                parent.ancestors().any(|ancestor| path_key(ancestor) == path_key(shelf))
+            })
+        })
+    {
+        return false;
+    }
+    !verificar || folder_game(root, Store::Local).is_some_and(|found| {
+        found.id == game.id && found.executable.is_some_and(|p| path_key(&p) == path_key(exe))
+    })
+}
+
 pub fn scan_installed() -> Vec<Game> {
     let mut out = Vec::new();
     for root in steam_roots() {

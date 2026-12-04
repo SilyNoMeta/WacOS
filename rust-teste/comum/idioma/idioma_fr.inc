@@ -449,6 +449,8 @@
 { L"Desinstalar…", L"Désinstaller…" },
 { L"Desinstalar", L"Désinstaller" },
 { L"Desinstalar “{nome}”?", L"Désinstaller « {nome} » ?" },
+{ L"Mover para a Lixeira", L"Mettre à la Corbeille" },
+{ L"O WacOS moverá para a Lixeira a pasta de “{nome}” e todo o seu conteúdo, incluindo mods e jogos salvos nesta pasta.\n\n{pasta}", L"WacOS placera dans la Corbeille le dossier de « {nome} » et tout son contenu, y compris les mods et les sauvegardes qui s’y trouvent.\n\n{pasta}" },
 { L"Não foi possível desinstalar o aplicativo.", L"Impossible de désinstaller l’application." },
 { L"Não foi possível abrir o local.", L"Impossible d’ouvrir cet emplacement." },
 { L"Encerrar “{nome}”? O trabalho não salvo pode ser perdido.", L"Arrêter « {nome} » ? Le travail non enregistré risque d’être perdu." },

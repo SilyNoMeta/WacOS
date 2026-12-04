@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -40,9 +41,17 @@ enum Acao {
     Msi(String),
     Registrada(PathBuf, String),
     VerboWindows(String),
+    ReciclarPasta(PathBuf, PathBuf),
 }
 
 impl PlanoDesinstalacao {
+    pub fn pasta_para_reciclar(&self) -> Option<&Path> {
+        match &self.0 {
+            Acao::ReciclarPasta(pasta, _) => Some(pasta),
+            _ => None,
+        }
+    }
+
     /// O chamador pede confirmação com o nome do item antes de executar.
     pub fn executar(&self, owner: HWND) -> Result<()> {
         match &self.0 {
@@ -68,8 +77,65 @@ impl PlanoDesinstalacao {
                 shell_execute(owner, &path_wide(exe), args, exe.parent())
             }
             Acao::VerboWindows(item) => crate::ctxmenu::executar_verbo(owner, item, "uninstall"),
+            Acao::ReciclarPasta(pasta, exe) => reciclar_pasta(pasta, exe),
         }
     }
+}
+
+/// O catálogo fornece a raiz exclusiva, além do executável que identifica o jogo.
+pub fn plano_jogo_local(pasta: &Path, exe: &Path) -> Option<PlanoDesinstalacao> {
+    let real = caminho_real(pasta)?;
+    let alvo = caminho_real(exe)?;
+    if !Limites::carregar().pasta_de_app(&real)
+        || !dentro(&alvo, &real)
+        || !alvo.is_file()
+        || !ext(&alvo, "exe")
+        || !sem_redirecionamento(pasta)
+        || !sem_redirecionamento(exe)
+    {
+        return None;
+    }
+    Some(PlanoDesinstalacao(Acao::ReciclarPasta(real, alvo)))
+}
+
+fn sem_redirecionamento(path: &Path) -> bool {
+    path.ancestors().all(|p| {
+        fs::symlink_metadata(p).is_ok_and(|m| m.file_attributes() & 0x400 == 0)
+    })
+}
+
+fn arvore_sem_redirecionamento(pasta: &Path) -> std::io::Result<bool> {
+    let mut pastas = vec![pasta.to_path_buf()];
+    while let Some(pasta) = pastas.pop() {
+        for item in fs::read_dir(pasta)? {
+            let path = item?.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Ok(false);
+            }
+            if meta.is_dir() {
+                pastas.push(path);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn reciclar_pasta(pasta: &Path, exe: &Path) -> Result<()> {
+    if plano_jogo_local(pasta, exe).is_none() || !arvore_sem_redirecionamento(pasta)? {
+        return Err(Error::from(E_ACCESSDENIED));
+    }
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(pc(&path_wide(pasta)), None)?;
+        let parent = item.GetParent()?;
+        let source: ITransferSource = parent.BindToHandler(None, &BHID_Transfer)?;
+        let bin: IShellItem = SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)?;
+        source.RecycleItem(&item, &bin, TSF_NORMAL.0 as u32)?;
+    }
+    if pasta.exists() {
+        return Err(Error::from(E_FAIL));
+    }
+    Ok(())
 }
 
 fn path_wide(p: &Path) -> Vec<u16> {
@@ -1070,6 +1136,38 @@ pub fn resolver_jogo(launch: Option<&str>, exe: Option<&Path>, install_dir: &Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jogo_local_so_aceita_executavel_na_raiz_propria() {
+        let root = std::env::temp_dir().join(format!("wacos-game-plan-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let app = root.join("Game.exe");
+        fs::write(&app, []).unwrap();
+        let plan = plano_jogo_local(&root, &app).unwrap();
+        assert_eq!(plan.pasta_para_reciclar(), caminho_real(&root).as_deref());
+        assert!(plano_jogo_local(&root, &std::env::current_exe().unwrap()).is_none());
+        assert!(plano_jogo_local(root.parent().unwrap().ancestors().last().unwrap(), &app).is_none());
+        fs::remove_file(app).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "verificação da Lixeira com um diretório de teste descartável"]
+    fn recicla_apenas_amostra_descartavel() {
+        let root = std::env::temp_dir().join(format!("wacos-recycle-test-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let exe = root.join("Test.exe");
+        fs::write(&exe, []).unwrap();
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let result = plano_jogo_local(&root, &exe).unwrap().executar(HWND::default());
+        unsafe { CoUninitialize() };
+        if result.is_err() && exe.exists() {
+            fs::remove_file(exe).unwrap();
+            fs::remove_dir(&root).unwrap();
+        }
+        result.unwrap();
+        assert!(!root.exists());
+    }
 
     #[test]
     fn dock_revela_executavel_sem_confundir_o_processo_de_um_atalho() {
