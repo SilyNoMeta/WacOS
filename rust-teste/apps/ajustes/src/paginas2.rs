@@ -460,7 +460,7 @@ pub fn central_controle() -> Page {
         uso("Disco", "barra_disco", 0xEDA2),
         uso("Rede", "barra_rede", 0xE774),
         uso("Energia", "barra_energia", 0xE945),
-    ], "Uso do Sistema", "Rede mostra as taxas de download e upload. Energia mostra uma estimativa do impacto energético em pontos. Um traço indica que a leitura está indisponível. Clique em um indicador para abrir a aba correspondente no Monitor de Atividade."));
+    ], "Uso do Sistema", "Escolha os indicadores da barra de menus. Clique com o botão direito em um indicador para escolher suas linhas, seu gráfico e sua ação de clique."));
     let clock = with_icon(popup("Relógio", &["Dia, data e hora", "Só a hora"], || (setting("relogio_curto", "0") == "1") as i32, |i| set_setting("relogio_curto", if i == 1 { "1" } else { "0" })), 0xE787, C_GRAY);
     // issue #43: 24 horas ou 12 horas (AM/PM); Automático segue o formato de hora do Windows
     let formato = with_icon(popup("Formato da hora", &["Automático", "24 horas", "12 horas (AM/PM)"], || match setting("relogio_formato", "auto").as_str() {

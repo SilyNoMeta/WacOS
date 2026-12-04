@@ -96,6 +96,39 @@ fn color(ink: COLORREF) -> D2D1_COLOR_F {
 }
 
 impl Paint<'_> {
+    pub fn bitmap(&self, width: u32, height: u32, bgra: &[u8], source: D2D_RECT_F) {
+        let Some(pitch) = width.checked_mul(4).filter(|pitch| *pitch > 0) else {
+            return;
+        };
+        let required = (pitch as usize).checked_mul(height as usize);
+        if height == 0 || !required.is_some_and(|size| size <= bgra.len()) {
+            return;
+        }
+        unsafe {
+            if let Ok(bitmap) = self.target.CreateBitmap(
+                D2D_SIZE_U { width, height },
+                Some(bgra.as_ptr().cast()),
+                pitch,
+                &D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                },
+            ) {
+                self.target.DrawBitmap(
+                    &bitmap,
+                    Some(&rf(0.0, 0.0, self.width, self.height)),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    Some(&source),
+                );
+            }
+        }
+    }
+
     pub fn clear(&self, ink: COLORREF) {
         unsafe {
             self.target.Clear(Some(&color(ink)));

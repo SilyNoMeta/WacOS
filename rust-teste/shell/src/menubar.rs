@@ -53,7 +53,9 @@ use crate::ilha;
 use crate::spotlight;
 use crate::central;
 use crate::notificacoes;
-use crate::medidores_amostras::{MedidoresAmostras, TaxasRede};
+use crate::medidores_amostras::{Detalhes, MedidoresAmostras, MedidoresDetalhes, TaxasRede};
+#[path = "medidores_painel.rs"]
+mod medidores_painel;
 use comum::windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use crate::tray::{self, TrayIcon};
 use crate::{backdrop, liquid, log, shell, ui};
@@ -194,7 +196,7 @@ fn s() -> &'static mut St {
         tf_icon: None,
         tf_badge: None,
         overflow: false,
-        st: Status::default(),
+        st: Status { cpu: -1, gpu: -1, ram: -1, disk: -1, ..Default::default() },
         closed_hit: -1,
         closed_hit_at: 0,
         trocando: false,
@@ -648,6 +650,7 @@ struct Status {
     disk: i32,
     rede: Option<TaxasRede>,
     energia: Option<f64>,
+    detalhes: Detalhes,
     historico_uso: [[Option<f32>; AMOSTRAS_USO]; INDICADORES.len()],
     gravando: bool,
 }
@@ -696,6 +699,129 @@ const INDICADORES: [(i32, &str, &str, MonitorTab); 6] = [
     (USO_ENERGIA, "barra_energia", "Energia", MonitorTab::Energy),
 ];
 
+pub(super) fn chave_indicador(tab: MonitorTab) -> &'static str {
+    INDICADORES.iter().find(|i| i.3 == tab).unwrap().1
+}
+
+pub(super) fn opcoes_linha(tab: MonitorTab) -> &'static [(&'static str, &'static str)] {
+    match tab {
+        MonitorTab::Cpu => &[
+            ("nenhum", "Nenhum"), ("nome", "Nome"),
+            ("uso", "Utilização"), ("clock", "Frequência"),
+        ],
+        MonitorTab::Gpu => &[
+            ("nenhum", "Nenhum"), ("nome", "Nome"), ("uso", "Utilização"),
+            ("vram", "VRAM usada"), ("vram_total", "VRAM total"),
+            ("temperatura", "Temperatura"), ("clock", "Frequência"),
+        ],
+        MonitorTab::Memory => &[
+            ("nenhum", "Nenhum"), ("nome", "Nome"), ("uso", "Utilização"),
+            ("usada", "Memória usada"), ("disponivel", "Memória disponível"),
+            ("total", "Memória total"), ("cache", "Memória em cache"),
+            ("comprometida", "Memória comprometida"),
+        ],
+        MonitorTab::Disk => &[
+            ("nenhum", "Nenhum"), ("nome", "Nome"), ("uso", "Espaço ocupado"),
+            ("atividade", "Atividade do disco"), ("leitura", "Leitura"), ("escrita", "Escrita"),
+        ],
+        MonitorTab::Network => &[
+            ("nenhum", "Nenhum"), ("nome", "Nome"),
+            ("download", "Download"), ("upload", "Upload"),
+        ],
+        MonitorTab::Energy => &[
+            ("nenhum", "Nenhum"), ("nome", "Nome"), ("energia", "Impacto energético"),
+        ],
+    }
+}
+
+pub(super) fn linha_indicador(chave: &str, tab: MonitorTab, superior: bool) -> &'static str {
+    let (lado, padrao) = match (tab, superior) {
+        (MonitorTab::Network, true) => ("superior", "download"),
+        (MonitorTab::Network, false) => ("inferior", "upload"),
+        (_, true) => ("superior", "nome"),
+        (MonitorTab::Energy, false) => ("inferior", "energia"),
+        (_, false) => ("inferior", "uso"),
+    };
+    let id = shell::setting(&format!("{chave}_linha_{lado}"), padrao);
+    resolve_linha(tab, &id, padrao)
+}
+
+fn resolve_linha(tab: MonitorTab, id: &str, padrao: &'static str) -> &'static str {
+    opcoes_linha(tab).iter().find(|(opcao, _)| *opcao == id).map_or(padrao, |(opcao, _)| *opcao)
+}
+
+pub(super) fn set_linhas_indicador(tab: MonitorTab, linhas: &[(bool, &str)]) {
+    let chave = chave_indicador(tab);
+    let tornando_visivel = linhas.iter().any(|&(superior, id)| id != "nenhum" && linha_indicador(chave, tab, superior) != id);
+    for &(superior, id) in linhas {
+        let lado = if superior { "superior" } else { "inferior" };
+        shell::set_setting(&format!("{chave}_linha_{lado}"), id);
+    }
+    if tornando_visivel && ModoIndicador::ler(chave) == ModoIndicador::Curva {
+        shell::set_setting(&format!("{chave}_modo"), "ambos");
+    }
+    pede_status();
+    render_if_changed();
+}
+
+fn faixa_linhas(altura_barra: f32) -> [(f32, f32); 2] {
+    let centro = altura_barra / 2.0;
+    let altura = (centro - 1.0).min(12.0);
+    [(centro - altura, centro), (centro, centro + altura)]
+}
+
+const FONTE_LINHA: f32 = 9.0;
+const FONTE_LINHA_MENOR: f32 = 7.5;
+fn usa_fonte_menor(altura_barra: f32) -> bool {
+    altura_barra < 24.0
+}
+
+fn valor_linha(st: &Status, tab: MonitorTab, nome: &str, id: &str) -> (String, &'static str) {
+    let d = &st.detalhes;
+    let numero = |texto: String| if idioma::decimal_comma() { texto.replace('.', ",") } else { texto };
+    let bytes = |valor: Option<u64>| {
+        valor.map_or_else(|| "—".into(), |v| numero(format!("{:.1} {}", v as f64 / 1e9, tr("GB"))))
+    };
+    let taxa = |valor, seta: &str| (taxa_rede(valor, seta), if seta == "↓" { "↓ 999 MB/s" } else { "↑ 999 MB/s" });
+    match id {
+        "nome" => (tr(nome), ""),
+        "uso" => {
+            let v = match tab {
+                MonitorTab::Cpu => st.cpu,
+                MonitorTab::Gpu => st.gpu,
+                MonitorTab::Memory => st.ram,
+                MonitorTab::Disk => st.disk,
+                _ => -1,
+            };
+            (if v < 0 { "—".into() } else { format!("{v} %") }, "100 %")
+        }
+        "vram" => (bytes(d.vram_usada), "999.9 GB"),
+        "vram_total" => (bytes(d.vram_total), "999.9 GB"),
+        "usada" => (bytes(d.memoria_usada), "999.9 GB"),
+        "disponivel" => (bytes(d.memoria_disponivel), "999.9 GB"),
+        "total" => (bytes(d.memoria_total), "999.9 GB"),
+        "cache" => (bytes(d.memoria_cache), "999.9 GB"),
+        "comprometida" => (bytes(d.memoria_comprometida), "999.9 GB"),
+        "atividade" => (d.disco_atividade.map_or_else(|| "—".into(), |uso| format!("{uso:.0} %")), "100 %"),
+        "temperatura" => {
+            let f = comum::temperatura::fahrenheit(&shell::setting("temperatura", "auto"));
+            let unidade = if f { 'F' } else { 'C' };
+            let texto = d.temperatura.map_or_else(|| "—".into(), |c| format!("{:.0} °{unidade}", comum::temperatura::mostra(c as f32, f)));
+            (texto, if f { "999 °F" } else { "999 °C" })
+        }
+        "clock" => {
+            let clock = if tab == MonitorTab::Gpu { d.gpu_clock } else { d.clock };
+            (clock.map_or_else(|| "—".into(), |mhz| numero(format!("{:.2} GHz", mhz / 1000.0))), "9.99 GHz")
+        }
+        "leitura" => taxa(d.disco_leitura, "↓"),
+        "escrita" => taxa(d.disco_escrita, "↑"),
+        "download" => taxa(st.rede.map(|rede| rede.download), "↓"),
+        "upload" => taxa(st.rede.map(|rede| rede.upload), "↑"),
+        "energia" => (st.energia.map_or_else(|| "—".into(), |v| numero(format!("≈{v:.1} pts"))), "≈999.9 pts"),
+        _ => (String::new(), ""),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ModoIndicador {
     Valor,
@@ -728,6 +854,8 @@ impl ModoIndicador {
 }
 
 static USO_QUER: AtomicI32 = AtomicI32::new(0);
+static DETALHES_ABERTOS: AtomicBool = AtomicBool::new(false);
+static DETALHES_BARRA: AtomicI32 = AtomicI32::new(0);
 #[derive(Default)]
 struct Uso {
     cpu_anterior: Option<(u64, u64)>,
@@ -735,6 +863,7 @@ struct Uso {
     gpu_tentativa: Option<u32>,
     disco_at: u32,
     amostras: MedidoresAmostras,
+    detalhes: MedidoresDetalhes,
 }
 
 struct ConsultaGpu {
@@ -803,7 +932,57 @@ fn gpu_motor_mais_ocupado(amostras: impl IntoIterator<Item = (String, f64)>) -> 
 
 #[cfg(test)]
 mod tests_uso {
-    use super::gpu_motor_mais_ocupado;
+    use super::*;
+
+    #[test]
+    fn escolhas_do_gpu_mudam_os_valores_sem_exigir_porcentagem() {
+        let mut st = Status { gpu: 62, ..Default::default() };
+        st.detalhes.vram_usada = Some(2_500_000_000);
+        st.detalhes.temperatura = Some(47.0);
+        let aba = MonitorTab::Gpu;
+        let cima = resolve_linha(aba, "vram", "nome");
+        let baixo = resolve_linha(aba, "temperatura", "uso");
+        assert_eq!((cima, baixo), ("vram", "temperatura"));
+        assert_eq!(resolve_linha(MonitorTab::Cpu, "vram", "nome"), "nome");
+        assert_eq!(resolve_linha(aba, "nenhum", "uso"), "nenhum");
+        let vram = valor_linha(&st, aba, "GPU", cima).0;
+        let temperatura = valor_linha(&st, aba, "GPU", baixo).0;
+        assert!(!vram.contains('%'));
+        assert!(temperatura.contains('°'));
+        st.detalhes.vram_usada = Some(3_200_000_000);
+        assert_ne!(vram, valor_linha(&st, aba, "GPU", cima).0);
+        assert_eq!(st.gpu, 62);
+    }
+
+    #[test]
+    fn duas_linhas_cabem_nas_alturas_da_barra() {
+        let dw = unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }.unwrap();
+        for (altura, familia) in [
+            (19.0, "Lucida Sans Unicode"), (22.0, "Lucida Sans Unicode"), (28.0, "Lucida Sans Unicode"),
+            (23.0, "Segoe UI"), (26.0, "Segoe UI"), (32.0, "Segoe UI"),
+            (27.0, "Segoe UI"), (30.0, "Segoe UI"), (36.0, "Segoe UI"),
+        ] {
+            let tamanho = if usa_fonte_menor(altura) { FONTE_LINHA_MENOR } else { FONTE_LINHA };
+            let fonte = comum::cjk::format(&dw, familia, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, tamanho, "fr-FR").unwrap();
+            unsafe { fonte.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER).unwrap() };
+            unsafe { fonte.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER).unwrap() };
+            let caixas = faixa_linhas(altura);
+            assert!(caixas[0].0 >= 1.0);
+            assert_eq!(caixas[0].1, caixas[1].0);
+            assert!(caixas[1].1 <= altura - 1.0);
+            for (valor, (top, bottom)) in ["2,5 Go", "47 °C"].into_iter().zip(caixas) {
+                let texto = comum::w(valor);
+                let medida = unsafe { dw.CreateTextLayout(&texto, &fonte, 500.0, 100.0) }.unwrap();
+                let mut metricas = DWRITE_TEXT_METRICS::default();
+                unsafe { medida.GetMetrics(&mut metricas).unwrap() };
+                let largura = metricas.width.ceil() + 4.0;
+                let layout = unsafe { dw.CreateTextLayout(&texto, &fonte, largura, bottom - top) }.unwrap();
+                let excesso = unsafe { layout.GetOverhangMetrics() }.unwrap();
+                assert!(excesso.top <= 0.1 && excesso.bottom <= 0.1, "altura {altura}, texto {valor}, excesso {excesso:?}");
+                assert!(excesso.left <= 0.1 && excesso.right <= 0.1, "largura {largura}, texto {valor}, excesso {excesso:?}");
+            }
+        }
+    }
 
     #[test]
     fn gpu_usa_o_motor_mais_ocupado_entre_adaptadores() {
@@ -822,6 +1001,7 @@ fn ler_uso(st: &mut Status, u: &mut Uso) {
     let amostras = u.amostras.atualizar(q & USO_REDE != 0, q & USO_ENERGIA != 0);
     st.rede = amostras.rede;
     st.energia = amostras.energia;
+    let painel = DETALHES_ABERTOS.load(Ordering::Relaxed);
     unsafe {
         st.cpu = -1;
         if q & 1 != 0 {
@@ -885,6 +1065,19 @@ fn ler_uso(st: &mut Status, u: &mut Uso) {
             u.disco_at = 0;
         }
     }
+    let detalhes_barra = DETALHES_BARRA.load(Ordering::Relaxed);
+    let mut detalhes = if painel || detalhes_barra != 0 {
+        u.detalhes.atualizar(painel, detalhes_barra as u32)
+    } else {
+        Detalhes::default()
+    };
+    let percentual_f64 = |v: i32| (v >= 0).then_some(f64::from(v));
+    detalhes.cpu = detalhes.cpu.or_else(|| percentual_f64(st.cpu));
+    detalhes.gpu = detalhes.gpu.or_else(|| percentual_f64(st.gpu));
+    detalhes.memoria = detalhes.memoria.or_else(|| percentual_f64(st.ram));
+    detalhes.rede = detalhes.rede.or(st.rede);
+    detalhes.energia = detalhes.energia.or(st.energia);
+    st.detalhes = detalhes;
     let percentual = |v| (v >= 0).then_some(v as f32);
     let amostras = [
         percentual(st.cpu),
@@ -909,10 +1102,11 @@ fn taxa_rede(valor: Option<f64>, seta: &str) -> String {
     let Some(mut taxa) = valor else { return format!("{seta} —") };
     for unidade in ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"] {
         if taxa < 999.5 || unidade == "TB/s" {
+            let rotulo = tr(unidade);
             let texto = if unidade != "B/s" && taxa < 9.95 {
-                format!("{seta} {taxa:.1} {unidade}")
+                format!("{seta} {taxa:.1} {rotulo}")
             } else {
-                format!("{seta} {taxa:.0} {unidade}")
+                format!("{seta} {taxa:.0} {rotulo}")
             };
             return if idioma::decimal_comma() { texto.replace('.', ",") } else { texto };
         }
@@ -1136,6 +1330,21 @@ fn pede_status() {
     // Os ajustes só são lidos na thread da interface.
     let usos = INDICADORES.iter().filter(|(_, chave, _, _)| shell::setting(chave, "0") == "1").map(|(bit, _, _, _)| bit).sum();
     USO_QUER.store(usos, Ordering::Relaxed);
+    DETALHES_ABERTOS.store(medidores_painel::aberto(), Ordering::Relaxed);
+    let mut detalhes = usos & 8; // conserva o histórico de E/S enquanto o indicador de disco está visível
+    for &(bit, chave, _, aba) in &INDICADORES {
+        if bit & usos == 0 || !ModoIndicador::ler(chave).mostra_valor() {
+            continue;
+        }
+        let precisa = [true, false].into_iter().any(|superior| matches!(
+            linha_indicador(chave, aba, superior),
+            "clock" | "vram" | "vram_total" | "temperatura" | "usada" | "disponivel" | "total" | "cache" | "comprometida"
+        ));
+        if precisa {
+            detalhes |= bit;
+        }
+    }
+    DETALHES_BARRA.store(detalhes, Ordering::Relaxed);
     if shell::foto() {
         // a foto lê na hora (sem a thread)
         let mut l = Leitor { wifi_at: 0, audio_at: 0, bt_at: 0, vol: None, uso: Uso::default() };
@@ -1162,7 +1371,7 @@ fn pede_status() {
                     *g = Some(st.clone());
                     m
                 };
-                if mudou && bar != 0 {
+                if bar != 0 && (mudou || USO_QUER.load(Ordering::Relaxed) != 0 || DETALHES_ABERTOS.load(Ordering::Relaxed)) {
                     let _ = PostMessageW(HWND(bar as *mut c_void), WM_BARSTATUS, WPARAM(0), LPARAM(0));
                 }
             }
@@ -1692,7 +1901,8 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             || (k == Kind::Cc && central::is_open())
             || (k == Kind::Clock && (notificacoes::is_open() || (liquid::on() && notificacoes::banner_visible())))
             || (k == Kind::Spot && spotlight::is_open())
-            || (k == Kind::Siri && siri::aberta());
+            || (k == Kind::Siri && siri::aberta())
+            || matches!(k, Kind::Stats(aba) if medidores_painel::aberto_em(bar, aba));
         if lit || (index as i32 == s().open && bar == s().open_bar) {
             highlight(r);
         }
@@ -1747,6 +1957,14 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     let tf_icon = &tf_icon;
     let st = s().st.clone();
     let mut baterias: Vec<Bateria> = Vec::new();
+    thread_local! {
+        static TF_LINHA: IDWriteTextFormat = ui::format(FONTE_LINHA, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+        static TF_LINHA_MENOR: IDWriteTextFormat = ui::format(FONTE_LINHA_MENOR, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+        static TF_LINHA_UNICA: IDWriteTextFormat = ui::format(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+    let tf_dupla = if usa_fonte_menor(hh) { TF_LINHA_MENOR.with(Clone::clone) } else { TF_LINHA.with(Clone::clone) };
+    let tf_unica = TF_LINHA_UNICA.with(Clone::clone);
+    let (tf_dupla, tf_unica) = (&tf_dupla, &tf_unica);
     // Mede na ordem padrão (inclusive quando falta espaço), pinta nas posições escolhidas.
     let desenhos = std::cell::RefCell::new(Vec::<(usize, Box<dyn FnOnce(f32)>)>::new());
     let add_status = |r: RectF, kind: Kind, index: i32| {
@@ -2075,122 +2293,53 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     }
     let icons = tray::icons();
     let vis_tray = crate::barraicones::ordered_visible(&icons);
-    // O intervalo inteiro de cada indicador abre a aba correspondente no Monitor de Atividade.
     let usos = USO_QUER.load(Ordering::Relaxed);
-    let cy = hh / 2.0 + 2.0;
-    let pct = |uso: i32| if uso < 0 { "—".into() } else { format!("{uso}\u{a0}%") };
-    thread_local! {
-        static TF_NOME_USO: IDWriteTextFormat = ui::format(8.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
-        static TF_VALOR_USO: IDWriteTextFormat = ui::format(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
-        static TF_REDE_USO: IDWriteTextFormat = ui::format(9.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
-    }
-    enum TextoIndicador {
-        Empilhado {
-            superior: String,
-            inferior: String,
-            largura: f32,
-        },
-        Horizontal {
-            texto: String,
-            curto: String,
-            largura: f32,
-            largura_curta: f32,
-        },
-    }
-    let largura_texto = |texto: &str| ui::text_width(&tf_n, texto).ceil();
+    let centro = hh / 2.0;
     let mut indicadores = Vec::new();
     for (i, &(bit, chave, nome, aba)) in INDICADORES.iter().enumerate().rev() {
         if usos & bit == 0 {
             continue;
         }
         let modo = ModoIndicador::ler(chave);
-        let nome = tr(nome);
-        let (valor, referencia) = match aba {
-            MonitorTab::Cpu => (pct(st.cpu), "100\u{a0}%"),
-            MonitorTab::Gpu => (pct(st.gpu), "100\u{a0}%"),
-            MonitorTab::Memory => (pct(st.ram), "100\u{a0}%"),
-            MonitorTab::Disk => (pct(st.disk), "100\u{a0}%"),
-            MonitorTab::Energy => (
-                st.energia.map_or_else(|| "—".into(), |energia| {
-                    let valor = format!("≈{energia:.1} pts");
-                    if idioma::decimal_comma() { valor.replace('.', ",") } else { valor }
-                }),
-                "≈999.9 pts",
-            ),
-            MonitorTab::Network if modo == ModoIndicador::Valor => (
-                taxa_rede(st.rede.as_ref().map(|rede| rede.upload), "↑"),
-                "↓ 999 MB/s",
-            ),
-            MonitorTab::Network => (
-                st.rede.as_ref().map_or_else(|| "—".into(), |rede| {
-                    format!("{}  {}", taxa_rede(Some(rede.download), "↓"), taxa_rede(Some(rede.upload), "↑"))
-                }),
-                "↓ 999 MB/s  ↑ 999 MB/s",
-            ),
-        };
-        let texto = if modo == ModoIndicador::Valor {
-            let (superior, largura) = if aba == MonitorTab::Network {
-                let download = taxa_rede(st.rede.as_ref().map(|rede| rede.download), "↓");
-                let largura = TF_REDE_USO.with(|tf| {
-                    ui::text_width(tf, referencia)
-                        .max(ui::text_width(tf, &download))
-                        .max(ui::text_width(tf, &valor))
-                });
-                (download, largura)
-            } else {
-                let largura_nome = TF_NOME_USO.with(|tf| ui::text_width(tf, &nome));
-                let largura_valor = TF_VALOR_USO.with(|tf| {
-                    ui::text_width(tf, referencia).max(ui::text_width(tf, &valor))
-                });
-                (nome, largura_nome.max(largura_valor))
-            };
-            TextoIndicador::Empilhado { superior, inferior: valor, largura: largura.ceil() + 6.0 }
-        } else {
-            let (texto, referencia, curto) = if modo.mostra_valor() {
-                (format!("{nome} {valor}"), format!("{nome} {referencia}"), valor)
-            } else {
-                (nome.clone(), nome, String::new())
-            };
-            // Em espaço estreito o ícone identifica a métrica, mantendo os valores e a curva escolhidos.
-            TextoIndicador::Horizontal {
-                largura: largura_texto(&texto).max(largura_texto(&referencia)),
-                largura_curta: largura_texto(&curto),
-                texto,
-                curto,
-            }
-        };
-        indicadores.push((i, aba, modo, texto));
-    }
-    let limite = lim_d.max(left_end + 8.0);
-    let largura_indicador = |texto: &TextoIndicador, compacto: bool, curva: f32, moldura: f32| {
-        match texto {
-            TextoIndicador::Empilhado { largura, .. } => *largura,
-            TextoIndicador::Horizontal { largura, largura_curta, .. } => {
-                let largura_texto = if compacto { *largura_curta } else { *largura };
-                moldura + largura_texto + curva + 5.0
+        let mut linhas = Vec::new();
+        if modo.mostra_valor() {
+            for superior in [true, false] {
+                let id = linha_indicador(chave, aba, superior);
+                if id != "nenhum" {
+                    linhas.push(valor_linha(&st, aba, nome, id));
+                }
             }
         }
+        let tf = if linhas.len() == 2 { tf_dupla } else { tf_unica };
+        let largura_texto = linhas.iter().map(|(valor, ref_)| {
+            ui::text_width(tf, valor).max(ui::text_width(tf, ref_))
+        }).fold(0.0, f32::max).ceil();
+        indicadores.push((i, aba, modo, linhas, largura_texto));
+    }
+    let limite = lim_d.max(left_end + 8.0);
+    let largura_indicador = |texto: f32, modo: ModoIndicador, curva: f32| {
+        let grafico = if modo.mostra_curva() {
+            curva + if texto == 0.0 { 19.0 } else { 5.0 }
+        } else if texto == 0.0 {
+            16.0
+        } else {
+            0.0
+        };
+        texto + grafico + 12.0
     };
-    let largura_total = |compacto: bool, curva: f32, moldura: f32| -> f32 {
-        indicadores.iter().map(|(_, _, _, texto)| largura_indicador(texto, compacto, curva, moldura)).sum()
+    let largura_total = |curva: f32| -> f32 {
+        indicadores.iter().map(|(_, _, modo, _, largura)| largura_indicador(*largura, *modo, curva)).sum()
     };
-    let ideal = (false, 30.0, 30.0);
-    let compacto = (true, 12.0, 22.0);
-    let disponivel_total = (r - limite).max(0.0);
-    let minimo = largura_total(compacto.0, compacto.1, compacto.2);
-    let sobra = (disponivel_total - minimo).max(0.0);
+    let disponivel = (r - limite).max(0.0);
+    let sobra = (disponivel - largura_total(12.0)).max(0.0);
     let reserva_bandeja = if vis_tray.is_empty() { 0.0 } else {
         ((vis_tray.len().min(3) as f32 * (17.0 + 2.0 * padd)) + 42.0).min(sobra)
     };
-    let disponivel = disponivel_total - reserva_bandeja;
-    let (abreviado, largura_curva, moldura) = [
-        ideal, (false, 20.0, 25.0), (false, 12.0, 22.0), (true, 20.0, 25.0), compacto,
-    ].into_iter().find(|&(abreviado, curva, moldura)| largura_total(abreviado, curva, moldura) <= disponivel)
-        .unwrap_or(compacto);
+    let largura_curva = [30.0, 20.0, 12.0].into_iter()
+        .find(|&curva| largura_total(curva) <= disponivel - reserva_bandeja).unwrap_or(12.0);
     let mut tem_indicador = false;
-    for (i, aba, modo, texto) in indicadores {
-        let largura = largura_indicador(&texto, abreviado, largura_curva, moldura);
-        let esquerda = r - largura;
+    for (i, aba, modo, linhas, largura_texto) in indicadores {
+        let esquerda = r - largura_indicador(largura_texto, modo, largura_curva);
         if esquerda < limite {
             continue;
         }
@@ -2200,40 +2349,26 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             let cor = fg_or_lit();
             if tem_indicador {
                 br.SetColor(&col(cor.r, cor.g, cor.b, 0.30));
-                rt.DrawLine(pt(r, cy - 5.5), pt(r, cy + 5.5), br, 0.7, None);
+                rt.DrawLine(pt(r, centro - 5.5), pt(r, centro + 5.5), br, 0.7, None);
             }
             br.SetColor(&cor);
-            match texto {
-                TextoIndicador::Empilhado { superior, inferior, .. } => {
-                    let altura_linha = (hh / 2.0).min(11.0);
-                    let meio = cy.min(hh - altura_linha);
-                    let linha_superior = rf(esquerda + 3.0, meio - altura_linha, r - 3.0, meio);
-                    if aba == MonitorTab::Network {
-                        let linha_inferior = rf(esquerda + 3.0, meio, r - 3.0, meio + altura_linha);
-                        TF_REDE_USO.with(|tf| {
-                            txt(rt, &superior, tf, linha_superior, br);
-                            txt(rt, &inferior, tf, linha_inferior, br);
-                        });
-                    } else {
-                        let linha_inferior = rf(esquerda + 3.0, meio - 2.0, r - 3.0, meio + altura_linha);
-                        TF_NOME_USO.with(|tf| txt(rt, &superior, tf, linha_superior, br));
-                        TF_VALOR_USO.with(|tf| txt(rt, &inferior, tf, linha_inferior, br));
-                    }
+            let texto_x = esquerda + 6.0;
+            if linhas.is_empty() {
+                desenha_icone_uso(rt, br, aba, texto_x + 7.0, centro);
+            } else if linhas.len() == 1 {
+                txt(rt, &linhas[0].0, tf_unica, rf(texto_x - 2.0, 0.0, texto_x + largura_texto + 2.0, hh), br);
+            } else {
+                for ((texto, _), (top, bottom)) in linhas.iter().zip(faixa_linhas(hh)) {
+                    txt(rt, texto, tf_dupla, rf(texto_x - 2.0, top, texto_x + largura_texto + 2.0, bottom), br);
                 }
-                TextoIndicador::Horizontal { texto, curto, largura, largura_curta } => {
-                    let (texto, largura_texto) = if abreviado { (curto, largura_curta) } else { (texto, largura) };
-                    desenha_icone_uso(rt, br, aba, esquerda + moldura / 2.0 - 1.0, cy);
-                    let texto_x = esquerda + moldura - 5.0;
-                    if !texto.is_empty() {
-                        txt(rt, &texto, tf_n, rf(texto_x, cy - hh / 2.0, texto_x + largura_texto + 1.0, cy + hh / 2.0), br);
-                    }
-                    let curva_x = texto_x + largura_texto + 5.0;
-                    if historico.iter().any(Option::is_some) {
-                        br.SetColor(&if dark || lit_now.get() { col(0.35, 0.68, 1.0, 1.0) } else { col(0.05, 0.42, 0.97, 1.0) });
-                        desenha_curva_uso(rt, br, historico, aba, rf(curva_x, cy - 5.0, curva_x + largura_curva, cy + 4.0));
-                    } else if modo == ModoIndicador::Curva {
-                        txt(rt, "—", tf_n, rf(curva_x, cy - hh / 2.0, curva_x + largura_curva, cy + hh / 2.0), br);
-                    }
+            }
+            if modo.mostra_curva() {
+                let curva_x = texto_x + if linhas.is_empty() { 19.0 } else { largura_texto + 5.0 };
+                if historico.iter().any(Option::is_some) {
+                    br.SetColor(&if dark || lit_now.get() { col(0.35, 0.68, 1.0, 1.0) } else { col(0.05, 0.42, 0.97, 1.0) });
+                    desenha_curva_uso(rt, br, historico, aba, rf(curva_x, centro - 5.0, curva_x + largura_curva, centro + 4.0));
+                } else {
+                    txt(rt, "—", tf_unica, rf(curva_x, 0.0, curva_x + largura_curva, hh), br);
                 }
             }
         });
@@ -3590,6 +3725,54 @@ fn pasta_captura(tipo: CaptureKind, op: i32) -> std::io::Result<()> {
     Ok(())
 }
 
+fn menu_indicador(hit: i32, aba: MonitorTab) {
+    let chave = chave_indicador(aba);
+    let modo = ModoIndicador::ler(chave);
+    let mut itens: Vec<_> = ModoIndicador::OPCOES.iter().enumerate()
+        .map(|(i, (opcao, _, rotulo))| it(&tr(rotulo), i as i32 + 1).checked(modo == *opcao))
+        .collect();
+    let opcoes = opcoes_linha(aba);
+    let submenu_linha = |superior, id, titulo| {
+        let escolhida = linha_indicador(chave, aba, superior);
+        it(&tr(titulo), 0).sub(opcoes.iter().enumerate()
+            .map(|(i, (valor, rotulo))| it(&tr(rotulo), id + i as i32).checked(escolhida == *valor))
+            .collect())
+    };
+    let clique_chave = format!("{chave}_clique");
+    let abre_monitor = shell::setting(&clique_chave, "painel") == "monitor";
+    itens.extend([
+        sep(),
+        submenu_linha(true, 10, "Linha superior"),
+        submenu_linha(false, 20, "Linha inferior"),
+        it(&tr("Ao clicar"), 0).sub(vec![
+            it(&tr("Mostrar detalhes"), 30).checked(!abre_monitor),
+            it(&tr("Abrir Monitor de Atividade"), 31).checked(abre_monitor),
+        ]),
+        sep(),
+        it(&tr("Abrir Monitor de Atividade"), 32),
+    ]);
+    let escolhido = show_at(hit, &itens);
+    s().closed_hit = -1;
+    match escolhido {
+        1..=3 => {
+            shell::set_setting(&format!("{chave}_modo"), ModoIndicador::OPCOES[(escolhido - 1) as usize].1);
+            pede_status();
+        }
+        10..=29 => {
+            let superior = escolhido < 20;
+            let base = if superior { 10 } else { 20 };
+            if let Some((valor, _)) = opcoes.get((escolhido - base) as usize) {
+                set_linhas_indicador(aba, &[(superior, valor)]);
+            }
+        }
+        30 => shell::set_setting(&clique_chave, "painel"),
+        31 => shell::set_setting(&clique_chave, "monitor"),
+        32 => shell::open_monitor_tab(aba),
+        _ => return,
+    }
+    render_if_changed();
+}
+
 fn click(p: Ponto, right: bool) {
     let achado = bs().hits.iter().position(|h| p.x >= h.r.left && p.x < h.r.right);
     // PR #552 (Enesuygurs): clicar na barra fecha os painéis abertos pelos outros botões (Som, Central de Controle,
@@ -3606,6 +3789,9 @@ fn click(p: Ponto, right: bool) {
     }
     if !(tipo == Some(Kind::Clock) && !right) && notificacoes::is_open() {
         notificacoes::toggle();
+    }
+    if !matches!(tipo, Some(Kind::Stats(_))) || right {
+        medidores_painel::fechar();
     }
     let Some(hit) = achado else { return };
     let hit = hit as i32;
@@ -3753,22 +3939,23 @@ fn click(p: Ponto, right: bool) {
         Kind::Caffeine if right => caffeine_menu::menu(hit),
         Kind::Caffeine => caffeine_menu::toggle(),
         Kind::Stats(aba) => {
-            if !right {
+            if right {
+                menu_indicador(hit, aba);
+            } else if shell::setting(&format!("{}_clique", chave_indicador(aba)), "painel") == "monitor" {
+                medidores_painel::fechar();
                 shell::open_monitor_tab(aba);
-            } else if let Some((_, chave, _, _)) = INDICADORES.iter().find(|(_, _, _, tab)| *tab == aba) {
-                let modo = ModoIndicador::ler(chave);
-                let itens: Vec<_> = ModoIndicador::OPCOES.iter().enumerate()
-                    .map(|(i, (opcao, _, rotulo))| it(&tr(rotulo), i as i32 + 1).checked(modo == *opcao))
-                    .collect();
-                let escolhido = show_at(hit, &itens);
-                s().closed_hit = -1;
-                if escolhido > 0 {
-                    if let Some((_, valor, _)) = ModoIndicador::OPCOES.get(escolhido as usize - 1) {
-                        shell::set_setting(&format!("{chave}_modo"), valor);
-                        render_if_changed();
-                    }
-                }
+            } else {
+                let ancora = RECT {
+                    left: wr.left + (h.r.left * sc).round() as i32,
+                    top: wr.top,
+                    right: wr.left + (h.r.right * sc).round() as i32,
+                    bottom: wr.bottom,
+                };
+                let detalhes = s().st.detalhes.clone();
+                medidores_painel::abrir(cur(), ancora, aba, cur() == s().bar && embaixo(), &detalhes);
+                pede_status();
             }
+            render_if_changed();
         }
         Kind::Net => {
             let st = s().st.clone();
@@ -3926,20 +4113,22 @@ fn render_if_changed() {
     sig += &format!("|{}:{}", shell::setting("barra_cafeina", "1"), crate::keepawake::status().is_some());
     let usos = USO_QUER.load(Ordering::Relaxed);
     sig += &format!("|{usos}");
-    for (i, (bit, chave, _, _)) in INDICADORES.iter().enumerate() {
+    for (i, &(bit, chave, nome, aba)) in INDICADORES.iter().enumerate() {
         if usos & bit != 0 {
             let modo = ModoIndicador::ler(chave);
-            let historico = &st.historico_uso[i];
             sig += &format!("|{}", modo as u8);
-            if modo.mostra_curva() {
-                sig += &format!("{historico:?}");
+            for b in std::iter::once(s().bar).chain(s().extras.iter().copied()) {
+                sig += if medidores_painel::aberto_em(b, aba) { "+" } else { "-" };
             }
-            // Rede pode ter o mesmo total e taxas diferentes de download e upload.
+            if modo.mostra_curva() {
+                sig += &format!("{:?}", st.historico_uso[i]);
+            }
             if modo.mostra_valor() {
-                if *bit == USO_REDE {
-                    sig += &format!("{:?}", st.rede);
-                } else {
-                    sig += &format!("{:?}", historico.last());
+                for superior in [true, false] {
+                    let id = linha_indicador(chave, aba, superior);
+                    sig += "|";
+                    sig += id;
+                    sig += &valor_linha(st, aba, nome, id).0;
                 }
             }
         }
@@ -4271,6 +4460,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             }
             if desligada() {
                 // issue #179 (PR #187): some a barra (e as dos outros monitores) mesmo depois de ligar a opção
+                medidores_painel::fechar();
                 DESLIGOU_BARRA.store(true, Ordering::Relaxed);
                 for b in todas() {
                     if IsWindowVisible(b).as_bool() {
@@ -4312,6 +4502,8 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         }
         WM_BARSTATUS => {
             pega_status();
+            let detalhes = s().st.detalhes.clone();
+            medidores_painel::atualizar(&detalhes);
             update();
             return LRESULT(0);
         }
