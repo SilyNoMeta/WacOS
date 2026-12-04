@@ -734,34 +734,140 @@ pub(super) fn opcoes_linha(tab: MonitorTab) -> &'static [(&'static str, &'static
     }
 }
 
-pub(super) fn linha_indicador(chave: &str, tab: MonitorTab, superior: bool) -> &'static str {
-    let (lado, padrao) = match (tab, superior) {
-        (MonitorTab::Network, true) => ("superior", "download"),
-        (MonitorTab::Network, false) => ("inferior", "upload"),
-        (_, true) => ("superior", "nome"),
-        (MonitorTab::Energy, false) => ("inferior", "energia"),
-        (_, false) => ("inferior", "uso"),
-    };
-    let id = shell::setting(&format!("{chave}_linha_{lado}"), padrao);
-    resolve_linha(tab, &id, padrao)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LayoutIndicador {
+    Livre,
+    Rotulo,
+    Icone,
 }
 
-fn resolve_linha(tab: MonitorTab, id: &str, padrao: &'static str) -> &'static str {
-    opcoes_linha(tab).iter().find(|(opcao, _)| *opcao == id).map_or(padrao, |(opcao, _)| *opcao)
-}
+impl LayoutIndicador {
+    pub(super) const OPCOES: [(Self, &'static str, &'static str); 3] = [
+        (Self::Livre, "livre", "Duas linhas livres"),
+        (Self::Rotulo, "rotulo", "Nome à esquerda"),
+        (Self::Icone, "icone", "Ícone à esquerda"),
+    ];
 
-pub(super) fn set_linhas_indicador(tab: MonitorTab, linhas: &[(bool, &str)]) {
-    let chave = chave_indicador(tab);
-    let tornando_visivel = linhas.iter().any(|&(superior, id)| id != "nenhum" && linha_indicador(chave, tab, superior) != id);
-    for &(superior, id) in linhas {
+    pub(super) fn ler(chave: &str) -> Self {
+        let valor = shell::setting(&format!("{chave}_layout"), "livre");
+        Self::OPCOES.iter().find(|(_, id, _)| *id == valor).map_or(Self::Livre, |(layout, _, _)| *layout)
+    }
+
+    pub(super) fn grade(self) -> bool {
+        self != Self::Livre
+    }
+
+    fn chave_linha(self, chave: &str, superior: bool) -> String {
         let lado = if superior { "superior" } else { "inferior" };
-        shell::set_setting(&format!("{chave}_linha_{lado}"), id);
+        let layout = if self.grade() { "_grade" } else { "" };
+        format!("{chave}{layout}_linha_{lado}")
+    }
+
+    fn padrao(self, tab: MonitorTab, superior: bool) -> &'static str {
+        if self.grade() {
+            return match (tab, superior) {
+                (MonitorTab::Memory, true) => "usada",
+                (MonitorTab::Memory, false) => "total",
+                (MonitorTab::Disk, true) => "leitura",
+                (MonitorTab::Disk, false) => "escrita",
+                (MonitorTab::Network, true) => "download",
+                (MonitorTab::Network, false) => "upload",
+                (MonitorTab::Energy, true) => "energia",
+                (MonitorTab::Energy, false) => "nenhum",
+                (_, true) => "uso",
+                (MonitorTab::Cpu, false) => "clock",
+                (MonitorTab::Gpu, false) => "vram",
+            };
+        }
+        match (tab, superior) {
+            (MonitorTab::Network, true) => "download",
+            (MonitorTab::Network, false) => "upload",
+            (_, true) => "nome",
+            (MonitorTab::Energy, false) => "energia",
+            (_, false) => "uso",
+        }
+    }
+
+    fn limita_linha(self, linha: &mut Vec<&str>) {
+        if self.grade() {
+            linha.retain(|id| *id != "nome");
+            linha.truncate(2);
+        }
+    }
+}
+
+pub(super) fn set_layout_indicador(tab: MonitorTab, layout: LayoutIndicador) {
+    let chave = chave_indicador(tab);
+    if let Some((_, id, _)) = LayoutIndicador::OPCOES.iter().find(|(opcao, _, _)| *opcao == layout) {
+        shell::set_setting(&format!("{chave}_layout"), id);
+    }
+    if layout.grade() && ModoIndicador::ler(chave) == ModoIndicador::Curva {
+        shell::set_setting(&format!("{chave}_modo"), "ambos");
+    }
+    pede_status();
+    render_if_changed();
+}
+
+pub(super) fn linhas_indicador(chave: &str, tab: MonitorTab, superior: bool) -> Vec<&'static str> {
+    let layout = LayoutIndicador::ler(chave);
+    let padrao = layout.padrao(tab, superior);
+    let ids = shell::setting(&layout.chave_linha(chave, superior), padrao);
+    let mut linha = resolve_linha(tab, &ids, padrao);
+    layout.limita_linha(&mut linha);
+    linha
+}
+
+fn metricas_validas<'a>(tab: MonitorTab, ids: impl IntoIterator<Item = &'a str>) -> Vec<&'static str> {
+    let mut linha = Vec::new();
+    for id in ids {
+        if let Some(&(opcao, _)) = opcoes_linha(tab).iter().find(|(opcao, _)| *opcao == id && id != "nenhum") {
+            if !linha.contains(&opcao) {
+                linha.push(opcao);
+            }
+        }
+    }
+    linha
+}
+
+fn resolve_linha(tab: MonitorTab, ids: &str, padrao: &'static str) -> Vec<&'static str> {
+    if ids.trim() == "nenhum" {
+        return Vec::new();
+    }
+    let linha = metricas_validas(tab, ids.split('|').map(str::trim));
+    if linha.is_empty() && padrao != "nenhum" { vec![padrao] } else { linha }
+}
+
+pub(super) fn set_linhas_indicador(tab: MonitorTab, linhas: &[(bool, &[&str])]) {
+    let chave = chave_indicador(tab);
+    let layout = LayoutIndicador::ler(chave);
+    let mut tornando_visivel = false;
+    for &(superior, ids) in linhas {
+        let mut linha = metricas_validas(tab, ids.iter().copied());
+        layout.limita_linha(&mut linha);
+        let anterior = linhas_indicador(chave, tab, superior);
+        tornando_visivel |= linha.iter().any(|id| !anterior.contains(id));
+        if anterior != linha {
+            let valor = if linha.is_empty() { "nenhum".into() } else { linha.join("|") };
+            shell::set_setting(&layout.chave_linha(chave, superior), &valor);
+        }
     }
     if tornando_visivel && ModoIndicador::ler(chave) == ModoIndicador::Curva {
         shell::set_setting(&format!("{chave}_modo"), "ambos");
     }
     pede_status();
     render_if_changed();
+}
+
+pub(super) fn toggle_linha_indicador(tab: MonitorTab, superior: bool, id: &str) {
+    let mut linha = linhas_indicador(chave_indicador(tab), tab, superior);
+    if id == "nenhum" {
+        linha.clear();
+    } else if let Some(index) = linha.iter().position(|opcao| *opcao == id) {
+        linha.remove(index);
+    } else {
+        linha.push(id);
+    }
+    set_linhas_indicador(tab, &[(superior, &linha)]);
 }
 
 fn faixa_linhas(altura_barra: f32) -> [(f32, f32); 2] {
@@ -819,6 +925,57 @@ fn valor_linha(st: &Status, tab: MonitorTab, nome: &str, id: &str) -> (String, &
         "upload" => taxa(st.rede.map(|rede| rede.upload), "↑"),
         "energia" => (st.energia.map_or_else(|| "—".into(), |v| numero(format!("≈{v:.1} pts"))), "≈999.9 pts"),
         _ => (String::new(), ""),
+    }
+}
+
+fn texto_linha(st: &Status, tab: MonitorTab, nome: &str, ids: &[&str]) -> (String, String) {
+    let (valores, referencias): (Vec<_>, Vec<_>) = ids.iter().map(|id| {
+        let (valor, referencia) = valor_linha(st, tab, nome, id);
+        let referencia = if referencia.is_empty() { valor.clone() } else { referencia.into() };
+        (valor, referencia)
+    }).unzip();
+    (valores.join(" | "), referencias.join(" | "))
+}
+
+fn mede_linha((valor, referencia): &(String, String), medir: impl Fn(&str) -> f32) -> f32 {
+    medir(valor).max(medir(referencia)).ceil()
+}
+
+const ESPACO_GRADE: f32 = 8.0;
+
+struct GradeIndicador {
+    rotulo: Option<String>,
+    linhas: [Vec<String>; 2],
+    largura_identidade: f32,
+    larguras: [f32; 2],
+}
+
+impl GradeIndicador {
+    fn medir(
+        rotulo: Option<String>,
+        linhas: [Vec<(String, &'static str)>; 2],
+        medir_rotulo: impl Fn(&str) -> f32,
+        medir_valor: impl Fn(&str) -> f32,
+    ) -> Self {
+        let largura_identidade = rotulo.as_deref().map_or(14.0, |texto| medir_rotulo(texto).ceil());
+        let mut larguras = [0.0f32; 2];
+        let linhas = linhas.map(|linha| {
+            linha.into_iter().zip(&mut larguras).map(|((valor, referencia), largura)| {
+                *largura = largura.max(medir_valor(&valor).max(medir_valor(referencia)).ceil());
+                valor
+            }).collect()
+        });
+        Self { rotulo, linhas, largura_identidade, larguras }
+    }
+
+    fn largura(&self) -> f32 {
+        self.largura_identidade + self.larguras.iter().filter(|&&largura| largura > 0.0)
+            .map(|&largura| largura + ESPACO_GRADE).sum::<f32>()
+    }
+
+    fn inicio_coluna(&self, coluna: usize) -> f32 {
+        self.largura_identidade + ESPACO_GRADE +
+            if coluna == 0 { 0.0 } else { self.larguras[0] + ESPACO_GRADE }
     }
 }
 
@@ -942,16 +1099,104 @@ mod tests_uso {
         let aba = MonitorTab::Gpu;
         let cima = resolve_linha(aba, "vram", "nome");
         let baixo = resolve_linha(aba, "temperatura", "uso");
-        assert_eq!((cima, baixo), ("vram", "temperatura"));
-        assert_eq!(resolve_linha(MonitorTab::Cpu, "vram", "nome"), "nome");
-        assert_eq!(resolve_linha(aba, "nenhum", "uso"), "nenhum");
-        let vram = valor_linha(&st, aba, "GPU", cima).0;
-        let temperatura = valor_linha(&st, aba, "GPU", baixo).0;
+        assert_eq!((&cima[..], &baixo[..]), (&["vram"][..], &["temperatura"][..]));
+        assert_eq!(resolve_linha(MonitorTab::Cpu, "vram", "nome"), ["nome"]);
+        assert!(resolve_linha(aba, "nenhum", "uso").is_empty());
+        let vram = texto_linha(&st, aba, "GPU", &cima).0;
+        let temperatura = texto_linha(&st, aba, "GPU", &baixo).0;
         assert!(!vram.contains('%'));
         assert!(temperatura.contains('°'));
         st.detalhes.vram_usada = Some(3_200_000_000);
-        assert_ne!(vram, valor_linha(&st, aba, "GPU", cima).0);
+        assert_ne!(vram, texto_linha(&st, aba, "GPU", &cima).0);
         assert_eq!(st.gpu, 62);
+    }
+
+    #[test]
+    fn indicadores_ram_mantem_ordem_largura_e_escolhas_do_menu() {
+        let aba = MonitorTab::Memory;
+        let cima = resolve_linha(aba, "nome|uso|nome", "nome");
+        let baixo = resolve_linha(aba, "usada|disponivel", "uso");
+        assert_eq!(cima, ["nome", "uso"]);
+        assert_eq!(baixo, ["usada", "disponivel"]);
+        assert_eq!(resolve_linha(aba, "usada", "uso"), ["usada"]);
+        assert_eq!(resolve_linha(aba, "clock", "uso"), ["uso"]);
+        let vazio = resolve_linha(aba, "nenhum", "uso");
+        assert!(vazio.is_empty());
+
+        let mut st = Status { ram: 42, ..Default::default() };
+        st.detalhes.memoria_usada = Some(6_750_000_000);
+        st.detalhes.memoria_disponivel = Some(9_250_000_000);
+        let linha_cima = texto_linha(&st, aba, "RAM", &cima);
+        let linha_baixo = texto_linha(&st, aba, "RAM", &baixo);
+        assert_eq!(linha_cima.0, "RAM | 42 %");
+        assert_eq!(linha_baixo.0, format!(
+            "{} | {}",
+            valor_linha(&st, aba, "RAM", "usada").0,
+            valor_linha(&st, aba, "RAM", "disponivel").0,
+        ));
+
+        let dw = unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }.unwrap();
+        let fonte = comum::cjk::format(&dw, "Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL, FONTE_LINHA, "en-US").unwrap();
+        let medir = |texto: &str| {
+            let layout = unsafe { dw.CreateTextLayout(&comum::w(texto), &fonte, 1000.0, 100.0) }.unwrap();
+            let mut metricas = DWRITE_TEXT_METRICS::default();
+            unsafe { layout.GetMetrics(&mut metricas) }.unwrap();
+            metricas.widthIncludingTrailingWhitespace
+        };
+        for (linha, singular) in [(linha_cima, "nome"), (linha_baixo, "usada")] {
+            let largura = mede_linha(&linha, medir);
+            assert!(largura >= medir(&linha.0));
+            assert!(largura > mede_linha(&texto_linha(&st, aba, "RAM", &[singular]), medir));
+        }
+
+        let checked = |superior, valores: &[&str]| {
+            submenu_linha_indicador(aba, LayoutIndicador::Livre, superior, valores).sub.into_iter()
+                .filter(|item| item.checked).map(|item| item.id).collect::<Vec<_>>()
+        };
+        assert_eq!(checked(true, &cima), [11, 12]);
+        assert_eq!(checked(false, &baixo), [23, 24]);
+        assert_eq!(checked(false, &vazio), [20]);
+    }
+
+    #[test]
+    fn grade_ram_alinha_colunas_e_preserva_chaves_do_layout_livre() {
+        let aba = MonitorTab::Memory;
+        let chave = chave_indicador(aba);
+        let nome = LayoutIndicador::Rotulo;
+        let icone = LayoutIndicador::Icone;
+        let livre = LayoutIndicador::Livre;
+        assert_eq!(livre.chave_linha(chave, true), "barra_memoria_linha_superior");
+        assert_eq!(nome.chave_linha(chave, true), "barra_memoria_grade_linha_superior");
+        assert_eq!(icone.chave_linha(chave, true), nome.chave_linha(chave, true));
+        assert_eq!(nome.padrao(aba, true), "usada");
+        assert_eq!(nome.padrao(aba, false), "total");
+
+        let mut valores = vec!["nome", "uso", "cache", "total"];
+        livre.limita_linha(&mut valores);
+        assert_eq!(valores.len(), 4);
+        nome.limita_linha(&mut valores);
+        assert_eq!(valores, ["uso", "cache"]);
+        let opcoes = submenu_linha_indicador(aba, nome, true, &valores).sub;
+        assert!(!opcoes.iter().any(|item| item.id == 11));
+        assert!(opcoes.iter().any(|item| item.id == 15 && item.disabled));
+        assert!(opcoes.iter().any(|item| item.id == 12 && item.checked && !item.disabled));
+        assert!(opcoes.iter().any(|item| item.id == 10 && !item.disabled));
+
+        let medir = |texto: &str| texto.chars().count() as f32 * 5.0;
+        let grade = GradeIndicador::medir(
+            Some("RAM".into()),
+            [vec![("42 %".into(), "100 %"), ("8 GB".into(), "999.9 GB")],
+             vec![("16 GB".into(), "999.9 GB")]],
+            medir,
+            medir,
+        );
+        assert_eq!(grade.linhas[0], ["42 %", "8 GB"]);
+        assert_eq!(grade.linhas[1], ["16 GB"]);
+        assert_eq!(grade.larguras, [40.0, 40.0]);
+        assert_eq!(grade.inicio_coluna(0), 15.0 + ESPACO_GRADE);
+        assert_eq!(grade.inicio_coluna(1), grade.inicio_coluna(0) + 40.0 + ESPACO_GRADE);
+        assert_eq!(grade.largura(), grade.inicio_coluna(1) + 40.0);
     }
 
     #[test]
@@ -1336,10 +1581,11 @@ fn pede_status() {
         if bit & usos == 0 || !ModoIndicador::ler(chave).mostra_valor() {
             continue;
         }
-        let precisa = [true, false].into_iter().any(|superior| matches!(
-            linha_indicador(chave, aba, superior),
-            "clock" | "vram" | "vram_total" | "temperatura" | "usada" | "disponivel" | "total" | "cache" | "comprometida"
-        ));
+        let precisa = [true, false].into_iter()
+            .flat_map(|superior| linhas_indicador(chave, aba, superior))
+            .any(|id| matches!(id,
+                "clock" | "vram" | "vram_total" | "temperatura" | "usada" | "disponivel" | "total" | "cache" | "comprometida"
+            ));
         if precisa {
             detalhes |= bit;
         }
@@ -2301,20 +2547,34 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             continue;
         }
         let modo = ModoIndicador::ler(chave);
+        let layout = LayoutIndicador::ler(chave);
         let mut linhas = Vec::new();
-        if modo.mostra_valor() {
-            for superior in [true, false] {
-                let id = linha_indicador(chave, aba, superior);
-                if id != "nenhum" {
-                    linhas.push(valor_linha(&st, aba, nome, id));
+        let grade = if modo.mostra_valor() && layout.grade() {
+            let rotulo = (layout == LayoutIndicador::Rotulo).then(|| tr(nome));
+            let valores = [true, false].map(|superior| linhas_indicador(chave, aba, superior)
+                .into_iter().map(|id| valor_linha(&st, aba, nome, id)).collect());
+            Some(GradeIndicador::medir(
+                rotulo,
+                valores,
+                |texto| ui::text_width(tf_unica, texto),
+                |texto| ui::text_width(tf_dupla, texto),
+            ))
+        } else {
+            if modo.mostra_valor() {
+                for superior in [true, false] {
+                    let ids = linhas_indicador(chave, aba, superior);
+                    if !ids.is_empty() {
+                        linhas.push(texto_linha(&st, aba, nome, &ids));
+                    }
                 }
             }
-        }
+            None
+        };
         let tf = if linhas.len() == 2 { tf_dupla } else { tf_unica };
-        let largura_texto = linhas.iter().map(|(valor, ref_)| {
-            ui::text_width(tf, valor).max(ui::text_width(tf, ref_))
-        }).fold(0.0, f32::max).ceil();
-        indicadores.push((i, aba, modo, linhas, largura_texto));
+        let largura_texto = grade.as_ref().map_or_else(|| linhas.iter()
+            .map(|linha| mede_linha(linha, |texto| ui::text_width(tf, texto)))
+            .fold(0.0, f32::max), GradeIndicador::largura);
+        indicadores.push((i, aba, modo, linhas, grade, largura_texto));
     }
     let limite = lim_d.max(left_end + 8.0);
     let largura_indicador = |texto: f32, modo: ModoIndicador, curva: f32| {
@@ -2328,7 +2588,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         texto + grafico + 12.0
     };
     let largura_total = |curva: f32| -> f32 {
-        indicadores.iter().map(|(_, _, modo, _, largura)| largura_indicador(*largura, *modo, curva)).sum()
+        indicadores.iter().map(|(_, _, modo, _, _, largura)| largura_indicador(*largura, *modo, curva)).sum()
     };
     let disponivel = (r - limite).max(0.0);
     let sobra = (disponivel - largura_total(12.0)).max(0.0);
@@ -2338,7 +2598,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
     let largura_curva = [30.0, 20.0, 12.0].into_iter()
         .find(|&curva| largura_total(curva) <= disponivel - reserva_bandeja).unwrap_or(12.0);
     let mut tem_indicador = false;
-    for (i, aba, modo, linhas, largura_texto) in indicadores {
+    for (i, aba, modo, linhas, grade, largura_texto) in indicadores {
         let esquerda = r - largura_indicador(largura_texto, modo, largura_curva);
         if esquerda < limite {
             continue;
@@ -2353,7 +2613,25 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             }
             br.SetColor(&cor);
             let texto_x = esquerda + 6.0;
-            if linhas.is_empty() {
+            if let Some(grade) = grade {
+                if let Some(rotulo) = &grade.rotulo {
+                    txt(rt, rotulo, tf_unica, rf(texto_x - 2.0, 0.0, texto_x + grade.largura_identidade + 2.0, hh), br);
+                } else {
+                    desenha_icone_uso(rt, br, aba, texto_x + grade.largura_identidade / 2.0, centro);
+                }
+                for (linha, (top, bottom)) in grade.linhas.iter().zip(faixa_linhas(hh)) {
+                    for (coluna, valor) in linha.iter().enumerate() {
+                        let cx = texto_x + grade.inicio_coluna(coluna);
+                        if coluna == 1 {
+                            br.SetColor(&col(cor.r, cor.g, cor.b, 0.28));
+                            let divisor = cx - ESPACO_GRADE / 2.0;
+                            rt.DrawLine(pt(divisor, top + 1.0), pt(divisor, bottom - 1.0), br, 0.65, None);
+                            br.SetColor(&cor);
+                        }
+                        txt(rt, valor, tf_dupla, rf(cx - 2.0, top, cx + grade.larguras[coluna] + 2.0, bottom), br);
+                    }
+                }
+            } else if linhas.is_empty() {
                 desenha_icone_uso(rt, br, aba, texto_x + 7.0, centro);
             } else if linhas.len() == 1 {
                 txt(rt, &linhas[0].0, tf_unica, rf(texto_x - 2.0, 0.0, texto_x + largura_texto + 2.0, hh), br);
@@ -2363,7 +2641,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
                 }
             }
             if modo.mostra_curva() {
-                let curva_x = texto_x + if linhas.is_empty() { 19.0 } else { largura_texto + 5.0 };
+                let curva_x = texto_x + if largura_texto == 0.0 { 19.0 } else { largura_texto + 5.0 };
                 if historico.iter().any(Option::is_some) {
                     br.SetColor(&if dark || lit_now.get() { col(0.35, 0.68, 1.0, 1.0) } else { col(0.05, 0.42, 0.97, 1.0) });
                     desenha_curva_uso(rt, br, historico, aba, rf(curva_x, centro - 5.0, curva_x + largura_curva, centro + 4.0));
@@ -3725,25 +4003,45 @@ fn pasta_captura(tipo: CaptureKind, op: i32) -> std::io::Result<()> {
     Ok(())
 }
 
+fn submenu_linha_indicador(
+    aba: MonitorTab,
+    layout: LayoutIndicador,
+    superior: bool,
+    escolhidas: &[&str],
+) -> Item {
+    let (base, titulo) = if superior { (10, "Linha superior") } else { (20, "Linha inferior") };
+    it(&tr(titulo), 0).sub(opcoes_linha(aba).iter().enumerate()
+        .filter_map(|(i, (valor, rotulo))| {
+            if layout.grade() && *valor == "nome" {
+                return None;
+            }
+            let (rotulo, marcada) = if *valor == "nenhum" {
+                ("Limpar linha", escolhidas.is_empty())
+            } else {
+                (*rotulo, escolhidas.contains(valor))
+            };
+            let cheia = layout.grade() && escolhidas.len() >= 2 && !marcada && *valor != "nenhum";
+            Some(it(&tr(rotulo), base + i as i32).checked(marcada).disabled(cheia))
+        })
+        .collect())
+}
+
 fn menu_indicador(hit: i32, aba: MonitorTab) {
     let chave = chave_indicador(aba);
     let modo = ModoIndicador::ler(chave);
+    let layout = LayoutIndicador::ler(chave);
     let mut itens: Vec<_> = ModoIndicador::OPCOES.iter().enumerate()
         .map(|(i, (opcao, _, rotulo))| it(&tr(rotulo), i as i32 + 1).checked(modo == *opcao))
         .collect();
-    let opcoes = opcoes_linha(aba);
-    let submenu_linha = |superior, id, titulo| {
-        let escolhida = linha_indicador(chave, aba, superior);
-        it(&tr(titulo), 0).sub(opcoes.iter().enumerate()
-            .map(|(i, (valor, rotulo))| it(&tr(rotulo), id + i as i32).checked(escolhida == *valor))
-            .collect())
-    };
     let clique_chave = format!("{chave}_clique");
     let abre_monitor = shell::setting(&clique_chave, "painel") == "monitor";
     itens.extend([
         sep(),
-        submenu_linha(true, 10, "Linha superior"),
-        submenu_linha(false, 20, "Linha inferior"),
+        it(&tr("Disposição"), 0).sub(LayoutIndicador::OPCOES.iter().enumerate()
+            .map(|(i, (opcao, _, rotulo))| it(&tr(rotulo), 33 + i as i32).checked(layout == *opcao))
+            .collect()),
+        submenu_linha_indicador(aba, layout, true, &linhas_indicador(chave, aba, true)),
+        submenu_linha_indicador(aba, layout, false, &linhas_indicador(chave, aba, false)),
         it(&tr("Ao clicar"), 0).sub(vec![
             it(&tr("Mostrar detalhes"), 30).checked(!abre_monitor),
             it(&tr("Abrir Monitor de Atividade"), 31).checked(abre_monitor),
@@ -3761,13 +4059,14 @@ fn menu_indicador(hit: i32, aba: MonitorTab) {
         10..=29 => {
             let superior = escolhido < 20;
             let base = if superior { 10 } else { 20 };
-            if let Some((valor, _)) = opcoes.get((escolhido - base) as usize) {
-                set_linhas_indicador(aba, &[(superior, valor)]);
+            if let Some((valor, _)) = opcoes_linha(aba).get((escolhido - base) as usize) {
+                toggle_linha_indicador(aba, superior, valor);
             }
         }
         30 => shell::set_setting(&clique_chave, "painel"),
         31 => shell::set_setting(&clique_chave, "monitor"),
         32 => shell::open_monitor_tab(aba),
+        33..=35 => set_layout_indicador(aba, LayoutIndicador::OPCOES[(escolhido - 33) as usize].0),
         _ => return,
     }
     render_if_changed();
@@ -4124,11 +4423,13 @@ fn render_if_changed() {
                 sig += &format!("{:?}", st.historico_uso[i]);
             }
             if modo.mostra_valor() {
+                sig += &format!("|{:?}", LayoutIndicador::ler(chave));
                 for superior in [true, false] {
-                    let id = linha_indicador(chave, aba, superior);
-                    sig += "|";
-                    sig += id;
-                    sig += &valor_linha(st, aba, nome, id).0;
+                    let ids = linhas_indicador(chave, aba, superior);
+                    if !ids.is_empty() {
+                        let (valores, referencias) = texto_linha(st, aba, nome, &ids);
+                        sig += &format!("|{superior}:{ids:?}:{valores}:{referencias}");
+                    }
                 }
             }
         }

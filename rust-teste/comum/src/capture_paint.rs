@@ -13,7 +13,7 @@ use crate::{ell, pt, rf, rgb, rr, w};
 struct Resources {
     factory: Option<ID2D1Factory>,
     write: Option<IDWriteFactory>,
-    fonts: BTreeMap<(u32, i32, bool), IDWriteTextFormat>,
+    fonts: BTreeMap<String, BTreeMap<(u32, i32, bool), IDWriteTextFormat>>,
 }
 
 thread_local! {
@@ -27,6 +27,8 @@ pub fn release_resources() {
 pub struct Paint<'a> {
     pub width: f32,
     pub height: f32,
+    factory: &'a ID2D1Factory,
+    family: &'a str,
     target: &'a ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
     fonts: &'a mut BTreeMap<(u32, i32, bool), IDWriteTextFormat>,
@@ -38,6 +40,21 @@ pub const CENTER: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_CENTER;
 pub const RIGHT: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_TRAILING;
 
 pub fn draw(dc: HDC, area: RECT, scale: f32, render: impl FnOnce(&mut Paint<'_>)) {
+    draw_with_family(dc, area, scale, "", render)
+}
+
+pub fn draw_with_family(
+    dc: HDC,
+    area: RECT,
+    scale: f32,
+    family: &str,
+    render: impl FnOnce(&mut Paint<'_>),
+) {
+    let family = if family.is_empty() {
+        "Segoe UI Variable Text"
+    } else {
+        family
+    };
     if area.right <= area.left || area.bottom <= area.top {
         return;
     }
@@ -76,9 +93,11 @@ pub fn draw(dc: HDC, area: RECT, scale: f32, render: impl FnOnce(&mut Paint<'_>)
         let mut paint = Paint {
             width: (area.right - area.left) as f32 / scale,
             height: (area.bottom - area.top) as f32 / scale,
+            factory,
+            family,
             target: &target,
             brush,
-            fonts: &mut resources.fonts,
+            fonts: resources.fonts.entry(family.to_owned()).or_default(),
             write,
         };
         render(&mut paint);
@@ -143,6 +162,22 @@ impl Paint<'_> {
         }
     }
 
+    pub fn box_fill_gradient(&self, area: D2D_RECT_F, radius: f32, start: COLORREF, end: COLORREF) {
+        if let Some(brush) = self.linear_gradient(
+            (area.left, 0.0),
+            (area.right, 0.0),
+            color(start),
+            color(end),
+        ) {
+            unsafe {
+                self.target
+                    .FillRoundedRectangle(&rr(area, radius, radius), &brush);
+            }
+        } else {
+            self.box_fill(area, radius, start);
+        }
+    }
+
     pub fn frame(&self, area: D2D_RECT_F, radius: f32, ink: COLORREF, width: f32) {
         unsafe {
             self.brush.SetColor(&color(ink));
@@ -171,6 +206,108 @@ impl Paint<'_> {
         }
     }
 
+    fn path(&self, points: &[(f32, f32)], closed: bool) -> Option<ID2D1PathGeometry> {
+        let (&(x, y), remaining) = points.split_first()?;
+        unsafe {
+            let path = self.factory.CreatePathGeometry().ok()?;
+            let sink = path.Open().ok()?;
+            sink.BeginFigure(
+                pt(x, y),
+                if closed {
+                    D2D1_FIGURE_BEGIN_FILLED
+                } else {
+                    D2D1_FIGURE_BEGIN_HOLLOW
+                },
+            );
+            let remaining: Vec<_> = remaining.iter().map(|&(x, y)| pt(x, y)).collect();
+            sink.AddLines(&remaining);
+            sink.EndFigure(if closed {
+                D2D1_FIGURE_END_CLOSED
+            } else {
+                D2D1_FIGURE_END_OPEN
+            });
+            sink.Close().ok()?;
+            Some(path)
+        }
+    }
+
+    pub fn outline(
+        &self,
+        points: &[(f32, f32)],
+        closed: bool,
+        ink: COLORREF,
+        opacity: f32,
+        width: f32,
+    ) {
+        let Some(path) = self.path(points, closed) else {
+            return;
+        };
+        let mut ink = color(ink);
+        ink.a = opacity;
+        unsafe {
+            self.brush.SetColor(&ink);
+            self.target.DrawGeometry(&path, &self.brush, width, None);
+        }
+    }
+
+    pub fn area_gradient(
+        &self,
+        points: &[(f32, f32)],
+        vertical: (f32, f32),
+        ink: COLORREF,
+        opacity: (f32, f32),
+    ) {
+        let Some(path) = self.path(points, true) else {
+            return;
+        };
+        let mut top = color(ink);
+        top.a = opacity.0;
+        let mut bottom = top;
+        bottom.a = opacity.1;
+        if let Some(brush) = self.linear_gradient((0.0, vertical.0), (0.0, vertical.1), top, bottom)
+        {
+            unsafe { self.target.FillGeometry(&path, &brush, None) };
+        }
+    }
+
+    fn linear_gradient(
+        &self,
+        start: (f32, f32),
+        end: (f32, f32),
+        first: D2D1_COLOR_F,
+        last: D2D1_COLOR_F,
+    ) -> Option<ID2D1LinearGradientBrush> {
+        unsafe {
+            let stops = self
+                .target
+                .CreateGradientStopCollection(
+                    &[
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: first,
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: last,
+                        },
+                    ],
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                )
+                .ok()?;
+            self.target
+                .CreateLinearGradientBrush(
+                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: pt(start.0, start.1),
+                        endPoint: pt(end.0, end.1),
+                    },
+                    None,
+                    &stops,
+                )
+                .ok()
+        }
+    }
+
     fn font(
         &mut self,
         size: f32,
@@ -184,7 +321,7 @@ impl Paint<'_> {
         let family = if icon {
             "Segoe MDL2 Assets"
         } else {
-            "Segoe UI Variable Text"
+            self.family
         };
         let format = crate::cjk::format(
             self.write,
