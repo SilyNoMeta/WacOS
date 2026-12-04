@@ -71,6 +71,7 @@ pub fn sort_num(c: SortCol) -> i32 {
         SortCol::Date => 3,
         SortCol::Created => 4,
         SortCol::Letter => 5,
+        SortCol::FreeSpace | SortCol::Usage => 0,
     }
 }
 /// o último item do menu "Ordenar por": a letra da unidade só em "Este Computador" (PR #294)
@@ -219,6 +220,8 @@ pub fn sort_name(c: SortCol) -> String {
         SortCol::Date => "Data de Modificação",
         SortCol::Created => "Data de Criação",
         SortCol::Letter => "Letra da Unidade",
+        SortCol::FreeSpace => "Espaço livre",
+        SortCol::Usage => "Ocupação",
     })
 }
 pub fn group_name(g: GroupBy) -> String {
@@ -259,7 +262,15 @@ pub fn set_icon_size_from_slider(x: f32) {
 }
 /// reordena depois de trocar coluna, sentido ou grupo, mantendo a seleção
 pub fn resort() {
+    if s().tag_view == VIEW_COMPUTER {
+        s().volume_sort = None;
+    }
     note_group_choice();
+    resort_items();
+    save_options();
+}
+
+pub fn resort_items() {
     sort_items();
     s().rows_dirty = true;
     s().focus = -1;
@@ -271,7 +282,6 @@ pub fn resort() {
     s().scroll = s().scroll.min(max_scroll());
     s().scroll_target = s().scroll;
     crate::invalidate();
-    save_options();
 }
 pub fn set_view(mut v: View) {
     if !s().tahoe && crate::leopard_theme() {

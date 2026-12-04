@@ -42,7 +42,7 @@ pub fn load_tag_items() {
         return;
     }
     if tv == VIEW_COMPUTER {
-        // discos fixos, removíveis e de rede, na ordem das letras
+        let mut volumes = Vec::new();
         let drives = unsafe { comum::windows::Win32::Storage::FileSystem::GetLogicalDrives() };
         for d in 0..26 {
             if drives & (1 << d) == 0 {
@@ -51,15 +51,12 @@ pub fn load_tag_items() {
             let root = format!("{}:\\", (b'A' + d as u8) as char);
             let rw = wz(&root);
             let t = unsafe { comum::windows::Win32::Storage::FileSystem::GetDriveTypeW(pc(&rw)) };
-            if ![2, 3, 4, 5].contains(&t) {
-                continue; // removível, fixo, rede, CD
-            }
-            let Some(mut e) = entry_from_path(&root) else { continue };
-            e.name = display_name(&root);
-            e.label = e.name.clone();
-            e.path = root;
-            s().all.push(e);
+            let Some(kind) = crate::volumes::VolumeKind::from_drive_type(t) else { continue };
+            let name = s().side.iter().find(|e| same_path(&e.path, &root)).map(|e| e.label.clone()).unwrap_or_else(|| display_name(&root));
+            volumes.push((root.clone(), kind));
+            s().all.push(Entry { label: name.clone(), name, path: root, dir: true, ..Default::default() });
         }
+        crate::volumes::refresh(volumes);
         return;
     }
     for p in tags::tagged(tv as usize) {
@@ -70,11 +67,20 @@ pub fn load_tag_items() {
 }
 pub fn refresh_tag_view() {
     let sel: HashSet<String> = s().items.iter().filter(|e| e.sel).map(|e| e.path.clone()).collect();
+    let path_at = |index: i32| s().items.get(index as usize).map(|e| e.path.clone());
+    let (focus, anchor) = (path_at(s().focus), path_at(s().anchor));
     load_tag_items();
     s().items.clear();
     apply_filter();
     for e in s().items.iter_mut() {
         e.sel = sel.contains(&e.path);
+    }
+    let index_of = |path: Option<String>| {
+        path.and_then(|path| s().items.iter().position(|e| e.path == path)).map(|i| i as i32)
+    };
+    if s().tag_view == VIEW_COMPUTER {
+        s().focus = index_of(focus).or_else(|| s().items.iter().position(|e| e.sel).map(|i| i as i32)).unwrap_or(-1);
+        s().anchor = index_of(anchor).unwrap_or(s().focus);
     }
     crate::invalidate();
 }

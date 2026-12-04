@@ -1243,31 +1243,14 @@ pub fn free_size(n: u64) -> String {
     let dec = if k > 1 { from_w(&sep[..k as usize - 1]) } else { ".".into() };
     format!("{:.1} {uni}", num).replace('.', &dec)
 }
-/// issue #60: o espaço dos discos ("120 GB disponíveis de 476 GB"). Só discos locais.
+/// Espaço dos discos consultado em segundo plano pela visão Este Computador.
 pub fn drive_info(path: &str) -> String {
     drive_info_k(path, false)
 }
 /// curto: só o livre (embaixo do ícone)
 pub fn drive_info_k(path: &str, curto: bool) -> String {
-    if !is_drive_root(path) || !path.ends_with('\\') {
-        return String::new();
-    }
-    let pw = wz(path);
-    unsafe {
-        let t = comum::windows::Win32::Storage::FileSystem::GetDriveTypeW(pc(&pw));
-        if t != 3 && t != 2 {
-            return String::new();
-        }
-        let (mut fr, mut total) = (0u64, 0u64);
-        if comum::windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(pc(&pw), Some(&mut fr), Some(&mut total), None).is_err() || total == 0 {
-            return String::new();
-        }
-        if curto {
-            cf!(tr("%ls disponíveis"), free_size(fr))
-        } else {
-            cf!(tr("%ls disponíveis de %ls"), free_size(fr), byte_size(total))
-        }
-    }
+    let Some(space) = crate::volumes::volume(path).and_then(|v| v.space) else { return String::new() };
+    if curto { cf!(tr("%ls disponíveis"), crate::volumes::bytes(space.free)) } else { crate::volumes::space_summary(space) }
 }
 pub fn size_text(e: &Entry) -> String {
     if e.dir {
@@ -1301,10 +1284,13 @@ pub fn date_text(mtime: u64) -> String {
 }
 /// cabeçalho da lista: Nome | Tamanho | Tipo | Data de Modificação, com a seta da ordenação
 pub fn hit_header(p: Ponto) -> Option<SortCol> {
-    if s().view != View::List || p.x < s().lay.sidebar_w || p.y < top_h() || p.y >= top_h() + s().lay.header_h {
+    if s().view != View::List || p.x < s().lay.sidebar_w || p.x >= content_rect().right || p.y < top_h() || p.y >= top_h() + s().lay.header_h {
         return None;
     }
     let k = cols();
+    if s().tag_view == VIEW_COMPUTER {
+        return Some(if p.x >= k.kind_l - 6.0 { SortCol::Usage } else if p.x >= k.size_l - 6.0 { SortCol::FreeSpace } else { SortCol::Name });
+    }
     Some(if k.created && p.x >= k.cr_l - 6.0 {
         SortCol::Created
     } else if k.date && p.x >= k.date_l - 6.0 {

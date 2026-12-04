@@ -243,6 +243,8 @@ pub enum SortCol {
     Created,
     /// só em "Este Computador": as unidades de A a Z (PR #294)
     Letter,
+    FreeSpace,
+    Usage,
 }
 #[derive(Clone, Copy, PartialEq, Default)]
 pub enum GroupBy {
@@ -287,7 +289,7 @@ pub fn kind_name(e: &Entry) -> String {
 }
 /// Leopard: o Finder do 10.5 não tinha grupos (a preferência do usuário fica guardada para os outros temas)
 pub fn group_by() -> GroupBy {
-    if crate::leopard_theme() {
+    if crate::leopard_theme() || s().tag_view == VIEW_COMPUTER {
         GroupBy::None
     } else {
         s().group_by
@@ -401,13 +403,26 @@ pub fn cmp_logical(a: &str, b: &str) -> std::cmp::Ordering {
     let r = unsafe { StrCmpLogicalW(pc(&aw), pc(&bw)) };
     r.cmp(&0)
 }
+pub fn current_sort() -> (SortCol, bool) {
+    if s().tag_view == VIEW_COMPUTER {
+        if let Some(sort) = s().volume_sort {
+            return sort;
+        }
+    }
+    (s().sort_col, s().sort_asc)
+}
 /// Ordena items na ordem em que aparecem (grupo, depois a coluna escolhida).
 pub fn sort_items() {
     let gb = group_by();
-    let (col, asc) = (s().sort_col, s().sort_asc);
+    let (col, asc) = current_sort();
     let mut items = std::mem::take(&mut s().items);
     // as chaves de grupo e de tipo, uma vez por item
     let keys: Vec<(i32, String)> = items.iter().map(|e| (if gb != GroupBy::None { group_of(e).0 } else { 0 }, if col == SortCol::Kind { kind_name(e) } else { String::new() })).collect();
+    let spaces: Vec<_> = if matches!(col, SortCol::FreeSpace | SortCol::Usage) {
+        items.iter().map(|e| crate::volumes::volume(&e.path).filter(|v| !v.read_only).and_then(|v| v.space)).collect()
+    } else {
+        Vec::new()
+    };
     let mut idx: Vec<usize> = (0..items.len()).collect();
     idx.sort_by(|&ia, &ib| {
         let (a, b) = (&items[ia], &items[ib]);
@@ -441,6 +456,10 @@ pub fn sort_items() {
             SortCol::Kind => keys[ia].1.to_lowercase().cmp(&keys[ib].1.to_lowercase()),
             SortCol::Date => a.mtime.cmp(&b.mtime),
             SortCol::Created => a.ctime.cmp(&b.ctime),
+            SortCol::FreeSpace | SortCol::Usage => {
+                let metric = crate::volumes::compare_space(spaces[ia], spaces[ib], col == SortCol::Usage, asc);
+                return metric.then_with(|| cmp_logical(&a.label, &b.label));
+            }
         };
         if c == Equal {
             c = cmp_logical(&a.label, &b.label);
@@ -551,7 +570,7 @@ pub fn top_h() -> f32 {
 pub fn content_rect() -> RectF {
     let (w_, h) = client_dip();
     let top = top_h() + if s().view == View::List { s().lay.header_h } else { 0.0 };
-    rf(s().lay.sidebar_w, top, w_, h - s().lay.footer_h)
+    rf(s().lay.sidebar_w, top, w_ - crate::volume_inspector::width(), h - s().lay.footer_h)
 }
 /// Colunas da lista (Nome | Tamanho | Tipo | Data de Modificação | Data de Criação), conforme as Opções de
 /// Visualização; se faltar espaço, somem na ordem criação, tipo, modificação, tamanho.
@@ -575,6 +594,19 @@ pub struct ListCols {
 pub fn cols() -> ListCols {
     use list_lay::*;
     let c = content_rect();
+    if s().tag_view == VIEW_COMPUTER {
+        let w = c.right - c.left;
+        let right = c.right - 12.0;
+        let usage = (w * 0.26).clamp(72.0, 144.0);
+        let free = (w * 0.29).clamp(83.0, 144.0);
+        let kind_l = right - usage;
+        let size_l = kind_l - free;
+        return ListCols {
+            name_l: c.left + 18.0, name_r: size_l - 8.0,
+            size_l, size_r: kind_l - 6.0, kind_l, kind_r: right,
+            size: true, kind: true, ..Default::default()
+        };
+    }
     let mut k = ListCols { size: s().col_size, kind: s().col_kind, date: s().col_date, created: s().col_created, ..Default::default() };
     let avail = (c.right - c.left) - 300.0; // o nome fica com pelo menos isso
     let need = |k: &ListCols| (if k.size { SIZE_W + 12.0 } else { 0.0 }) + (if k.kind { KIND_W } else { 0.0 }) + (if k.date { DATE_W } else { 0.0 }) + (if k.created { DATE_W } else { 0.0 });
@@ -685,6 +717,9 @@ pub fn grid_left() -> f32 {
     content_rect().left + lay::GRID_PAD_X
 }
 pub fn doc_height() -> f32 {
+    if crate::volumegrid::active() {
+        return crate::volumegrid::layout().height;
+    }
     match s().view {
         View::List => {
             build_rows();
@@ -708,6 +743,9 @@ pub fn max_scroll() -> f32 {
 }
 /// Retângulos em coordenadas de documento (sem a rolagem); somar c.top - scroll para a tela.
 pub fn cell_doc(i: usize) -> RectF {
+    if crate::volumegrid::active() {
+        return crate::volumegrid::layout().card(i);
+    }
     match s().view {
         View::List => {
             build_rows();
@@ -740,6 +778,9 @@ pub fn to_view(r: RectF) -> RectF {
 }
 pub fn icon_doc(i: usize) -> RectF {
     let r = cell_doc(i);
+    if crate::volumegrid::active() {
+        return crate::volumegrid::icon(r);
+    }
     let cy = (r.top + r.bottom) / 2.0;
     match s().view {
         View::List => {
@@ -766,6 +807,9 @@ pub fn gallery_preview_doc() -> RectF {
 }
 pub fn label_doc(i: usize) -> RectF {
     let r = cell_doc(i);
+    if crate::volumegrid::active() {
+        return crate::volumegrid::name(r);
+    }
     match s().view {
         View::List => {
             let k = cols();
@@ -793,6 +837,9 @@ pub fn hit_item_ex(p: Ponto, range: bool) -> i32 {
         return -1;
     }
     let d = pt(p.x, p.y - c.top + s().scroll);
+    if crate::volumegrid::active() {
+        return crate::volumegrid::layout().hit(d);
+    }
     let n = s().items.len();
     match s().view {
         View::List => {
@@ -900,9 +947,9 @@ pub fn side_header_gap(k: usize) -> f32 {
     if k == 0 {
         0.0
     } else if s().tahoe_lay {
-        13.0
+        17.0
     } else {
-        9.0
+        13.0
     }
 }
 pub fn side_row_h(k: usize) -> f32 {

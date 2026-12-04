@@ -29,7 +29,7 @@ pub struct Lay {
 }
 impl Default for Lay {
     fn default() -> Self {
-        Lay { sidebar_w: 142.0, toolbar_h: 53.0, tool_cy: 26.3, status_h: 26.0, footer_h: 26.0, side_row_h: 28.7, side_hdr_h: 23.5, side_top: 47.0, header_h: 28.0 }
+        Lay { sidebar_w: 142.0, toolbar_h: 53.0, tool_cy: 26.3, status_h: 26.0, footer_h: 26.0, side_row_h: 28.7, side_hdr_h: 27.5, side_top: 47.0, header_h: 28.0 }
     }
 }
 /// coluna à esquerda da ativa (visão em colunas)
@@ -155,6 +155,8 @@ pub struct S {
     pub in_downloads: bool,
     pub sort_col: SortCol,
     pub sort_asc: bool,
+    pub volume_sort: Option<(SortCol, bool)>,
+    pub volume_inspector_collapsed: bool,
     pub items: Vec<Entry>,
     pub all: Vec<Entry>,
     pub rows: Vec<ListRow>,
@@ -346,6 +348,8 @@ pub fn init(f: Fonts, ui_family: String, icon_family: String, body_weight: DWRIT
         in_downloads: false,
         sort_col: SortCol::Name,
         sort_asc: true,
+        volume_sort: None,
+        volume_inspector_collapsed: false,
         items: Vec::new(),
         all: Vec::new(),
         rows: Vec::new(),

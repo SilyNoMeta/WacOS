@@ -988,7 +988,9 @@ pub fn move_focus(vk: u16, shift: bool) {
     let c = content_rect();
     let row_h = if s().view == View::List { list_row_h() } else { cell_h() };
     let page = (((c.bottom - c.top) / row_h) as i32).max(1) * cols;
-    let t = if f < 0 {
+    let t = if crate::volumegrid::active() {
+        crate::volumegrid::layout().focus(vk, f, c.bottom - c.top)
+    } else if f < 0 {
         0
     } else {
         match vk {

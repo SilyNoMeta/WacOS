@@ -41,6 +41,9 @@ mod shellmenu;
 mod tags;
 mod thumbs;
 mod vistas;
+mod volumes;
+mod volume_inspector;
+mod volumegrid;
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -90,6 +93,7 @@ pub const T_WARMUP: usize = 9;
 pub const T_TAHOE: usize = 10;
 pub const T_DRIVES: usize = 11;
 pub const T_FRENTE: usize = 12;
+const T_VOLUME_SORT: usize = 13;
 pub const WM_APP_THUMB: u32 = WM_APP + 1;
 pub const WM_APP_CHANGE: u32 = WM_APP + 2;
 pub const WM_APP_SEARCH: u32 = WM_APP + 3;
@@ -331,7 +335,7 @@ fn apply_window_theme() {
         // medidas do tema (Sequoia: vídeo do Sequoia; Tahoe: guia, seção 42)
         s().tahoe_lay = tahoe;
         s().lay.side_row_h = if tahoe { 32.0 } else { 28.7 };
-        s().lay.side_hdr_h = if tahoe { 19.0 } else { 23.5 };
+        s().lay.side_hdr_h = if tahoe { 24.0 } else { Lay::default().side_hdr_h };
     }
     // Leopard: a barra "unified" do 10.5 tem 56; os botões descem para a segunda linha e a barra lateral começa abaixo
     let leo = !tahoe && leopard_theme();
@@ -480,6 +484,7 @@ unsafe fn render_gfx(dc: &ID2D1DeviceContext) {
         b.SetColor(&pal.bar); // tema escuro: barra um tom mais clara que a lista
         rt.FillRectangle(&rf(sw, 0.0, w_, s().lay.toolbar_h), &b);
     }
+    volume_inspector::draw(&rt, &pal, &b);
     b.SetColor(&pal.bar); // status também um tom mais claro; a barra de caminho fica na cor da lista
     rt.FillRectangle(&rf(sw, h - s().lay.status_h, w_, h), &b);
     if leo {
@@ -602,6 +607,7 @@ unsafe fn render(rt: &ID2D1RenderTarget) {
             cover::draw_list_header(rt, &pal, &b);
         }
     }
+    volume_inspector::draw(rt, &pal, &b);
     b.SetColor(&pal.bar); // status um tom mais claro
     rt.FillRectangle(&rf(sw, h - s().lay.status_h, w_, h), &b);
     if leo {
@@ -715,8 +721,15 @@ fn update_band(view_pt: Ponto) {
     let (a, e) = (s().band_start, s().band_end);
     let bx = rf(a.x.min(e.x), a.y.min(e.y), a.x.max(e.x), a.y.max(e.y));
     let hit = |r: RectF| r.left < bx.right && r.right > bx.left && r.top < bx.bottom && r.bottom > bx.top;
+    let volumes = volumegrid::active().then(volumegrid::layout);
     for i in 0..s().items.len() {
-        let h = if s().view == View::List { hit(cell_doc(i)) } else { hit(inflate(icon_doc(i), 2.0)) || hit(label_doc(i)) }; // lista: a linha inteira conta
+        let h = if let Some(grid) = &volumes {
+            hit(grid.card(i))
+        } else if s().view == View::List {
+            hit(cell_doc(i))
+        } else {
+            hit(inflate(icon_doc(i), 2.0)) || hit(label_doc(i))
+        };
         let base = s().band_base.get(i).copied().unwrap_or(false);
         let mods = s().band_mods;
         s().items[i].sel = if mods & MK_CONTROL.0 != 0 {
@@ -903,6 +916,10 @@ fn handle_key(vk: u16) -> bool {
         return true;
     }
     let ch = |c: u8| vk == c as u16;
+    if alt && !ctrl && !shift && ch(b'I') && volume_inspector::width() > 0.0 && !s().ql {
+        volume_inspector::toggle();
+        return true;
+    }
     if ctrl && ch(b'J') {
         s().view_opts = !s().view_opts;
         invalidate();
@@ -1305,7 +1322,7 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             let d = cursor_dip();
             let txt = (hit_tool(d) == TB_SEARCH as i32 && search_expanded()) || (s().rename_idx >= 0 && inr(&rename_rect(), d));
             let edge = s().side_resize || COL_DRAG.get().0 || (over_side_edge(d) && !s().ql) || (!s().ql && na_divisoria_coluna(d));
-            let _ = SetCursor(LoadCursorW(None, if edge { IDC_SIZEWE } else if txt { IDC_IBEAM } else { IDC_ARROW }).unwrap_or_default());
+            let _ = SetCursor(LoadCursorW(None, if edge { IDC_SIZEWE } else if txt { IDC_IBEAM } else if volume_inspector::hovering_toggle(d) && !s().ql { IDC_HAND } else { IDC_ARROW }).unwrap_or_default());
             return LRESULT(1);
         }
         WM_MOUSEMOVE => {
@@ -1340,6 +1357,9 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         WM_LBUTTONDBLCLK => {
             let _ = KillTimer(h, T_SLOWRENAME);
             let p = to_dip(l);
+            if volume_inspector::contains(p) {
+                return LRESULT(0);
+            }
             if s().ql && inr(&quicklook::ql_panel(), p) {
                 return LRESULT(0);
             }
@@ -1387,6 +1407,9 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                 let mut cp = sp;
                 let _ = ScreenToClient(h, &mut cp);
                 let d = pt(cp.x as f32 / s().scale, cp.y as f32 / s().scale);
+                if volume_inspector::contains(d) {
+                    return LRESULT(0);
+                }
                 if d.y < s().lay.toolbar_h && d.x >= s().lay.sidebar_w {
                     return DefWindowProcW(h, m, w, l);
                 }
@@ -1455,6 +1478,15 @@ unsafe extern "system" fn wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             let r = Box::from_raw(l.0 as *mut thumbs::Resultado);
             if let Some(rt) = target_rt() {
                 take_thumb(&rt, *r);
+                invalidate();
+            }
+            return LRESULT(0);
+        }
+        volumes::WM_APP_VOLUMES => {
+            if volumes::current_update(w.0) {
+                if s().volume_sort.is_some() {
+                    set_timer(T_VOLUME_SORT, 100);
+                }
                 invalidate();
             }
             return LRESULT(0);
@@ -1720,9 +1752,19 @@ unsafe fn on_lbutton_down(h: HWND, w: WPARAM, l: LPARAM) {
         invalidate();
         return;
     }
+    if volume_inspector::click(p) {
+        return;
+    }
     if let Some(hc) = hit_header(p) {
         // cabeçalho da lista: ordena (de novo na mesma coluna inverte); datas e tamanhos: maior primeiro
-        if hc == s().sort_col {
+        if matches!(hc, SortCol::FreeSpace | SortCol::Usage) {
+            let (col, asc) = current_sort();
+            s().volume_sort = Some((hc, hc == col && !asc));
+            opcoes::resort_items();
+            return;
+        }
+        let changed_volume_sort = s().volume_sort.is_some() && s().tag_view == VIEW_COMPUTER;
+        if hc == s().sort_col && !changed_volume_sort {
             s().sort_asc = !s().sort_asc;
         } else {
             s().sort_col = hc;
@@ -2004,6 +2046,14 @@ unsafe fn on_wheel(h: HWND, w: WPARAM, l: LPARAM) {
 }
 unsafe fn on_timer(h: HWND, id: usize) {
     match id {
+        T_VOLUME_SORT => {
+            if s().tag_view != VIEW_COMPUTER || s().volume_sort.is_none() {
+                let _ = KillTimer(h, T_VOLUME_SORT);
+            } else if GetCapture() != h && s().rename_idx < 0 && s().slow_rename_idx < 0 {
+                let _ = KillTimer(h, T_VOLUME_SORT);
+                opcoes::resort_items();
+            }
+        }
         T_DRIVES => {
             let _ = KillTimer(h, T_DRIVES);
             lateral::build_sidebar();
@@ -2502,6 +2552,12 @@ fn apply_launch(l: &Launch) {
     navigate(&l.start, false, &l.select_arg, false);
     if l.start_tag >= 0 {
         vistas::navigate_tag(l.start_tag);
+        if l.start_tag == VIEW_COMPUTER && !l.select_arg.is_empty() {
+            if let Some(index) = s().items.iter().position(|e| same_path(&e.path, &l.select_arg) || e.label.eq_ignore_ascii_case(&l.select_arg)) {
+                select_only(index as i32);
+                ensure_visible(index as i32);
+            }
+        }
     }
     for t in &l.extra_tabs {
         painel::new_tab(t);

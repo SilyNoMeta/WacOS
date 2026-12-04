@@ -15,18 +15,24 @@ use crate::estado::*;
 use crate::vistas::child_items;
 
 pub unsafe fn draw_list_header(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1SolidColorBrush) {
-    let (sw, _) = client_dip();
+    let sw = content_rect().right;
     let k = cols();
     let sbw = s().lay.sidebar_w;
     let (top, bottom) = (top_h(), top_h() + s().lay.header_h);
     let bb = br(b);
-    let cols_: [(SortCol, &str, f32, f32, bool, bool); 5] = [
+    let computer = s().tag_view == VIEW_COMPUTER;
+    let (sort_col, sort_asc) = current_sort();
+    let cols_: &[(SortCol, &str, f32, f32, bool, bool)] = if computer { &[
+        (SortCol::Name, "Nome", k.name_l + 20.0, k.name_r + 4.0, false, true),
+        (SortCol::FreeSpace, "Espaço livre", k.size_l - 2.0, k.size_r, true, true),
+        (SortCol::Usage, "Ocupação", k.kind_l - 2.0, k.kind_r, true, true),
+    ] } else { &[
         (SortCol::Name, "Nome", k.name_l + 20.0, k.name_r, false, true), // no Finder o título começa sobre o ícone
         (SortCol::Size, "Tamanho", k.size_l, k.size_r, true, k.size),
         (SortCol::Kind, "Tipo", k.kind_l, k.kind_r, false, k.kind),
         (SortCol::Date, "Data de Modificação", k.date_l, k.date_r, false, k.date),
         (SortCol::Created, "Data de Criação", k.cr_l, k.cr_r, false, k.created),
-    ];
+    ] };
     if !s().tahoe && crate::leopard_theme() {
         // Leopard: faixa branca com degradê leve, fio cinza embaixo, divisórias de cima a baixo e o ▲/▼ cheio
         if let Some(lb) = gradient(rt, &[(0.0, col(1.0, 1.0, 1.0, 1.0)), (1.0, col(0.92, 0.92, 0.92, 1.0))], pt(0.0, top), pt(0.0, bottom)) {
@@ -35,17 +41,17 @@ pub unsafe fn draw_list_header(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1S
         b.SetColor(&col(0.62, 0.62, 0.62, 1.0));
         rt.DrawLine(pt(sbw, bottom - 0.5), pt(sw, bottom - 0.5), b, 1.0, None);
         let tfh = s().f.leo_header.clone();
-        for (id, t, l, r, _, show) in cols_ {
+        for &(id, t, l, r, _, show) in cols_ {
             if !show {
                 continue;
             }
             let l = if id == SortCol::Name { k.name_l + 20.0 } else { l };
             b.SetColor(&col(0.0, 0.0, 0.0, 0.88));
             text(rt, &tr(t), &tfh, rf(l, top, r - 16.0, bottom), &bb);
-            if id == s().sort_col {
+            if id == sort_col {
                 let (ax, cy) = (r - 12.0, (top + bottom) / 2.0);
                 b.SetColor(&col(0.25, 0.25, 0.25, 1.0));
-                if s().sort_asc {
+                if sort_asc {
                     fill_poly(rt, &bb, &[pt(ax - 3.5, cy + 2.0), pt(ax + 3.5, cy + 2.0), pt(ax, cy - 2.5)]);
                 } else {
                     fill_poly(rt, &bb, &[pt(ax - 3.5, cy - 2.0), pt(ax + 3.5, cy - 2.0), pt(ax, cy + 2.5)]);
@@ -63,18 +69,18 @@ pub unsafe fn draw_list_header(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1S
     rt.DrawLine(pt(sbw, bottom - 0.5), pt(sw, bottom - 0.5), b, 1.0, None);
     let f = &s().f;
     let (th, thl, thr) = (f.header.clone(), f.header_l.clone(), f.header_r.clone());
-    for (id, t, l, r, right, show) in cols_ {
+    for &(id, t, l, r, right, show) in cols_ {
         if !show {
             continue;
         }
         b.SetColor(&if id == SortCol::Name { pal.text } else { pal.text2 }); // só o título da primeira coluna em destaque
         let rr_ = rf(l, top, if right { r - 14.0 } else { r }, bottom);
         text(rt, &tr(t), if right { &thr } else if id == SortCol::Name { &th } else { &thl }, rr_, &bb);
-        if id == s().sort_col {
+        if id == sort_col {
             // seta ˄/˅ do lado direito da coluna
             let (ax, cy) = (if right { r - 6.0 } else { r - 12.0 }, (top + bottom) / 2.0);
             b.SetColor(&pal.text2);
-            if s().sort_asc {
+            if sort_asc {
                 line(rt, &bb, ax - 3.0, cy + 1.5, ax, cy - 1.5, 1.3);
                 line(rt, &bb, ax, cy - 1.5, ax + 3.0, cy + 1.5, 1.3);
             } else {
@@ -110,6 +116,7 @@ pub unsafe fn draw_list_rows(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Sol
     let (tf_row, tf_row_r, tf_group) = (f.row.clone(), f.row_r.clone(), f.group.clone());
     let (mut n, mut last_bottom) = (0, 0.0);
     let active = s().win_active;
+    let computer = s().tag_view == VIEW_COMPUTER;
     let rows = s().rows.clone();
     for row in &rows {
         last_bottom = row.y + row.h;
@@ -130,8 +137,14 @@ pub unsafe fn draw_list_rows(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Sol
         let i = row.item as usize;
         let e = s().items[i].clone();
         let rr_ = rf(c.left + 8.0, top, c.right - 8.0, bottom);
-        let sel_active = e.sel && active;
-        if e.sel && leo {
+        let sel_active = e.sel && active && !computer;
+        if e.sel && computer {
+            let a = pal.accent;
+            fill_rr(rt, b, rr_, 5.0, if active { col(a.r, a.g, a.b, if dark { 0.18 } else { 0.10 }) } else { pal.inactive_sel });
+            if active {
+                stroke_rr(rt, b, inflate(rr_, -0.5), 5.0, col(a.r, a.g, a.b, if dark { 0.40 } else { 0.30 }), 1.0);
+            }
+        } else if e.sel && leo {
             // Leopard: a faixa azul de ponta a ponta (cinza com a janela inativa)
             b.SetColor(&if active { rgb(56, 117, 215, 1.0) } else { rgb(212, 212, 212, 1.0) });
             rt.FillRectangle(&rf(c.left, top, c.right, bottom), b);
@@ -145,7 +158,11 @@ pub unsafe fn draw_list_rows(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Sol
             stroke_rr(rt, b, inflate(rr_, -1.0), 5.0, pal.accent, 2.0);
         }
         n += 1;
-        draw_entry_icon(rt, &e, to_view(icon_doc(i)), b);
+        if computer {
+            crate::volumegrid::draw_volume_icon(rt, pal, b, &e, to_view(icon_doc(i)));
+        } else {
+            draw_entry_icon(rt, &e, to_view(icon_doc(i)), b);
+        }
         let main = if sel_active { col(1.0, 1.0, 1.0, 1.0) } else { pal.text };
         let second = if sel_active {
             col(1.0, 1.0, 1.0, 0.85)
@@ -168,6 +185,32 @@ pub unsafe fn draw_list_rows(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Sol
             }
         }
         b.SetColor(&second);
+        if computer {
+            let volume = crate::volumes::volume(&e.path);
+            if volume.as_ref().is_some_and(|v| v.read_only) {
+                text(rt, &tr("Somente leitura"), &tf_row_r, rf(k.size_l, top, k.kind_r - 14.0, bottom), &bb);
+                continue;
+            }
+            let space = volume.and_then(|v| v.space);
+            let free = space.map(|v| crate::volumes::bytes(v.free)).unwrap_or_else(|| "—".into());
+            let usage = space.map(|v| format!("{} %", v.percent())).unwrap_or_else(|| "—".into());
+            text(rt, &free, &tf_row_r, rf(k.size_l, top, k.size_r - 14.0, bottom), &bb);
+            text(rt, &usage, &tf_row_r, rf(k.kind_l, top, k.kind_r - 14.0, bottom), &bb);
+            if let Some(space) = space {
+                let bar_left = k.kind_l + 2.0;
+                let bar_right = k.kind_r - 14.0 - text_width(&usage, &tf_row_r) - 8.0;
+                if bar_right - bar_left >= 14.0 {
+                    let y = (top + bottom) / 2.0;
+                    fill_rr(rt, b, rf(bar_left, y - 2.0, bar_right, y + 2.0), 2.0, pal.line);
+                    let filled = (bar_right - bar_left) * space.fraction();
+                    if filled > 0.0 {
+                        let ink = if space.low() { crate::volume_inspector::usage_color(pal, space) } else { pal.text2 };
+                        fill_rr(rt, b, rf(bar_left, y - 2.0, bar_left + filled, y + 2.0), 2.0, ink);
+                    }
+                }
+            }
+            continue;
+        }
         if k.size {
             text(rt, &size_text(&e), &tf_row_r, rf(k.size_l, top, k.size_r - 14.0, bottom), &bb);
         }
@@ -498,6 +541,10 @@ pub unsafe fn draw_gallery_view(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1
     }
 }
 pub unsafe fn draw_icon_grid(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1SolidColorBrush) {
+    if crate::volumegrid::active() {
+        crate::volumegrid::draw(rt, pal, b);
+        return;
+    }
     let (_, sh) = client_dip();
     let cols_ = columns();
     let ch = cell_h();
@@ -532,16 +579,6 @@ pub unsafe fn draw_icon_grid(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1Sol
                 b.SetColor(&pal.text);
             }
             rt.DrawTextLayout(pt(lr.left, lr.top), &tl, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            if s().tag_view == VIEW_COMPUTER {
-                // discos: o espaço livre embaixo do nome, em azul (issue #60)
-                let info = drive_info_k(&e.path, true);
-                if !info.is_empty() && m.lineCount == 1 {
-                    let _ = tf_label.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                    b.SetColor(&pal.accent);
-                    let y = lr.top + m.top + m.height + 1.0;
-                    text(rt, &info, &tf_label, rf(lr.left, y, lr.right, y + m.height * 2.0 + 2.0), &br(b));
-                }
-            }
             let dots = tag_dots_width(e.tags);
             if dots > 0.0 {
                 // etiquetas antes da primeira linha do nome

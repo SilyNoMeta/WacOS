@@ -259,6 +259,12 @@ pub fn select_only(i: i32) {
 }
 pub fn select_range(mut a_: i32, mut b: i32) {
     clear_sel();
+    if crate::volumegrid::active() {
+        for i in crate::volumegrid::layout().range(a_, b) {
+            s().items[i].sel = true;
+        }
+        return;
+    }
     if a_ > b {
         std::mem::swap(&mut a_, &mut b);
     }
