@@ -1,5 +1,6 @@
 use comum::windows::Win32::Graphics::Direct2D::Common::*;
 use comum::windows::Win32::Graphics::Direct2D::*;
+use comum::windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING_CHARACTER;
 use comum::*;
 
 use crate::base::{client_dip, content_rect, ensure_visible, inr, set_scroll, single_selected, top_h, View, VIEW_COMPUTER};
@@ -143,6 +144,22 @@ unsafe fn draw_details(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1SolidColo
     b.SetColor(&pal.text);
     text(rt, &e.label, &tf_header, rf(left + 30.0, title_y, right, title_y + 24.0), &bb);
 
+    if volume.as_ref().is_some_and(|v| v.kind == VolumeKind::Cloud) {
+        let y = title_y + 30.0;
+        b.SetColor(&pal.text2);
+        text(rt, &label("Armazenamento na Nuvem"), &tf, rf(left, y, right, y + 22.0), &bb);
+        b.SetColor(&pal.line);
+        line(rt, &bb, left, y + 30.0, right, y + 30.0, 1.0);
+        b.SetColor(&pal.text2);
+        text(rt, &label("Localização"), &tf_header, rf(left, y + 36.0, right, y + 56.0), &bb);
+        if let Ok(path) = app2d::dw().CreateTextLayout(&w(&e.path), &tf, right - left, (area.bottom - y - 56.0).max(0.0)) {
+            let _ = path.SetWordWrapping(DWRITE_WORD_WRAPPING_CHARACTER);
+            b.SetColor(&pal.text);
+            rt.DrawTextLayout(pt(left, y + 56.0), &path, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        return;
+    }
+
     let space = volume.as_ref().and_then(|v| v.space);
     let meter_y = title_y + 65.0;
     let unavailable = label("Espaço indisponível");
@@ -162,7 +179,7 @@ unsafe fn draw_details(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1SolidColo
         Some(VolumeKind::Removable) => label("Disco externo"),
         Some(VolumeKind::Network) => label("Disco de rede"),
         Some(VolumeKind::Optical) => label("Unidade óptica"),
-        None => "—".into(),
+        Some(VolumeKind::Cloud) | None => "—".into(),
     };
     let rows = [
         ("Capacidade", display(space.map(|v| v.total))),

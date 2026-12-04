@@ -36,7 +36,9 @@ fn ext_lower(p: &str) -> String {
 }
 pub fn run_verb(verb: &str) {
     let mut paths = selected_paths();
-    if paths.is_empty() {
+    if paths.is_empty()
+        || (matches!(verb, "cut" | "delete") && paths.iter().any(|path| volumes::is_cloud_location(path)))
+    {
         return;
     }
     let folder = if s().folder.is_empty() { parent(&paths[0]) } else { s().folder.clone() };
@@ -115,7 +117,7 @@ fn show_volume_menu(root: &str, screen: POINT, allow_eject: bool) {
     let root_w = wz(root);
     let kind = volumes::volume(root)
         .map(|volume| volume.kind)
-        .or_else(|| VolumeKind::from_drive_type(unsafe { GetDriveTypeW(pc(&root_w)) }));
+        .or_else(|| volumes::drive_key(root).and_then(|_| VolumeKind::from_drive_type(unsafe { GetDriveTypeW(pc(&root_w)) })));
     let mut items = vec![
         Item::new(tr("Abrir no Finder"), 1).icon(0xE8E5),
         Item::new(tr("Propriedades"), 2).icon(0xE946),

@@ -16,7 +16,7 @@ use comum::windows::Win32::System::WindowsProgramming::{DRIVE_CDROM, DRIVE_FIXED
 use comum::windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use comum::*;
 
-use crate::base::VIEW_COMPUTER;
+use crate::base::{same_path, VIEW_COMPUTER};
 use crate::estado::s;
 
 pub const WM_APP_VOLUMES: u32 = WM_APP + 8;
@@ -26,6 +26,7 @@ pub enum VolumeKind {
     Fixed,
     Removable,
     Network,
+    Cloud,
     Optical,
 }
 
@@ -97,6 +98,7 @@ pub fn compare_space(a: Option<Space>, b: Option<Space>, usage: bool, ascending:
 struct Cache {
     generation: usize,
     entries: HashMap<u8, Volume>,
+    cloud_paths: Vec<String>,
 }
 
 fn cache() -> &'static Mutex<Cache> {
@@ -112,8 +114,21 @@ pub fn drive_key(path: &str) -> Option<u8> {
 }
 
 pub fn volume(path: &str) -> Option<Volume> {
-    let key = drive_key(path)?;
-    cache().lock().unwrap().entries.get(&key).cloned()
+    let cache = cache().lock().unwrap();
+    if let Some(key) = drive_key(path) {
+        return cache.entries.get(&key).cloned();
+    }
+    // O espaço e formato do disco local não descrevem o armazenamento do provedor.
+    cache.cloud_paths.iter().any(|root| same_path(root, path)).then_some(Volume {
+        kind: VolumeKind::Cloud,
+        space: None,
+        format: None,
+        read_only: false,
+    })
+}
+
+pub fn is_cloud_location(path: &str) -> bool {
+    s().tag_view == VIEW_COMPUTER && volume(path).is_some_and(|v| v.kind == VolumeKind::Cloud)
 }
 
 unsafe fn external_bus(path: &str) -> bool {
@@ -161,10 +176,11 @@ fn query(path: &str, kind: VolumeKind) -> Volume {
     }
 }
 
-pub fn refresh(drives: Vec<(String, VolumeKind)>) {
+pub fn refresh(drives: Vec<(String, VolumeKind)>, cloud_paths: Vec<String>) {
     let generation = {
         let mut cache = cache().lock().unwrap();
         cache.generation += 1;
+        cache.cloud_paths = cloud_paths;
         let previous = std::mem::take(&mut cache.entries);
         for (path, kind) in &drives {
             let key = drive_key(path).unwrap();

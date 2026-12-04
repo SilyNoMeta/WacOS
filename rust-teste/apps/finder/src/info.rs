@@ -267,7 +267,7 @@ unsafe fn current_user_sid() -> Vec<u8> {
     }
     let mut n = 0u32;
     let _ = GetTokenInformation(tok, TokenUser, None, 0, &mut n);
-    let mut buf = vec![0u8; n as usize];
+    let mut buf = vec![0usize; (n as usize).div_ceil(std::mem::size_of::<usize>())];
     let mut out = Vec::new();
     if n > 0 && GetTokenInformation(tok, TokenUser, Some(buf.as_mut_ptr() as *mut c_void), n, &mut n).is_ok() {
         let s_ = (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid;
@@ -275,6 +275,15 @@ unsafe fn current_user_sid() -> Vec<u8> {
     }
     let _ = CloseHandle(tok);
     out
+}
+pub(crate) fn current_user_sid_string() -> Option<String> {
+    unsafe {
+        let sid = current_user_sid();
+        if sid.is_empty() {
+            return None;
+        }
+        sid_string(PSID(sid.as_ptr() as *mut c_void))
+    }
 }
 fn gather_perms(inf: &mut Info) {
     inf.perms.clear();

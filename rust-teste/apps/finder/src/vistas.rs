@@ -56,7 +56,15 @@ pub fn load_tag_items() {
             volumes.push((root.clone(), kind));
             s().all.push(Entry { label: name.clone(), name, path: root, dir: true, ..Default::default() });
         }
-        crate::volumes::refresh(volumes);
+        let mut cloud_paths = Vec::new();
+        for (label, path) in crate::lateral::proton_drive() {
+            if volumes.iter().any(|(root, _)| same_path(root, &path)) {
+                continue;
+            }
+            cloud_paths.push(path.clone());
+            s().all.push(Entry { label: label.clone(), name: label, path, dir: true, ..Default::default() });
+        }
+        crate::volumes::refresh(volumes, cloud_paths);
         return;
     }
     for p in tags::tagged(tv as usize) {
@@ -295,6 +303,9 @@ pub fn open_selection() {
 // ---- renomear e nova pasta
 pub fn start_rename(i: i32) {
     if i < 0 || i as usize >= s().items.len() {
+        return;
+    }
+    if crate::volumes::is_cloud_location(&s().items[i as usize].path) {
         return;
     }
     select_only(i);

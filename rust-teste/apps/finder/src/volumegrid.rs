@@ -37,17 +37,17 @@ pub struct Grid {
 }
 
 impl Grid {
-    fn new(content: RectF, icon_size: f32, external: impl IntoIterator<Item = bool>) -> Self {
-        let (mut internal, mut external_items) = (Vec::new(), Vec::new());
-        for (i, external) in external.into_iter().enumerate() {
-            if external {
-                external_items.push(i);
-            } else {
-                internal.push(i);
+    fn new(content: RectF, icon_size: f32, kinds: impl IntoIterator<Item = VolumeKind>) -> Self {
+        let (mut internal, mut external, mut network) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, kind) in kinds.into_iter().enumerate() {
+            match kind {
+                VolumeKind::Fixed => internal.push(i),
+                VolumeKind::Removable | VolumeKind::Optical => external.push(i),
+                VolumeKind::Network | VolumeKind::Cloud => network.push(i),
             }
         }
         let mut grid = Self {
-            cards: vec![rf(0.0, 0.0, 0.0, 0.0); internal.len() + external_items.len()],
+            cards: vec![rf(0.0, 0.0, 0.0, 0.0); internal.len() + external.len() + network.len()],
             headings: Vec::new(),
             rows: Vec::new(),
             height: 0.0,
@@ -61,7 +61,8 @@ impl Grid {
         let mut y = PAD;
         for (items, title) in [
             (internal, "Discos internos"),
-            (external_items, "Discos externos"),
+            (external, "Discos externos"),
+            (network, "Locais de Rede"),
         ] {
             if items.is_empty() {
                 continue;
@@ -174,7 +175,7 @@ pub fn layout() -> Grid {
         s().icon,
         s().items
             .iter()
-            .map(|e| volumes::volume(&e.path).is_some_and(|v| v.kind != VolumeKind::Fixed)),
+            .map(|e| volumes::volume(&e.path).map_or(VolumeKind::Fixed, |v| v.kind)),
     )
 }
 
@@ -242,6 +243,10 @@ pub unsafe fn draw_volume_icon(
             rt.FillEllipse(&ell(p(0.22, 0.49), size * 0.047, size * 0.047), b);
         }
         Some(VolumeKind::Network) => draw_glyph(rt, 0xE968, r, &br(b), None), // Rede
+        Some(VolumeKind::Cloud) => {
+            b.SetColor(&pal.accent);
+            draw_glyph(rt, 0xE753, r, &br(b), None);
+        }
         Some(VolumeKind::Optical) => {
             let center = p(0.5, 0.5);
             let radius = size * 0.42;
@@ -418,7 +423,9 @@ pub unsafe fn draw(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1SolidColorBru
                 &br(b),
             );
         } else {
-            let key = if read_only {
+            let key = if volume.is_some_and(|v| v.kind == VolumeKind::Cloud) {
+                "Armazenamento na Nuvem"
+            } else if read_only {
                 "Somente leitura"
             } else {
                 "Espaço indisponível"
@@ -438,10 +445,11 @@ pub unsafe fn draw(rt: &ID2D1RenderTarget, pal: &Palette, b: &ID2D1SolidColorBru
 #[cfg(test)]
 mod tests {
     use super::*;
+    use VolumeKind::{Cloud, Fixed, Network, Removable};
 
     #[test]
     fn headings_and_gaps_are_outside_cards() {
-        let wide = Grid::new(rf(150.0, 0.0, 860.0, 480.0), 64.0, [true, false, false]);
+        let wide = Grid::new(rf(150.0, 0.0, 860.0, 480.0), 64.0, [Removable, Fixed, Fixed]);
         let fixed = wide.card(1);
         let external = wide.card(0);
         assert!(external.top > wide.card(2).bottom);
@@ -456,12 +464,12 @@ mod tests {
         let wide = Grid::new(
             rf(150.0, 0.0, 860.0, 480.0),
             64.0,
-            [true, false, false, false],
+            [Removable, Fixed, Fixed, Fixed],
         );
         let narrow = Grid::new(
             rf(150.0, 0.0, 400.0, 480.0),
             64.0,
-            [true, false, false, false],
+            [Removable, Fixed, Fixed, Fixed],
         );
         assert_eq!(wide.focus(0x24, 0, 480.0), 1);
         assert_eq!(wide.focus(0x25, 0, 480.0), 3);
@@ -479,13 +487,24 @@ mod tests {
     #[test]
     fn slider_changes_density_without_changing_card_indices() {
         let content = rf(150.0, 0.0, 830.0, 480.0);
-        let compact = Grid::new(content, 32.0, [false, false, false, false]);
-        let large = Grid::new(content, 160.0, [false, false, false, false]);
+        let compact = Grid::new(content, 32.0, [Fixed; 4]);
+        let large = Grid::new(content, 160.0, [Fixed; 4]);
         assert_eq!(compact.card(0).top, compact.card(2).top);
         assert!(large.card(2).top > large.card(0).bottom);
         assert!(large.height > compact.height);
         let card = large.card(2);
         assert_eq!(large.hit(pt(card.left + 5.0, card.top + 5.0)), 2);
         assert_eq!(large.focus(0x28, 0, 480.0), 2);
+    }
+
+    #[test]
+    fn network_locations_group_cloud_with_mapped_drives() {
+        let content = rf(150.0, 0.0, 860.0, 480.0);
+        let grid = Grid::new(content, 64.0, [Cloud, Removable, Network, Fixed]);
+        assert_eq!(grid.headings.iter().map(|(_, title)| *title).collect::<Vec<_>>(),
+            ["Discos internos", "Discos externos", "Locais de Rede"]);
+        assert_eq!(grid.card(0).top, grid.card(2).top);
+        assert!(grid.card(0).top > grid.card(1).bottom);
+        assert_eq!(grid.range(3, 2), vec![3, 1, 0, 2]);
     }
 }

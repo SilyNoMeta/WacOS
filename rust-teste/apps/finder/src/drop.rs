@@ -415,12 +415,17 @@ pub fn start_drag_out() {
         return;
     }
     let Ok(d) = shellmenu::get_ui_object::<IDataObject>(s().hwnd, &paths) else { return };
+    let effects = if paths.iter().any(|path| crate::volumes::is_cloud_location(path)) {
+        DROPEFFECT_COPY | DROPEFFECT_LINK
+    } else {
+        DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK
+    };
     unsafe {
         let _ = ReleaseCapture();
         s().drag = Drag::None;
         attach_drag_image(&d, &paths[0]);
         s().own_drag = true;
-        let _ = SHDoDragDrop(s().hwnd, &d, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+        let _ = SHDoDragDrop(s().hwnd, &d, None, effects);
         s().own_drag = false;
     }
     set_drop_feedback(&spot());

@@ -1,6 +1,7 @@
 // Traduções que entraram no main depois do ponto do porte (4d4a898..88055ba), lidas pelo build.rs junto com src/comum
 { L"Discos internos", L"Disques internes" },
 { L"Discos externos", L"Disques externes" },
+{ L"Locais de Rede", L"Emplacements réseau" },
 { L"Disco interno", L"Disque interne" },
 { L"Disco externo", L"Disque externe" },
 { L"Disco de rede", L"Lecteur réseau" },

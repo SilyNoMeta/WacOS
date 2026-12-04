@@ -54,7 +54,7 @@ pub struct SideEntry {
     pub tag: i32,
     /// favorito: posição em favs (editável)
     pub fav: i32,
-    /// PR #343: serviço de nuvem (0 nenhum, 1 OneDrive, 2 iCloud Drive, 3 Google Drive): o ícone da marca
+    /// Serviço de nuvem (0 nenhum, 1 OneDrive, 2 iCloud Drive, 3 Google Drive, 4 Proton Drive).
     pub cloud: u8,
 }
 
@@ -442,7 +442,14 @@ fn sort_entries(items: &mut Vec<Entry>, gb: GroupBy, (col, asc): (SortCol, bool)
         }
         use std::cmp::Ordering::*;
         let mut c = match col {
-            SortCol::Letter if computer => crate::volumes::drive_key(&a.path).cmp(&crate::volumes::drive_key(&b.path)),
+            SortCol::Letter if computer => {
+                match (crate::volumes::drive_key(&a.path), crate::volumes::drive_key(&b.path)) {
+                    (Some(a), Some(b)) => a.cmp(&b),
+                    (Some(_), None) => return Less,
+                    (None, Some(_)) => return Greater,
+                    (None, None) => Equal,
+                }
+            }
             SortCol::Name | SortCol::Letter => {
                 // fora de "Este Computador" a ordem por letra vira a por nome
                 if a.dir != b.dir && gb == GroupBy::None {
@@ -509,6 +516,23 @@ mod tests {
         assert_eq!(letters(&drives), b"EDC");
         sort_entries(&mut drives, GroupBy::None, DEFAULT_VOLUME_SORT, true);
         assert_eq!(letters(&drives), b"CDE");
+    }
+
+    #[test]
+    fn letter_sort_keeps_folder_backed_locations_after_drive_letters() {
+        let mut items: Vec<_> = [
+            (r"C:\Users\Me\Proton Drive", "Proton Drive"),
+            (r"D:\", "Archive"),
+            (r"C:\", "System"),
+        ]
+        .into_iter()
+        .map(|(path, label)| Entry { path: path.into(), label: label.into(), dir: true, ..Default::default() })
+        .collect();
+        for ascending in [true, false] {
+            sort_entries(&mut items, GroupBy::None, (SortCol::Letter, ascending), true);
+            assert_eq!(items[0].path, if ascending { r"C:\" } else { r"D:\" });
+            assert_eq!(items[2].label, "Proton Drive");
+        }
     }
 }
 /// Linhas da lista: cabeçalhos de grupo e itens, com a posição vertical de cada uma.

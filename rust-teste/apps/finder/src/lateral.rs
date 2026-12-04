@@ -127,12 +127,90 @@ fn google_drive() -> Vec<(String, String, u8)> {
     }
     out
 }
+pub(crate) fn proton_drive() -> Vec<(String, String)> {
+    use comum::windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use comum::windows::Win32::System::Registry::*;
+
+    fn read_string(key: HKEY, subkey: PCWSTR, value: PCWSTR) -> Option<String> {
+        let mut bytes = 0;
+        unsafe {
+            let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+            if RegGetValueW(key, subkey, value, flags, None, None, Some(&mut bytes)) != ERROR_SUCCESS
+                || bytes == 0
+            {
+                return None;
+            }
+            let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+            if RegGetValueW(key, subkey, value, flags, None, Some(buf.as_mut_ptr().cast()), Some(&mut bytes)) != ERROR_SUCCESS {
+                return None;
+            }
+            Some(from_w(&buf))
+        }
+    }
+
+    let Some(sid) = crate::info::current_user_sid_string() else { return Vec::new() };
+    let sid = wz(&sid);
+    let mut manager = HKEY::default();
+    let mut roots: Vec<(String, String)> = Vec::new();
+    unsafe {
+        // A inscrição do provedor é global, mas UserSyncRoots guarda um caminho por SID.
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager"),
+            0,
+            KEY_READ,
+            &mut manager,
+        ).is_err() {
+            return roots;
+        }
+        for i in 0.. {
+            // Nomes de chaves de registro têm até 255 caracteres.
+            let mut key = [0u16; 256];
+            let mut len = key.len() as u32;
+            let result = RegEnumKeyExW(manager, i, PWSTR(key.as_mut_ptr()), &mut len, None, PWSTR::null(), None, None);
+            if result == ERROR_MORE_DATA {
+                continue;
+            }
+            if result != ERROR_SUCCESS {
+                break;
+            }
+            let name = String::from_utf16_lossy(&key[..len as usize]);
+            if !name.split('!').next().is_some_and(|p| p.eq_ignore_ascii_case("ProtonDrive")) {
+                continue;
+            }
+            let user_roots = wz(&format!(r"{name}\UserSyncRoots"));
+            let Some(mut path) = read_string(manager, pc(&user_roots), pc(&sid)) else { continue };
+            path = path.replace('/', "\\");
+            while path.len() > 3 && path.ends_with('\\') {
+                path.pop();
+            }
+            if !std::path::Path::new(&path).is_absolute() || !is_dir(&path)
+                || roots.iter().any(|(_, p)| same_path(p, &path))
+            {
+                continue;
+            }
+            let provider = wz(&name);
+            let label = read_string(manager, pc(&provider), w!("DisplayNameResource"))
+                .filter(|s| !s.trim().is_empty() && !s.starts_with('@'))
+                .unwrap_or_else(|| "Proton Drive".into());
+            roots.push((label, path));
+        }
+        let _ = RegCloseKey(manager);
+    }
+    roots
+}
+
 pub fn pastas_nuvem() -> Vec<(String, String, u8)> {
     let mut v = icloud();
     v.extend(google_drive());
     let od = known_folder(&FOLDERID_SkyDrive);
     if !od.is_empty() && std::path::Path::new(&od).exists() {
         v.push(("OneDrive".to_string(), od, 1));
+    }
+    for (label, path) in proton_drive() {
+        if !v.iter().any(|(_, p, _)| same_path(p, &path)) {
+            v.push((label, path, 4));
+        }
     }
     v
 }
