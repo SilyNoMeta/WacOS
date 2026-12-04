@@ -112,7 +112,7 @@ pub fn open_new_window(folder: &str) {
     shell_open(&exe, Some(&format!("\"{folder}\"")));
 }
 
-fn show_volume_menu(root: &str, screen: POINT, allow_eject: bool) {
+fn show_volume_menu(root: &str, screen: POINT, single_volume: bool) {
     let hwnd = s().hwnd;
     let root_w = wz(root);
     let kind = volumes::volume(root)
@@ -122,7 +122,18 @@ fn show_volume_menu(root: &str, screen: POINT, allow_eject: bool) {
         Item::new(tr("Abrir no Finder"), 1).icon(0xE8E5),
         Item::new(tr("Propriedades"), 2).icon(0xE946),
     ];
-    if allow_eject && matches!(kind, Some(VolumeKind::Removable | VolumeKind::Optical)) && ctxmenu::tem_verbo(root, "eject") {
+    let maintenance = if single_volume && volumes::drive_key(root).is_some()
+        && matches!(kind, Some(VolumeKind::Fixed | VolumeKind::Removable))
+    {
+        std::env::current_exe().ok().map(|exe| exe.with_file_name(nomes::EXE_MAINTENANCE))
+            .filter(|exe| exe.is_file())
+    } else {
+        None
+    };
+    if maintenance.is_some() {
+        items.push(Item::new("Entretenir ce disque…", 4).icon(0xE74D));
+    }
+    if single_volume && matches!(kind, Some(VolumeKind::Removable | VolumeKind::Optical)) && ctxmenu::tem_verbo(root, "eject") {
         items.push(Item::new(tr("Ejetar"), 3));
     }
     let failed = match ctxmenu::show_items(hwnd, screen, &items) {
@@ -132,6 +143,7 @@ fn show_volume_menu(root: &str, screen: POINT, allow_eject: bool) {
         }
         2 => !unsafe { SHObjectProperties(hwnd, SHOP_FILEPATH, pc(&root_w), PCWSTR::null()) }.as_bool(),
         3 => ctxmenu::executar_verbo(hwnd, root, "eject").is_err(),
+        4 => maintenance.is_some_and(|exe| std::process::Command::new(exe).args(["--drive", root]).spawn().is_err()),
         _ => false,
     };
     if failed {

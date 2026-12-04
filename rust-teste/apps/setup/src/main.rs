@@ -409,9 +409,9 @@ struct AppInfo {
     name: &'static str,
     on: bool,
 }
-const OUR_PROCS: [&str; 21] = [
+const OUR_PROCS: &[&str] = &[
     "WacOSFinder.exe", "WacOSSettings.exe", "WacOSActivityMonitor.exe", "WacOSTerminal.exe", "WacOSCalculator.exe", "WacOSNotes.exe", "WacOSScreenshot.exe", "WacOSWindow32Host.exe", "WacOSPreview.exe", "WacOSReminders.exe", "WacOSCalendar.exe", "WacOSTextEdit.exe", "WacOSClock.exe",
-    "WacOSWeather.exe", "WacOSContacts.exe", "WacOSPhotos.exe", "WacOSGames.exe", "WacOSTimeMachine.exe", "WacOSMusic.exe", "WacOSQuickTime.exe", "WacOSForceQuit.exe",
+    "WacOSWeather.exe", "WacOSContacts.exe", "WacOSPhotos.exe", "WacOSGames.exe", "WacOSTimeMachine.exe", "WacOSMusic.exe", "WacOSQuickTime.exe", "WacOSForceQuit.exe", "WacOSMaintenance.exe",
 ];
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -2283,6 +2283,7 @@ fn main() {
             ("WacOSMusic", "Music"),
             ("WacOSQuickTime", "QuickTime Player"),
             ("WacOSForceQuit", "Force Quit Applications"),
+            ("WacOSMaintenance", "Entretien"),
         ]
         .into_iter()
         .map(|(exe, name)| AppInfo { exe, name, on: true })

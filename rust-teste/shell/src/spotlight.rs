@@ -960,6 +960,7 @@ const OWN: &[(&str, &str, &str)] = &[
     (nomes::EXE_SETTINGS, "Ajustes do Sistema", "ajustes settings system settings configuracoes preferencias opcoes painel de controle"),
     (nomes::EXE_FINDER, "Finder", "arquivos explorador explorer pastas files gerenciador de arquivos"),
     (nomes::EXE_MONITOR, "Monitor de Atividade", "activity monitor gerenciador de tarefas task manager processos"),
+    (nomes::EXE_MAINTENANCE, "Entretien", "maintenance disk clean cleanup nettoyage disque stockage espace cache limpeza disco armazenamento"),
     (nomes::EXE_TERMINAL, "Terminal", "prompt cmd powershell console linha de comando"),
     (nomes::EXE_NOTES, "Notas", "notes anotacoes bloco"),
     (nomes::EXE_CALCULATOR, "Calculadora", "calculator calc"),

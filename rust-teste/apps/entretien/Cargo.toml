@@ -1,0 +1,14 @@
+[package]
+name = "wacos-entretien"
+version = "0.1.0"
+edition = "2021"
+description = "WacOS Maintenance"
+publish = false
+build = "../../recursos/build.rs"
+
+[[bin]]
+name = "WacOSMaintenance"
+path = "src/main.rs"
+
+[dependencies]
+comum = { package = "wacos-comum", path = "../../comum" }

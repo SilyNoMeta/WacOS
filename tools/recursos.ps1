@@ -29,6 +29,7 @@ $itens = @(
     'WacOSContacts|Contacts|Contacts.png',
     'WacOSPhotos|Photos|Photos.png',
     'WacOSTimeMachine|Time Machine|Time Machine.png',
+    'WacOSMaintenance|Entretien|repo:rust-teste\apps\entretien\icon.png',
     'WacOSTitleBars|WacOS Title Bars|',
     'WacOSSetup|WacOS Setup|repo:docs\logo-256.png',
     'WacOSWindow|WacOS Window Frames|',

@@ -5,6 +5,7 @@ pub const EXE_SHELL: &str = "WacOSShell.exe";
 pub const EXE_FINDER: &str = "WacOSFinder.exe";
 pub const EXE_SETTINGS: &str = "WacOSSettings.exe";
 pub const EXE_MONITOR: &str = "WacOSActivityMonitor.exe";
+pub const EXE_MAINTENANCE: &str = "WacOSMaintenance.exe";
 pub const EXE_TERMINAL: &str = "WacOSTerminal.exe";
 pub const EXE_CALCULATOR: &str = "WacOSCalculator.exe";
 pub const EXE_NOTES: &str = "WacOSNotes.exe";
