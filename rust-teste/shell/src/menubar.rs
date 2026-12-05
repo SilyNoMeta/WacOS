@@ -2350,7 +2350,16 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         let bx = slot(16.0, Kind::Caffeine, 0, &mut r);
         let active = crate::keepawake::status().is_some();
         status_draw!(bx.left, {
+            let arrastando = TRAY_PRESS.get().as_ref().is_some_and(|p| {
+                p.dragging && p.item == StatusItem::Native(Kind::Caffeine)
+            });
+            if arrastando {
+                br.SetOpacity(0.32);
+            }
             caffeine_menu::draw(rt, br, (bx.left + bx.right) / 2.0, hh / 2.0, active);
+            if arrastando {
+                br.SetOpacity(1.0);
+            }
         });
     }
     // #342: a letra da música à esquerda do relógio (a linha que está tocando, cortada se for longa). Sem faixa ou sem
@@ -3478,7 +3487,17 @@ static TRAY_PRESS: Global<Option<TrayPress>> = Global::new(None);
 static TRAY_DROP: Global<Option<TrayDrop>> = Global::new(None);
 static DRAWER_ROWS: Global<Vec<TrayIcon>> = Global::new(Vec::new());
 static TRAY_GHOST: Global<Option<ui::Surface>> = Global::new(None);
-static TRAY_GHOST_IMAGE: Global<Option<(u32, HICON, bool, bool)>> = Global::new(None);
+#[derive(Clone, Copy)]
+enum DragIcon<'a> {
+    Tray(&'a TrayIcon),
+    Caffeine(bool),
+}
+#[derive(Clone, Copy, PartialEq)]
+enum DragIconImage {
+    Tray(HICON),
+    Caffeine(bool),
+}
+static TRAY_GHOST_IMAGE: Global<Option<(u32, DragIconImage, bool, bool)>> = Global::new(None);
 const TIMER_TRAY_DRAG: usize = 3;
 
 fn tray_bar_point(bar: HWND, p: POINT) -> Option<Ponto> {
@@ -3506,7 +3525,17 @@ fn tray_bar_press(bar: HWND, p: POINT) -> bool {
     })
 }
 
-fn tray_drop_at(p: POINT, from_drawer: bool, can_hide: bool) -> Option<TrayDrop> {
+fn tray_insert_before(b: &BarState, target: &Hit, x: f32, source: Option<StatusItem>) -> bool {
+    let mid = (target.r.left + target.r.right) / 2.0;
+    if (x - mid).abs() <= 1.0 {
+        if let Some(from) = source.and_then(|source| b.hits.iter().find(|h| status_item(b, h) == Some(source))) {
+            return from.r.left > target.r.left;
+        }
+    }
+    x < mid
+}
+
+fn tray_drop_at(p: POINT, from_drawer: bool, can_hide: bool, source: Option<StatusItem>) -> Option<TrayDrop> {
     if can_hide && ctxmenu::draggable_panel_rect().is_some_and(|r| unsafe { PtInRect(&r, p).as_bool() }) {
         return Some(TrayDrop::Drawer);
     }
@@ -3522,7 +3551,10 @@ fn tray_drop_at(p: POINT, from_drawer: bool, can_hide: bool) -> Option<TrayDrop>
                 return can_hide.then_some(TrayDrop::Hide { bar, button: Kind::More });
             }
             if let Some(item) = status_item(b, h) {
-                return Some(TrayDrop::Insert { bar, item, before: p.x < (h.r.left + h.r.right) / 2.0 });
+                if Some(item) == source {
+                    return None;
+                }
+                return Some(TrayDrop::Insert { bar, item, before: tray_insert_before(b, h, p.x, source) });
             }
         }
         // A folga de cada lado aceita a inserção nas pontas.
@@ -3535,7 +3567,7 @@ fn tray_drop_at(p: POINT, from_drawer: bool, can_hide: bool) -> Option<TrayDrop>
                 })
             }).min_by(|a, b| a.0.total_cmp(&b.0));
             if let Some((distance, item, before)) = nearest {
-                if distance <= pad() + 2.0 {
+                if distance <= pad() + 2.0 && Some(item) != source {
                     return Some(TrayDrop::Insert { bar, item, before });
                 }
             }
@@ -3596,18 +3628,32 @@ mod tests_tray_drag {
     }
 
     #[test]
-    fn cafeina_participa_da_ordem_dos_itens_nativos() {
+    fn cafeina_reordena_ao_soltar_no_centro_do_item_vizinho() {
         let bar = BarState {
             hits: vec![
                 Hit { kind: Kind::Clock, index: 0, r: rf(140.0, 0.0, 180.0, 30.0) },
                 Hit { kind: Kind::Caffeine, index: 0, r: rf(110.0, 0.0, 140.0, 30.0) },
+                Hit { kind: Kind::Capture, index: 0, r: rf(80.0, 0.0, 110.0, 30.0) },
             ],
             ..Default::default()
         };
-        assert!(status_item(&bar, &bar.hits[1]) == Some(StatusItem::Native(Kind::Caffeine)));
-        let saved = ["clock", "caffeine"].map(str::to_owned);
-        let x = status_positions(&bar, &[], &saved, None, 0.0, 0.0);
-        assert_eq!([x[&0], x[&1]], [110.0, 150.0]);
+        let cafeina = status_item(&bar, &bar.hits[1]);
+        assert!(cafeina == Some(StatusItem::Native(Kind::Caffeine)));
+        let original = ["capture", "caffeine", "clock"].map(str::to_owned).to_vec();
+        let mut ordem = original.clone();
+        let antes = tray_insert_before(&bar, &bar.hits[2], 95.0, cafeina);
+        assert!(tray_move_order(&mut ordem, "caffeine".into(), "capture".into(), antes));
+        let x = status_positions(&bar, &[], &ordem, None, 0.0, 0.0);
+        assert_eq!([x[&0], x[&1], x[&2]], [140.0, 80.0, 110.0]);
+        ordem = original;
+        let antes = tray_insert_before(&bar, &bar.hits[0], 160.0, cafeina);
+        assert!(tray_move_order(&mut ordem, "caffeine".into(), "clock".into(), antes));
+        let x = status_positions(&bar, &[], &ordem, None, 0.0, 0.0);
+        assert_eq!([x[&0], x[&1], x[&2]], [110.0, 150.0, 80.0]);
+        let captura = status_item(&bar, &bar.hits[2]);
+        assert!(!tray_insert_before(&bar, &bar.hits[1], 125.0, captura));
+        assert!(tray_insert_before(&bar, &bar.hits[0], 141.0, cafeina));
+        assert!(!tray_insert_before(&bar, &bar.hits[2], 109.0, cafeina));
     }
 
     #[test]
@@ -3678,32 +3724,32 @@ mod tests_tray_drag {
                 POINT { x: r.left + (x * dpi).round() as i32, y: r.top + (y * dpi).round() as i32 }
             };
             let gaveta = pt_barra(esquerda, 45.0, 10.0);
-            assert!(tray_drop_at(gaveta, false, false).is_none());
-            let ocultar = tray_drop_at(gaveta, false, true).unwrap();
+            assert!(tray_drop_at(gaveta, false, false, None).is_none());
+            let ocultar = tray_drop_at(gaveta, false, true, None).unwrap();
             assert!(matches!(ocultar, TrayDrop::Hide { bar, button: Kind::More } if bar == esquerda));
             let item = StatusItem::Tray(TrayIdentity::of(&icons[1]));
             tray_apply_drop(&icons, item, ocultar, false);
             assert!(!is_shown(&icons[1]));
-            assert!(tray_drop_at(pt_barra(direita, 80.0, 60.0), true, false).is_none());
-            let inserir = tray_drop_at(pt_barra(direita, 80.0, 10.0), true, false).unwrap();
+            assert!(tray_drop_at(pt_barra(direita, 80.0, 60.0), true, false, None).is_none());
+            let inserir = tray_drop_at(pt_barra(direita, 80.0, 10.0), true, false, None).unwrap();
             assert!(matches!(inserir, TrayDrop::Insert { bar, before: true, .. } if bar == direita));
             tray_apply_drop(&icons, item, inserir, true);
             assert!(is_shown(&icons[1]));
             let keys = crate::barraicones::order_keys(&icons);
             let keys: Vec<_> = keys.iter().map(|(_, key)| format!("tray:{key}")).collect();
             assert_eq!(status_order(), [keys[1].clone(), keys[0].clone()]);
-            let mover = tray_drop_at(pt_barra(direita, 104.0, 10.0), false, false).unwrap();
+            let mover = tray_drop_at(pt_barra(direita, 104.0, 10.0), false, false, Some(item)).unwrap();
             tray_apply_drop(&icons, item, mover, false);
             assert_eq!(status_order(), [keys[0].clone(), keys[1].clone()]);
             assert!(ui::init());
-            tray_show_ghost(&icons[1], gaveta, true);
+            tray_show_ghost(DragIcon::Tray(&icons[1]), gaveta, true);
             let ghost = TRAY_GHOST.get().as_ref().unwrap().hwnd;
             assert!(IsWindowVisible(ghost).as_bool());
             assert_ne!(GetWindowLongW(ghost, GWL_EXSTYLE) & WS_EX_TRANSPARENT.0 as i32, 0);
             let mut origem = RECT::default();
             GetWindowRect(ghost, &mut origem).unwrap();
             let deslocado = POINT { x: gaveta.x + 35, y: gaveta.y + 22 };
-            tray_show_ghost(&icons[1], deslocado, true);
+            tray_show_ghost(DragIcon::Tray(&icons[1]), deslocado, true);
             let mut destino = RECT::default();
             GetWindowRect(ghost, &mut destino).unwrap();
             assert_eq!(destino.left - origem.left, 35);
@@ -3769,7 +3815,7 @@ fn tray_apply_drop(icons: &[TrayIcon], item: StatusItem, target: TrayDrop, from_
     }
 }
 
-unsafe fn tray_show_ghost(icon: &TrayIcon, p: POINT, valid: bool) {
+unsafe fn tray_show_ghost(icon: DragIcon<'_>, p: POINT, valid: bool) {
     let ghost = TRAY_GHOST.get();
     if ghost.is_none() {
         let Ok(hwnd) = CreateWindowExW(
@@ -3787,7 +3833,10 @@ unsafe fn tray_show_ghost(icon: &TrayIcon, p: POINT, valid: bool) {
     let tam = (30.0 * sc).round() as i32;
     let dark = ui::dark();
     let pos = POINT { x: p.x + (9.0 * sc).round() as i32, y: p.y + (7.0 * sc).round() as i32 };
-    let imagem = (dpi_x, icon.icon, dark, valid);
+    let imagem = (dpi_x, match icon {
+        DragIcon::Tray(icon) => DragIconImage::Tray(icon.icon),
+        DragIcon::Caffeine(active) => DragIconImage::Caffeine(active),
+    }, dark, valid);
     if *TRAY_GHOST_IMAGE.get() == Some(imagem) {
         let _ = SetWindowPos(ghost.hwnd, HWND_TOPMOST, pos.x, pos.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         return;
@@ -3799,10 +3848,20 @@ unsafe fn tray_show_ghost(icon: &TrayIcon, p: POINT, valid: bool) {
         if let Ok(brush) = rt.CreateSolidColorBrush(&cor, None) {
             rt.FillRoundedRectangle(&comum::rr(rf(0.5, 0.5, 29.5, 29.5), 7.0, 7.0), &brush);
         }
-        let px = (18.0 * sc).round() as u32;
-        let pixels = crate::barraicones::resolve(icon, px, dark || valid, false);
-        if let Some(bmp) = ui::bitmap(&rt, px, px, &pixels) {
-            rt.DrawBitmap(&bmp, Some(&rf(6.0, 6.0, 24.0, 24.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        match icon {
+            DragIcon::Tray(icon) => {
+                let px = (18.0 * sc).round() as u32;
+                let pixels = crate::barraicones::resolve(icon, px, dark || valid, false);
+                if let Some(bmp) = ui::bitmap(&rt, px, px, &pixels) {
+                    rt.DrawBitmap(&bmp, Some(&rf(6.0, 6.0, 24.0, 24.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                }
+            }
+            DragIcon::Caffeine(active) => {
+                let ink = if dark || valid { col(1.0, 1.0, 1.0, 1.0) } else { col(0.13, 0.13, 0.15, 1.0) };
+                if let Ok(brush) = rt.CreateSolidColorBrush(&ink, None) {
+                    caffeine_menu::draw(&rt, &brush, 15.0, 15.0, active);
+                }
+            }
         }
         ui::end(ghost, true, pos);
         *TRAY_GHOST_IMAGE.get() = Some(imagem);
@@ -3812,8 +3871,8 @@ unsafe fn tray_show_ghost(icon: &TrayIcon, p: POINT, valid: bool) {
     }
 }
 
-fn tray_update_drag(icon: Option<&TrayIcon>, p: POINT, from_drawer: bool, can_hide: bool) {
-    let alvo = tray_drop_at(p, from_drawer, can_hide);
+fn tray_update_drag(icon: Option<DragIcon<'_>>, p: POINT, from_drawer: bool, can_hide: bool, source: Option<StatusItem>) {
+    let alvo = tray_drop_at(p, from_drawer, can_hide, source);
     if *TRAY_DROP.get() != alvo {
         *TRAY_DROP.get() = alvo;
         ctxmenu::highlight_draggable_panel(alvo == Some(TrayDrop::Drawer));
@@ -3841,7 +3900,7 @@ fn tray_drawer_move(id: i32, p: POINT) {
     if let Some(original) = DRAWER_ROWS.get().get((id - 1) as usize).cloned() {
         let icons = tray::icons();
         if let Some(i) = tray_current_row(&original, &icons) {
-            tray_update_drag(Some(&icons[i]), p, true, false);
+            tray_update_drag(Some(DragIcon::Tray(&icons[i])), p, true, false, None);
         }
     }
 }
@@ -3876,12 +3935,16 @@ unsafe fn tray_press_move(bar: HWND, p: POINT) {
             StatusItem::Tray(id) => {
                 let icons = tray::icons();
                 if let Some(i) = id.index(&icons) {
-                    tray_update_drag(Some(&icons[i]), p, false, !control);
+                    tray_update_drag(Some(DragIcon::Tray(&icons[i])), p, false, !control, Some(item));
                 } else {
                     tray_press_finish(bar, None);
                 }
             }
-            StatusItem::Native(_) => tray_update_drag(None, p, false, false),
+            StatusItem::Native(Kind::Caffeine) => {
+                let active = crate::keepawake::status().is_some();
+                tray_update_drag(Some(DragIcon::Caffeine(active)), p, false, false, Some(item));
+            }
+            StatusItem::Native(_) => tray_update_drag(None, p, false, false, Some(item)),
         }
     }
 }
@@ -3898,7 +3961,7 @@ unsafe fn tray_press_finish(bar: HWND, soltar: Option<POINT>) {
     }
     if press.dragging {
         let can_hide = matches!(press.item, StatusItem::Tray(_)) && !press.control;
-        if let Some(alvo) = soltar.and_then(|p| tray_drop_at(p, false, can_hide)) {
+        if let Some(alvo) = soltar.and_then(|p| tray_drop_at(p, false, can_hide, Some(press.item))) {
             tray_apply_drop(&tray::icons(), press.item, alvo, false);
         }
         tray_clear_drag();
@@ -3952,7 +4015,7 @@ fn open_tray_drawer(hit: i32) {
         Activate(_, p) => tray::click(index, WM_LBUTTONUP, p),
         Context(_, p) => tray::click(index, WM_RBUTTONUP, p),
         Drop(_, p) => {
-            if let Some(alvo) = tray_drop_at(p, true, false) {
+            if let Some(alvo) = tray_drop_at(p, true, false, None) {
                 tray_apply_drop(&icons, StatusItem::Tray(TrayIdentity::of(&icons[index])), alvo, true);
                 render_all();
             }
@@ -4830,9 +4893,10 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         }
         WM_MOUSEMOVE => {
             let p = lp_dip(h, l);
-            let hover = s().open.is_none() && !ctxmenu::is_open() && s().state.get(&(h.0 as isize)).is_some_and(|b| {
-                b.hits.iter().any(|hit| hit.kind == Kind::Caffeine && tray_hit(hit, p))
-            });
+            let hover = TRAY_PRESS.get().is_none() && s().open.is_none() && !ctxmenu::is_open()
+                && s().state.get(&(h.0 as isize)).is_some_and(|b| {
+                    b.hits.iter().any(|hit| hit.kind == Kind::Caffeine && tray_hit(hit, p))
+                });
             if hover {
                 if *CAFFEINE_HOVER.get() != h {
                     *CAFFEINE_HOVER.get() = h;
