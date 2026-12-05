@@ -2,6 +2,7 @@ use std::time::Duration as Interval;
 
 use comum::ctxmenu::Item;
 use comum::windows::Win32::Foundation::*;
+use comum::windows::Win32::Graphics::Direct2D::Common::*;
 use comum::windows::Win32::Graphics::Direct2D::*;
 use comum::windows::Win32::System::Threading::GetCurrentProcessId;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
@@ -196,20 +197,66 @@ pub(super) fn menu(hit: i32) {
 }
 
 pub(super) unsafe fn draw(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, x: f32, y: f32, active: bool) {
-    let cup = rr(rf(x - 6.5, y - 2.7, x + 3.6, y + 5.7), 2.0, 2.0);
-    let handle = rr(rf(x + 2.9, y - 1.7, x + 7.1, y + 2.6), 1.8, 1.8);
-    rt.PushAxisAlignedClip(&rf(x + 3.6, y - 4.0, x + 9.0, y + 5.0), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    rt.DrawRoundedRectangle(&handle, br, 1.35, None);
-    rt.PopAxisAlignedClip();
+    let Ok(factory) = rt.GetFactory() else { return };
+    let Ok(shape) = factory.CreatePathGeometry() else { return };
+    let Ok(path) = shape.Open() else { return };
+    path.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+    let begin = |dx, dy| path.BeginFigure(pt(x + dx, y + dy), D2D1_FIGURE_BEGIN_FILLED);
+    let line = |dx, dy| path.AddLine(pt(x + dx, y + dy));
+    let curve = |cx, cy, dx, dy| {
+        path.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+            point1: pt(x + cx, y + cy),
+            point2: pt(x + dx, y + dy),
+        });
+    };
+    let close = || path.EndFigure(D2D1_FIGURE_END_CLOSED);
+
+    // O corpo e a alça compartilham um contorno contínuo.
+    begin(-5.3, -4.4);
+    line(2.7, -4.4);
+    curve(3.7, -4.4, 3.7, -3.4);
+    line(4.7, -3.4);
+    curve(7.5, -3.4, 7.5, -0.9);
+    curve(7.5, 1.9, 3.3, 1.9);
+    curve(2.6, 4.1, 0.1, 4.1);
+    line(-2.2, 4.1);
+    curve(-6.3, 4.1, -6.3, -1.6);
+    line(-6.3, -3.4);
+    curve(-6.3, -4.4, -5.3, -4.4);
+    close();
+
+    begin(3.7, -2.0);
+    line(4.7, -2.0);
+    curve(6.1, -2.0, 6.1, -0.9);
+    curve(6.1, 0.4, 3.6, 0.5);
+    curve(3.7, -0.4, 3.7, -2.0);
+    close();
+
     if active {
-        rt.FillRoundedRectangle(&cup, br);
-        for offset in [-3.6, 0.1] {
-            rt.DrawLine(pt(x + offset, y - 4.5), pt(x + offset + 0.9, y - 7.1), br, 1.1, None);
-        }
+        begin(-1.9, -5.9);
+        curve(-2.0, -6.6, -1.2, -7.1);
+        curve(-1.0, -7.25, -0.9, -7.6);
+        curve(-0.75, -8.0, -0.25, -7.85);
+        curve(0.25, -7.7, 0.1, -7.2);
+        curve(0.0, -6.6, -0.65, -6.2);
+        curve(-0.9, -6.0, -0.95, -5.75);
+        curve(-1.1, -5.25, -1.55, -5.4);
+        curve(-1.9, -5.5, -1.9, -5.9);
+        close();
     } else {
-        rt.DrawRoundedRectangle(&cup, br, 1.35, None);
+        begin(-4.9, -3.0);
+        line(2.3, -3.0);
+        line(2.3, -1.5);
+        curve(2.3, 2.7, 0.1, 2.7);
+        line(-2.2, 2.7);
+        curve(-4.9, 2.7, -4.9, -1.6);
+        close();
     }
-    rt.DrawLine(pt(x - 7.0, y + 7.3), pt(x + 4.7, y + 7.3), br, 1.15, None);
+
+    if path.Close().is_ok() {
+        rt.FillGeometry(&shape, br, None);
+        rt.FillRoundedRectangle(&rr(rf(x - 7.1, y + 5.3, x + 4.9, y + 6.7), 0.7, 0.7), br);
+    }
 }
 
 #[cfg(test)]
