@@ -143,7 +143,7 @@ struct St {
     extras: Vec<HWND>,
     cur: HWND,
     open_bar: HWND,
-    open: i32,
+    open: Option<(Kind, i32)>,
     vao_e: i32,
     vao_d: i32,
     fg: HWND,
@@ -157,7 +157,7 @@ struct St {
     tf_badge: Option<IDWriteTextFormat>,
     overflow: bool,
     st: Status,
-    closed_hit: i32,
+    closed_hit: Option<(HWND, Kind, i32)>,
     closed_hit_at: u32,
     trocando: bool,
     top: (f32, f32, f32),
@@ -183,7 +183,7 @@ fn s() -> &'static mut St {
         extras: Vec::new(),
         cur: HWND::default(),
         open_bar: HWND::default(),
-        open: -1,
+        open: None,
         vao_e: 0,
         vao_d: 0,
         fg: HWND::default(),
@@ -197,7 +197,7 @@ fn s() -> &'static mut St {
         tf_badge: None,
         overflow: false,
         st: Status { cpu: -1, gpu: -1, ram: -1, disk: -1, ..Default::default() },
-        closed_hit: -1,
+        closed_hit: None,
         closed_hit_at: 0,
         trocando: false,
         top: (0.5, 0.5, 0.5),
@@ -2055,6 +2055,26 @@ pub fn render() {
     }
     ui::end(&mut bs().s, false, POINT::default());
 }
+
+fn island_gap(bar: HWND, scale: f32) -> Option<(f32, f32)> {
+    if bar.0.is_null() || bar != s().bar {
+        return None;
+    }
+    let island = ilha::menu_bar_bounds()?;
+    let mut window = RECT::default();
+    unsafe { GetWindowRect(bar, &mut window).ok()?; }
+    island_gap_on(window, island, scale)
+}
+
+fn island_gap_on(bar: RECT, island: RECT, scale: f32) -> Option<(f32, f32)> {
+    let left = bar.left.max(island.left);
+    let right = bar.right.min(island.right);
+    if left >= right || bar.top.max(island.top) >= bar.bottom.min(island.bottom) {
+        return None;
+    }
+    Some(((left - bar.left) as f32 / scale - 6.0, (right - bar.left) as f32 / scale + 6.0))
+}
+
 unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32) {
     let (ww, hh) = (wd, hd);
     let mut dark = ui::dark();
@@ -2120,6 +2140,10 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         lim_e = s().vao_e as f32 / sc - 6.0;
         lim_d = s().vao_d as f32 / sc + 6.0;
     }
+    let gap = island_gap(bar, sc);
+    if let Some((left, _)) = gap {
+        lim_e = lim_e.min(left);
+    }
     let lit_now = &std::cell::Cell::new(false);
     let highlight = |r: RectF| {
         if leo {
@@ -2150,7 +2174,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             || (k == Kind::Spot && spotlight::is_open())
             || (k == Kind::Siri && siri::aberta())
             || matches!(k, Kind::Stats(aba) if medidores_painel::aberto_em(bar, aba));
-        if lit || (index as i32 == s().open && bar == s().open_bar) {
+        if lit || (bar == s().open_bar && s().open == Some((k, bs().hits[index].index))) {
             highlight(r);
         }
     };
@@ -2702,18 +2726,38 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         });
     }
 
+    let any_hidden = icons.iter().any(|t| !t.hidden && !t.icon.0.is_null() && !is_shown(t) && !tray::is_privacy(t));
+    let arrastando = TRAY_PRESS.get().as_ref().is_some_and(|p| p.dragging && !p.control && matches!(p.item, StatusItem::Tray(_)));
+    let golden = liquid::golden();
+    let largura_gaveta = if golden { 14.0 } else { 8.0 };
+    let largura_slot = largura_gaveta + 2.0 * padd;
+    let reserva_gaveta = if !vis_tray.is_empty() || any_hidden || arrastando { largura_slot } else { 0.0 };
     let status_order = status_order();
-    let mut posicoes = if status_order.is_empty() {
+    let mut posicoes = if status_order.is_empty() && gap.is_none() {
         HashMap::new()
     } else {
-        status_positions(bs(), &crate::barraicones::order_keys(&icons), &status_order)
+        status_positions(bs(), &crate::barraicones::order_keys(&icons), &status_order, gap, limite + reserva_gaveta, left_end + 60.0)
     };
+    let mut ocultos = Vec::new();
+    if gap.is_some() {
+        r = posicoes.values().copied().fold(ww - 10.0, f32::min);
+    }
     let mut original = mat::ident();
     rt.GetTransform(&mut original);
     let desenhos = desenhos.into_inner();
     for (index, draw) in desenhos {
         let h = &mut bs().hits[index];
-        let offset = posicoes.remove(&index).unwrap_or(h.r.left) - h.r.left;
+        let posicao = posicoes.remove(&index);
+        if gap.is_some() && posicao.is_none() {
+            if h.kind == Kind::Tray {
+                s().overflow = true;
+                let tray_index = h.index as usize;
+                bs().tray_ids.remove(&tray_index);
+            }
+            ocultos.push(index);
+            continue;
+        }
+        let offset = posicao.unwrap_or(h.r.left) - h.r.left;
         h.r.left += offset;
         h.r.right += offset;
         let (r, kind) = (h.r, h.kind);
@@ -2724,19 +2768,22 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         draw(offset);
     }
     rt.SetTransform(&original);
-    if privacidade != 0 {
+    if privacidade != 0 && !ocultos.contains(&ancora_privacidade) {
         let r = bs().hits[ancora_privacidade].r.left;
         br.SetColor(&if privacidade & 2 != 0 { col(0.20, 0.78, 0.35, 1.0) } else { col(1.0, 0.58, 0.0, 1.0) });
         rt.FillEllipse(&ell(pt(r, hh / 2.0), 3.0, 3.0), br);
     }
+    let mut index = 0;
+    bs().hits.retain(|_| {
+        let visible = ocultos.binary_search(&index).is_err();
+        index += 1;
+        visible
+    });
     let br = br.clone();
     let tf_n = tf_n.clone();
-    let any_hidden = icons.iter().any(|t| !t.hidden && !t.icon.0.is_null() && !is_shown(t) && !tray::is_privacy(t));
-    let arrastando = TRAY_PRESS.get().as_ref().is_some_and(|p| p.dragging && !p.control && matches!(p.item, StatusItem::Tray(_)));
     let tem_bandeja = bs().hits.iter().any(|h| h.kind == Kind::Tray);
-    let golden = liquid::golden();
-    let largura_gaveta = if golden { 14.0 } else { 8.0 };
-    let mostra_gaveta = arrastando || if golden { s().overflow || any_hidden } else { any_hidden && shell::setting("barra_seta", "0") == "1" };
+    let mostra_gaveta = arrastando || (gap.is_some() && s().overflow)
+        || if golden { s().overflow || any_hidden } else { any_hidden && shell::setting("barra_seta", "0") == "1" };
     let destacar_gaveta = |bx: RectF| {
         if arrastando && bx.left >= 0.0 {
             br.SetColor(&col(0.12, 0.50, 1.0, 0.20));
@@ -2744,7 +2791,10 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             br.SetColor(&fg_or_lit());
         }
     };
-    if mostra_gaveta {
+    let borda_gaveta = status_right_edge(r, largura_slot, gap);
+    let cabe_gaveta = borda_gaveta - largura_slot >= if gap.is_some() { limite } else { lim_d };
+    if mostra_gaveta && (gap.is_none() || cabe_gaveta) {
+        r = borda_gaveta;
         let bx = slot(largura_gaveta, Kind::More, 0, &mut r);
         destacar_gaveta(bx);
         let (cx, cy) = ((bx.left + bx.right) / 2.0, hh / 2.0);
@@ -2753,9 +2803,9 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             rt.DrawLine(pt(cx - 4.0, cy - 2.0), pt(cx, cy + 2.0), bb, 1.4, None);
             rt.DrawLine(pt(cx, cy + 2.0), pt(cx + 4.0, cy - 2.0), bb, 1.4, None);
         }
-    } else if tem_bandeja && r - largura_gaveta - 2.0 * padd >= lim_d {
+    } else if tem_bandeja && cabe_gaveta {
         // A gaveta vazia aparece durante o arrasto sem mover os demais itens.
-        r -= largura_gaveta + 2.0 * padd;
+        r = borda_gaveta - largura_slot;
     }
     s().overflow = false;
     let azul = col(0.12, 0.50, 1.0, 1.0);
@@ -2776,6 +2826,7 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
             }
         }
         Some(TrayDrop::Pin(alvo)) if alvo == bar => {
+            let r = status_right_edge(r + 8.0, 16.0, gap) - 8.0;
             br.SetColor(&azul);
             rt.DrawLine(pt(r - 8.0, hh - 2.0), pt(r + 8.0, hh - 2.0), &br, 2.0, None);
         }
@@ -3149,15 +3200,17 @@ fn show_at(hit: i32, items: &[Item]) -> i32 {
     with_menu_at(hit, |owner, p| ctxmenu::show_items(owner, p, items))
 }
 fn with_menu_at<T>(hit: i32, show: impl FnOnce(HWND, POINT) -> T) -> T {
-    s().open = hit;
-    s().open_bar = cur();
+    let original = bs().hits[hit as usize];
+    let bar = cur();
+    s().open = Some((original.kind, original.index));
+    s().open_bar = bar;
     render();
     let sc = ui::scale(cur());
     let mut wr = RECT::default();
     unsafe {
         let _ = GetWindowRect(cur(), &mut wr);
     }
-    let h = bs().hits[hit as usize];
+    let h = bs().hits.iter().find(|h| h.kind == original.kind && h.index == original.index).copied().unwrap_or(original);
     let mut p = POINT { x: wr.left + (h.r.left * sc).round() as i32, y: wr.bottom };
     // Tahoe: o menu abre 1 pt abaixo da barra e 4 pt à esquerda do título
     if liquid::on() {
@@ -3176,9 +3229,9 @@ fn with_menu_at<T>(hit: i32, show: impl FnOnce(HWND, POINT) -> T) -> T {
     unsafe {
         let _ = ShowWindow(s().owner, SW_HIDE);
     }
-    s().closed_hit = hit;
+    s().closed_hit = Some((bar, original.kind, original.index));
     s().closed_hit_at = unsafe { GetTickCount() };
-    s().open = -1;
+    s().open = None;
     render();
     if s().trocando {
         s().trocando = false;
@@ -3320,9 +3373,16 @@ fn status_layout_order(default: &[String], saved: &[String]) -> Vec<String> {
     }).collect()
 }
 
-fn status_positions(b: &BarState, tray_keys: &[(String, String)], saved: &[String]) -> HashMap<usize, f32> {
+fn status_right_edge(right: f32, width: f32, gap: Option<(f32, f32)>) -> f32 {
+    match gap {
+        Some((left, end)) if right > left && right - width < end => left,
+        _ => right,
+    }
+}
+
+fn status_positions(b: &BarState, tray_keys: &[(String, String)], saved: &[String], gap: Option<(f32, f32)>, limite: f32, limite_bandeja: f32) -> HashMap<usize, f32> {
     let mut posicoes = HashMap::new();
-    if saved.is_empty() {
+    if saved.is_empty() && gap.is_none() {
         return posicoes;
     }
     let mut items: Vec<_> = b.hits.iter().enumerate().filter_map(|(i, h)| {
@@ -3331,8 +3391,25 @@ fn status_positions(b: &BarState, tray_keys: &[(String, String)], saved: &[Strin
     items.sort_by(|a, b| a.2.left.total_cmp(&b.2.left));
     let Some((_, _, first)) = items.first() else { return posicoes };
     let default: Vec<_> = items.iter().map(|(key, _, _)| key.clone()).collect();
+    let ordem = status_layout_order(&default, saved);
+    if gap.is_some() {
+        // Encaixa os itens já reordenados, da direita para a esquerda, sem dividir nenhum item.
+        let mut direita = items.last().unwrap().2.right;
+        for key in ordem.iter().rev() {
+            if let Some((_, index, rect)) = items.iter().find(|(k, _, _)| k == key) {
+                let largura = rect.right - rect.left;
+                let esquerda = status_right_edge(direita, largura, gap) - largura;
+                let min = if b.hits[*index].kind == Kind::Tray { limite.max(limite_bandeja) } else { limite };
+                if esquerda >= min {
+                    posicoes.insert(*index, esquerda);
+                    direita = esquerda;
+                }
+            }
+        }
+        return posicoes;
+    }
     let mut esquerda = first.left;
-    for key in status_layout_order(&default, saved) {
+    for key in ordem {
         if let Some((_, index, rect)) = items.iter().find(|(k, _, _)| k == &key) {
             posicoes.insert(*index, esquerda);
             esquerda += rect.right - rect.left;
@@ -3413,6 +3490,9 @@ fn tray_drop_at(p: POINT, from_drawer: bool, can_hide: bool) -> Option<TrayDrop>
     }
     for bar in std::iter::once(s().bar).chain(s().extras.clone()) {
         let Some(p) = tray_bar_point(bar, p) else { continue };
+        if island_gap(bar, ui::scale(bar)).is_some_and(|(left, right)| p.x >= left && p.x < right) {
+            continue;
+        }
         let b = s().state.get(&(bar.0 as isize))?;
         let hit = b.hits.iter().find(|h| tray_hit(h, p));
         if let Some(h) = hit {
@@ -3489,7 +3569,7 @@ mod tests_tray_drag {
         };
         let tray = [("app".to_owned(), "app".to_owned())];
         let saved = ["control-center", "capture", "sound", "tray:app"].map(str::to_owned);
-        let x = status_positions(&bar, &tray, &saved);
+        let x = status_positions(&bar, &tray, &saved, None, 0.0, 0.0);
         assert_eq!([x[&0], x[&1], x[&2], x[&3]], [20.0, 110.0, 60.0, 140.0]);
     }
 
@@ -3504,8 +3584,43 @@ mod tests_tray_drag {
         };
         assert!(status_item(&bar, &bar.hits[1]) == Some(StatusItem::Native(Kind::Caffeine)));
         let saved = ["clock", "caffeine"].map(str::to_owned);
-        let x = status_positions(&bar, &[], &saved);
+        let x = status_positions(&bar, &[], &saved, None, 0.0, 0.0);
         assert_eq!([x[&0], x[&1]], [110.0, 150.0]);
+    }
+
+    #[test]
+    fn ilha_desvia_itens_sem_perder_a_ordem_personalizada() {
+        let bar = BarState {
+            hits: vec![
+                Hit { kind: Kind::Cc, index: 0, r: rf(200.0, 0.0, 240.0, 30.0) },
+                Hit { kind: Kind::Spot, index: 0, r: rf(170.0, 0.0, 200.0, 30.0) },
+                Hit { kind: Kind::Capture, index: 0, r: rf(120.0, 0.0, 170.0, 30.0) },
+                Hit { kind: Kind::Tray, index: 0, r: rf(80.0, 0.0, 120.0, 30.0) },
+            ],
+            ..Default::default()
+        };
+        let tray = [("app".to_owned(), "app".to_owned())];
+        let saved = ["control-center", "capture", "tray:app"].map(str::to_owned);
+        let gap = Some((155.0, 185.0));
+        let x = status_positions(&bar, &tray, &saved, gap, 25.0, 70.0);
+        assert_eq!([x[&0], x[&1], x[&2], x[&3]], [35.0, 125.0, 75.0, 200.0]);
+        let x = status_positions(&bar, &tray, &saved, gap, 75.0, 75.0);
+        assert_eq!([x[&1], x[&2], x[&3]], [125.0, 75.0, 200.0]);
+        assert!(!x.contains_key(&0));
+        let x = status_positions(&bar, &tray, &[], gap, 25.0, 100.0);
+        assert!(!x.contains_key(&3));
+        assert_eq!(status_right_edge(190.0, 26.0, gap), 155.0);
+    }
+
+    #[test]
+    fn ilha_reserva_espaco_so_na_barra_que_intercepta_em_pixels_de_tela() {
+        let bar = RECT { left: -1200, top: -60, right: 0, bottom: -15 };
+        let island = RECT { left: -750, top: -58, right: -450, bottom: 60 };
+        assert_eq!(island_gap_on(bar, island, 1.5), Some((294.0, 506.0)));
+        let lower = RECT { top: 100, bottom: 145, ..bar };
+        let other = RECT { left: 0, right: 1200, ..bar };
+        assert_eq!(island_gap_on(lower, island, 1.5), None);
+        assert_eq!(island_gap_on(other, island, 1.5), None);
     }
 
     #[test]
@@ -4051,7 +4166,7 @@ fn menu_indicador(hit: i32, aba: MonitorTab) {
         it(&tr("Abrir Monitor de Atividade"), 32),
     ]);
     let escolhido = show_at(hit, &itens);
-    s().closed_hit = -1;
+    s().closed_hit = None;
     match escolhido {
         1..=3 => {
             shell::set_setting(&format!("{chave}_modo"), ModoIndicador::OPCOES[(escolhido - 1) as usize].1);
@@ -4095,11 +4210,12 @@ fn click(p: Ponto, right: bool) {
     }
     let Some(hit) = achado else { return };
     let hit = hit as i32;
-    if !right && !matches!(tipo, Some(Kind::Tray | Kind::Caffeine)) && hit == s().closed_hit && unsafe { GetTickCount() }.wrapping_sub(s().closed_hit_at) < 400 {
-        s().closed_hit = -1; // clique no mesmo título: só fechou
+    let closed = s().closed_hit.take();
+    if !right && !matches!(tipo, Some(Kind::Tray | Kind::Caffeine))
+        && selecionado.is_some_and(|h| closed == Some((cur(), h.kind, h.index)))
+        && unsafe { GetTickCount() }.wrapping_sub(s().closed_hit_at) < 400 {
         return;
     }
-    s().closed_hit = -1;
     let h = selecionado.unwrap();
     let sc = ui::scale(cur());
     let mut wr = RECT::default();
@@ -4144,7 +4260,7 @@ fn click(p: Ponto, right: bool) {
                     SendMessageTimeoutW(target, WM_INITMENUPOPUP, WPARAM(sub_ as usize), LPARAM(idx as isize), SMTO_ABORTIFHUNG, 200, Some(&mut r));
                     ITENS_DO_APP.lock().unwrap_or_else(|e| e.into_inner()).clear(); // um menu aberto por vez
                     let items = if IsMenu(sub).as_bool() { from_hmenu(sub, 0, target, GetTickCount().wrapping_add(3000)) } else { Vec::new() };
-                    let lido = Box::into_raw(Box::new(MenuLido { items, hit, target: target.0 as isize }));
+                    let lido = Box::into_raw(Box::new(MenuLido { items, index: idx, target: target.0 as isize }));
                     if PostMessageW(HWND(bar as *mut _), WM_BARMENU, WPARAM(0), LPARAM(lido as isize)).is_err() {
                         drop(Box::from_raw(lido)); // a barra já morreu
                         LENDO_MENU.store(false, Ordering::SeqCst);
@@ -4447,7 +4563,7 @@ const WM_BARDISPLAYS: u32 = WM_APP + 41;
 const WM_BARMENU: u32 = WM_APP + 46; // lParam: Box<MenuLido>
 struct MenuLido {
     items: Vec<Item>,
-    hit: i32,
+    index: i32,
     target: isize,
 }
 static LENDO_MENU: AtomicBool = AtomicBool::new(false);
@@ -4692,7 +4808,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         }
         WM_MOUSEMOVE => {
             let p = lp_dip(h, l);
-            let hover = s().open < 0 && !ctxmenu::is_open() && s().state.get(&(h.0 as isize)).is_some_and(|b| {
+            let hover = s().open.is_none() && !ctxmenu::is_open() && s().state.get(&(h.0 as isize)).is_some_and(|b| {
                 b.hits.iter().any(|hit| hit.kind == Kind::Caffeine && tray_hit(hit, p))
             });
             if hover {
@@ -4706,19 +4822,18 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
                 clear_caffeine_hover(h);
             }
             // issue #58: com um menu da barra aberto, passar o ponteiro por outro título abre o menu dele, como no Mac
-            let open = s().open;
-            if open < 0 || h != s().open_bar || !ctxmenu::is_open() {
+            let Some(open) = s().open else { return LRESULT(0) };
+            if h != s().open_bar || !ctxmenu::is_open() {
                 return LRESULT(0);
             }
             let hits = s().state.get(&(h.0 as isize)).map(|b| b.hits.clone()).unwrap_or_default();
-            let Some(ho) = hits.get(open as usize) else { return LRESULT(0) };
             let menu_k = |k: Kind| matches!(k, Kind::Logo | Kind::App | Kind::Menu);
-            if !menu_k(ho.kind) {
+            if !menu_k(open.0) {
                 return LRESULT(0);
             }
             let sc = ui::scale(h);
-            for (i, t) in hits.iter().enumerate() {
-                if i as i32 == open || !menu_k(t.kind) || p.x < t.r.left || p.x >= t.r.right || p.y < t.r.top || p.y >= t.r.bottom {
+            for t in &hits {
+                if (t.kind, t.index) == open || !menu_k(t.kind) || p.x < t.r.left || p.x >= t.r.right || p.y < t.r.top || p.y >= t.r.bottom {
                     continue;
                 }
                 s().trocando = true;
@@ -4742,16 +4857,18 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             let r = Box::from_raw(l.0 as *mut MenuLido);
             LENDO_MENU.store(false, Ordering::SeqCst);
             let target = HWND(r.target as *mut _);
-            if r.items.is_empty() || !IsWindow(target).as_bool() {
+            if r.items.is_empty() || target != s().fg || !IsWindow(target).as_bool() {
                 return LRESULT(0);
             }
-            if r.hit < 0 || r.hit as usize >= bs().hits.len() || bs().hits[r.hit as usize].kind != Kind::Menu {
-                return LRESULT(0); // a barra mudou durante a leitura
+            let keep = s().cur;
+            s().cur = h;
+            if let Some(hit) = bs().hits.iter().position(|t| t.kind == Kind::Menu && t.index == r.index) {
+                let id = show_at(hit as i32, &r.items);
+                if id != 0 {
+                    manda_comando(target, id);
+                }
             }
-            let id = show_at(r.hit, &r.items);
-            if id != 0 {
-                manda_comando(target, id);
-            }
+            s().cur = keep;
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
@@ -4836,7 +4953,7 @@ pub fn sound_changed(device: bool) {
         AUDIO_STALE.store(true, Ordering::Relaxed);
     }
     refresh_status();
-    if s().open < 0 {
+    if s().open.is_none() {
         render_all();
     }
 }
@@ -4976,7 +5093,7 @@ fn tique_ocultar() {
             }
             return;
         }
-        let perto = p.y <= mi.rcMonitor.top + height_on(hm) + 12 || s().open >= 0 || ctxmenu::is_open();
+        let perto = p.y <= mi.rcMonitor.top + height_on(hm) + 12 || s().open.is_some() || ctxmenu::is_open();
         if perto {
             *fora = 0;
             return;
@@ -5296,7 +5413,7 @@ pub fn update() {
             s().titles = generic_titles(a.as_deref());
         }
     }
-    if s().open < 0 && s().foto.is_none() {
+    if s().open.is_none() && s().foto.is_none() {
         render_if_changed();
     }
 }

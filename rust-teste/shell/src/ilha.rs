@@ -18,7 +18,7 @@ use comum::windows::Win32::Graphics::Direct2D::Common::*;
 use comum::windows::Win32::Graphics::Direct2D::*;
 use comum::windows::Win32::Graphics::DirectWrite::*;
 use comum::windows::Win32::Graphics::Dwm::*;
-use comum::windows::Win32::Graphics::Gdi::{BeginPaint, CreateRectRgn, EndPaint, GetMonitorInfoW, IntersectRect, MonitorFromPoint, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT};
+use comum::windows::Win32::Graphics::Gdi::{BeginPaint, CreateRectRgn, EndPaint, GetMonitorInfoW, IntersectRect, InvalidateRect, MonitorFromPoint, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT};
 use comum::windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use comum::windows::Win32::Media::Audio::*;
 use comum::windows::Win32::NetworkManagement::IpHelper::*;
@@ -34,7 +34,7 @@ use comum::windows::Win32::System::SystemInformation::*;
 use comum::windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use comum::windows::Win32::System::Threading::*;
 use comum::windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use comum::windows::Win32::UI::HiDpi::GetDpiForWindow;
+use comum::windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
 use comum::windows::Win32::UI::Shell::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
@@ -1734,6 +1734,24 @@ fn update_timers() {
         }
     }
 }
+fn invalidate_menu_bar() {
+    let bar = menubar::hwnd();
+    if !bar.0.is_null() {
+        unsafe { let _ = InvalidateRect(bar, None, false); }
+    }
+}
+
+pub fn menu_bar_bounds() -> Option<RECT> {
+    let st = s();
+    let r = st.rgn;
+    if !st.shown || st.foto.is_some() || r.left >= r.right || r.top >= r.bottom {
+        return None;
+    }
+    let mut window = RECT::default();
+    unsafe { GetWindowRect(st.wnd, &mut window).ok()?; }
+    Some(RECT { left: window.left + r.left, top: window.top + r.top, right: window.left + r.right, bottom: window.top + r.bottom })
+}
+
 fn place() {
     let st = s();
     if st.foto.is_some() {
@@ -1743,12 +1761,20 @@ fn place() {
         let mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(mon, &mut mi);
-        let mb = menubar::hwnd();
-        let k = if mb.0.is_null() { 1.0 } else { GetDpiForWindow(mb) as f32 / 96.0 };
+        let (mut dpi, mut dy) = (96, 96);
+        if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy).is_err() {
+            dpi = GetDpiForSystem();
+        }
+        let k = dpi as f32 / 96.0;
         st.bar_pt = (menubar::height_on(mon) as f32 / k).max(18.0);
         let (w, h) = ((wmax() * k).round() as i32, (hmax() * k).round() as i32);
         let x = mi.rcMonitor.left + (mi.rcMonitor.right - mi.rcMonitor.left - w) / 2;
+        let mut before = RECT::default();
+        let _ = GetWindowRect(st.wnd, &mut before);
         let _ = SetWindowPos(st.wnd, HWND_TOPMOST, x, mi.rcMonitor.top, w, h, SWP_NOACTIVATE | if st.shown { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOREDRAW });
+        if st.shown && (before.left != x || before.top != mi.rcMonitor.top) {
+            invalidate_menu_bar();
+        }
     }
 }
 fn start_frames() {
@@ -6472,6 +6498,7 @@ fn set_region() {
     unsafe {
         SetWindowRgn(st.wnd, CreateRectRgn(r.left, r.top, r.right, r.bottom), false);
     }
+    invalidate_menu_bar();
 }
 fn paint() {
     let st = s();
@@ -6683,6 +6710,7 @@ fn frame() {
             }
             st.shown = false;
             st.rgn = RECT::default();
+            invalidate_menu_bar();
             vidro_segue();
         }
         update_timers();
@@ -8099,6 +8127,7 @@ pub fn reload() {
         }
         st.shown = false;
         st.rgn = RECT::default();
+        invalidate_menu_bar();
         st.mode = Mode::Hidden;
     }
     st.style = ns;
@@ -8189,6 +8218,7 @@ fn apply_full(on: bool) {
         }
         st.shown = false;
         st.rgn = RECT::default();
+        invalidate_menu_bar();
         st.mode = Mode::Hidden;
         st.prev = Mode::Hidden;
         st.open_on = false;
