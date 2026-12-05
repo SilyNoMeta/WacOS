@@ -1361,6 +1361,28 @@ fn taxa_rede(valor: Option<f64>, seta: &str) -> String {
     unreachable!()
 }
 
+unsafe fn desenha_icone_captura(rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, cx: f32, cy: f32) {
+    let Ok(moldura) = ui::d2d().CreatePathGeometry() else { return };
+    let Ok(caminho) = moldura.Open() else { return };
+
+    for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let ponto = |x: f32, y: f32| pt(cx + dx * x, cy + dy * y);
+        caminho.BeginFigure(ponto(2.9, 5.3), D2D1_FIGURE_BEGIN_HOLLOW);
+        caminho.AddLine(ponto(4.6, 5.3));
+        caminho.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+            point1: ponto(6.3, 5.3),
+            point2: ponto(6.3, 3.6),
+        });
+        caminho.AddLine(ponto(6.3, 2.2));
+        caminho.EndFigure(D2D1_FIGURE_END_OPEN);
+    }
+
+    if caminho.Close().is_ok() {
+        rt.DrawGeometry(&moldura, br, 1.4, None);
+        rt.DrawEllipse(&ell(pt(cx, cy), 2.45, 2.45), br, 1.4, None);
+    }
+}
+
 unsafe fn desenha_icone_uso(
     rt: &ID2D1RenderTarget, br: &ID2D1SolidColorBrush, aba: MonitorTab, cx: f32, cy: f32,
 ) {
@@ -2319,8 +2341,8 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
                 if let Some(time) = time {
                     txt(rt, &time, tf_n, rf(bx.left + 21.0, bx.top, bx.right, bx.bottom), br);
                 }
-            } else if !sym("camera.fill", bx, 14.0) {
-                glyph(0xE722, bx);
+            } else {
+                desenha_icone_captura(rt, br, bx.left + 8.0, hh / 2.0);
             }
         });
     }
