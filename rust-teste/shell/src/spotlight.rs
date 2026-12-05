@@ -3914,6 +3914,10 @@ fn row_actions(h: HWND, index: i32) {
     let button = footer_button(st, st.h);
     let mut origin = POINT { x: (button.left * k) as i32, y: (button.bottom * k) as i32 };
     unsafe { let _ = comum::windows::Win32::Graphics::Gdi::ClientToScreen(h, &mut origin); }
+    if result.kind == Kind::App {
+        app_row_menu(h, origin, result, true);
+        return;
+    }
     if matches!(result.kind, Kind::LibraryLink | Kind::LibrarySnippet) {
         if let Some(entry) = library_entry(&result) {
             library_actions(h, origin, entry);
@@ -4286,6 +4290,51 @@ fn set_mode(m: i32) {
     refresh();
 }
 /// O menu de arquivos mantém os verbos do Explorer. O de apps usa as ações do WacOS.
+fn app_row_menu(h: HWND, sp: POINT, r: Res, copy_path: bool) {
+    if let Some(game) = game_catalog::find(&r.target) {
+        let (mut items, app_menu) = game.menu();
+        if copy_path {
+            items.push(MItem::new(tr("Copiar caminho"), 10).icon(0xE8C8));
+        }
+        match ctxmenu::show_items(h, sp, &items) {
+            1 => open_result(r, false),
+            2 => hide_named_app(&r.name),
+            10 => copy_text(&r.target),
+            command => game.context_action(command, app_menu, || close(false)),
+        }
+        return;
+    }
+    let st = s();
+    let menu = crate::app_menu::AppMenu::new(&r.target);
+    let mut items = vec![MItem::new(tr("Abrir"), 1).shortcut("Enter").icon(0xE8E5)];
+    menu.append(&mut items, true);
+    let pinned = apps::list().iter().any(|a| a.pinned && (a.id == format!("aumid:{}", r.target.to_lowercase()) || a.exe.eq_ignore_ascii_case(&r.target)));
+    if !pinned || st.mode == 1 {
+        items.push(MItem::sep());
+    }
+    if !pinned {
+        items.push(MItem::new(tr("Manter no Dock"), 3).icon(0xE718));
+    }
+    if st.mode == 1 {
+        items.push(MItem::new(tr("Ocultar do Launchpad"), 2).icon(0xED1A));
+    }
+    if copy_path {
+        items.push(MItem::new(tr("Copiar caminho"), 10).icon(0xE8C8));
+    }
+    menu.append_management(&mut items);
+    match ctxmenu::show_items(h, sp, &items) {
+        1 => open_result(r, false),
+        2 => hide_named_app(&r.name),
+        3 => {
+            if apps::pin_apps_folder(&r.target, &r.name) {
+                crate::dock::update();
+            }
+        }
+        10 => copy_text(&r.target),
+        command => menu.dispatch(command, &r.name, || close(false)),
+    }
+}
+
 fn row_menu(h: HWND, l: LPARAM, i: i32) {
     let st = s();
     st.sel = i;
@@ -4301,39 +4350,7 @@ fn row_menu(h: HWND, l: LPARAM, i: i32) {
         let _ = comum::windows::Win32::Graphics::Gdi::ClientToScreen(h, &mut sp);
     }
     if r.kind == Kind::App {
-        if let Some(game) = game_catalog::find(&r.target) {
-            let (items, app_menu) = game.menu();
-            match ctxmenu::show_items(h, sp, &items) {
-                1 => open_result(r, false),
-                2 => hide_named_app(&r.name),
-                command => game.context_action(command, app_menu, || close(false)),
-            }
-            return;
-        }
-        let menu = crate::app_menu::AppMenu::new(&r.target);
-        let mut items = vec![MItem::new(tr("Abrir"), 1).shortcut("Enter").icon(0xE8E5)];
-        menu.append(&mut items, true);
-        let pinned = apps::list().iter().any(|a| a.pinned && (a.id == format!("aumid:{}", r.target.to_lowercase()) || a.exe.eq_ignore_ascii_case(&r.target)));
-        if !pinned || st.mode == 1 {
-            items.push(MItem::sep());
-        }
-        if !pinned {
-            items.push(MItem::new(tr("Manter no Dock"), 3).icon(0xE718));
-        }
-        if st.mode == 1 {
-            items.push(MItem::new(tr("Ocultar do Launchpad"), 2).icon(0xED1A));
-        }
-        menu.append_management(&mut items);
-        match ctxmenu::show_items(h, sp, &items) {
-            1 => open_result(r, false),
-            2 => hide_named_app(&r.name),
-            3 => {
-                if apps::pin_apps_folder(&r.target, &r.name) {
-                    crate::dock::update();
-                }
-            }
-            command => menu.dispatch(command, &r.name, || close(false)),
-        }
+        app_row_menu(h, sp, r, false);
         return;
     }
     if !(Kind::Doc..=Kind::Other).contains(&r.kind) || !r.target.contains(":\\") {

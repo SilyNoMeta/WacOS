@@ -190,10 +190,6 @@ impl AppMenu {
         );
     }
 
-    pub(crate) fn has_folder(&self) -> bool {
-        self.folder.is_some()
-    }
-
     pub(crate) fn reveal_path(&self) -> Option<&Path> {
         self.folder
             .as_deref()
