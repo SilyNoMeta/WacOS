@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -21,7 +22,7 @@ use comum::windows::Win32::Graphics::Gdi::*;
 use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::Ole::*;
 use comum::windows::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount};
-use comum::windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use comum::windows::Win32::System::SystemServices::{MODIFIERKEYS_FLAGS, MK_SHIFT};
 use comum::windows::Win32::UI::Accessibility::*;
 use comum::windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use comum::windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -29,6 +30,7 @@ use comum::windows::Win32::UI::Shell::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
 
+use crate::app_menu::{AdminLaunch, AppMenu};
 use crate::apps::{self, App};
 use crate::dock_stacks::{AppStack, StackModel};
 use crate::missioncontrol;
@@ -3143,8 +3145,46 @@ fn jump_ids(a: &App) -> (String, String) {
     };
     (exe, aumid)
 }
-fn stack_menu(i: usize, manage: bool) {
+fn extended_app_menu(a: &App, items: &mut Vec<MItem>) -> AppMenu {
+    let exe = Path::new(&a.exe);
+    let mut menu = if let Some(arguments) = apps::chrome_profile_arguments(a) {
+        // A abertura normal do perfil usa o executável e os argumentos do próprio perfil.
+        AppMenu::new(&a.exe).with_admin_launch(AdminLaunch::executable(exe, &arguments, None))
+    } else {
+        AppMenu::new(&a.launch)
+    };
+    if menu.reveal_path().is_none()
+        && a.launch.strip_prefix("shell:AppsFolder\\").is_some_and(|id| !id.contains('!'))
+        && exe.is_absolute() && exe.is_file()
+        && !acoes_app::hospedeiro_do_app(exe) && !acoes_app::interpretador(exe)
+        && !crate::launchpad::game_catalog::launcher("", &a.exe)
+        && !["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "firefox.exe"]
+            .iter().any(|name| exe.file_name().is_some_and(|file| file.eq_ignore_ascii_case(name)))
+        && a.wins.iter().any(|win| {
+            apps::exe_of_window(win.hwnd).eq_ignore_ascii_case(&a.exe)
+                && apps::id_of_window(win.hwnd).eq_ignore_ascii_case(&a.id)
+        })
+    {
+        // Apps Win32 podem agrupar janelas com um AUMID que não está registrado no AppsFolder.
+        menu = AppMenu::new(&a.exe);
+    }
+    menu.append(items, false);
+    if !a.finder {
+        menu.append_uninstall(items);
+    }
+    menu
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StackMenu {
+    Open,
+    Manage,
+    Extended,
+}
+
+fn stack_menu(i: usize, mode: StackMenu) {
     let Some(stack) = d().items.get(i).and_then(stack_at) else { return };
+    let manage = mode != StackMenu::Open;
     const UNGROUP: i32 = 1;
     const MEMBER_START: i32 = 2;
     const FRONT: i32 = 0;
@@ -3153,7 +3193,11 @@ fn stack_menu(i: usize, manage: bool) {
     const QUIT: i32 = 3;
     const MEMBER_ACTIONS: i32 = 4;
     let mut menu = Vec::new();
+    let mut front_actions = Vec::new();
     let mut front_quit = None;
+    let extended_start = MEMBER_START + stack.members.len() as i32 * MEMBER_ACTIONS;
+    let mut extended_choices = Vec::new();
+    let mut extended_menus = Vec::new();
     for (n, id) in stack.members.iter().enumerate() {
         let Some(a) = apps::list().iter().find(|a| a.pinned && a.stack_id() == id) else { continue };
         let name = apps::nome_visivel(&icon_name(a), &icon_exe(a));
@@ -3162,7 +3206,24 @@ fn stack_menu(i: usize, manage: bool) {
             let mut item = mi(&name, 0);
             item.sub.push(mi(&tr("Trazer para a Frente"), select + FRONT).disabled(id == &stack.front));
             item.sub.push(mi(&tr("Remover da Pilha"), select + REMOVE));
-            item.sub.push(mi(&tr("Mostrar no Finder"), select + REVEAL));
+            if mode == StackMenu::Extended {
+                let mut actions = Vec::new();
+                let app = extended_app_menu(a, &mut actions);
+                for action in &mut actions {
+                    let command = extended_start + extended_choices.len() as i32;
+                    extended_choices.push((extended_menus.len(), action.id));
+                    action.id = command;
+                }
+                extended_menus.push((app, name.clone()));
+                if id == &stack.front {
+                    front_actions = actions;
+                } else {
+                    item.sub.push(MItem::sep());
+                    item.sub.extend(actions);
+                }
+            } else {
+                item.sub.push(mi(&tr("Mostrar no Finder"), select + REVEAL));
+            }
             if !a.finder && !a.wins.is_empty() {
                 item.sub.push(MItem::sep());
                 item.sub.push(mi(&tr("Encerrar"), select + QUIT));
@@ -3178,6 +3239,10 @@ fn stack_menu(i: usize, manage: bool) {
     if manage {
         menu.push(MItem::sep());
         menu.push(mi(&tr("Desagrupar Pilha"), UNGROUP));
+        if !front_actions.is_empty() {
+            menu.push(MItem::sep());
+            menu.extend(front_actions);
+        }
         if let Some(item) = front_quit {
             menu.push(MItem::sep());
             menu.push(item);
@@ -3185,6 +3250,13 @@ fn stack_menu(i: usize, manage: bool) {
     }
     let choice = show_menu(i, &menu);
     if choice <= 0 {
+        return;
+    }
+    if choice >= extended_start {
+        if let Some(&(member, command)) = extended_choices.get((choice - extended_start) as usize) {
+            let (app, name) = extended_menus.swap_remove(member);
+            app.dispatch(command, &name, || {});
+        }
         return;
     }
     let open = choice != UNGROUP && !manage;
@@ -3232,10 +3304,10 @@ fn stack_menu(i: usize, manage: bool) {
     }
 }
 
-fn context_menu(i: usize) {
+fn context_menu(i: usize, extended: bool) {
     let it = d().items[i];
     if it.stack_anchor >= 0 {
-        stack_menu(i, true);
+        stack_menu(i, if extended { StackMenu::Extended } else { StackMenu::Manage });
         return;
     }
     match it.kind {
@@ -3383,7 +3455,13 @@ fn context_menu(i: usize) {
     }
     m.push(opts);
     const REVEAL: i32 = 12;
-    m.push(mi(&tr("Mostrar no Finder"), REVEAL));
+    let app_menu = if extended {
+        m.push(MItem::sep());
+        Some(extended_app_menu(&a, &mut m))
+    } else {
+        m.push(mi(&tr("Mostrar no Finder"), REVEAL));
+        None
+    };
     m.push(MItem::sep());
     if !a.wins.is_empty() {
         m.push(mi(&tr("Mostrar Todas as Janelas"), 13));
@@ -3396,6 +3474,9 @@ fn context_menu(i: usize) {
         m.push(mi(&tr("Abrir"), 16));
     }
     let id = show_menu(i, &m);
+    if let Some(menu) = app_menu {
+        menu.dispatch(id, &a.name, || {});
+    }
     if id == REVEAL {
         apps::show_in_finder(&a);
         return;
@@ -3984,7 +4065,7 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             let it = st.items[i as usize];
             if it.stack_anchor >= 0 {
-                stack_menu(i as usize, false);
+                stack_menu(i as usize, StackMenu::Open);
                 return LRESULT(0);
             }
             match it.kind {
@@ -4013,7 +4094,7 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             let i = hit_test(lp.x, lp.y);
             st.hover = -1;
             if i >= 0 {
-                context_menu(i as usize);
+                context_menu(i as usize, w.0 & MK_SHIFT.0 as usize != 0);
             } else if lp.y >= st.bg.top {
                 background_menu();
             }

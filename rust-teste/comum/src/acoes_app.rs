@@ -352,7 +352,8 @@ fn ler_url(path: &Path) -> Option<String> {
 pub struct AtalhoLnk {
     pub alvo: String,
     pub aumid: String,
-    argumentos: String,
+    pub argumentos: String,
+    pub pasta: String,
 }
 
 pub fn ler_lnk(path: &Path) -> AtalhoLnk {
@@ -379,6 +380,12 @@ pub fn ler_lnk(path: &Path) -> AtalhoLnk {
             .ok()
             .map(|_| from_w(&buf))
             .unwrap_or_default();
+        buf[0] = 0;
+        let pasta = sl
+            .GetWorkingDirectory(&mut buf)
+            .ok()
+            .map(|_| from_w(&buf))
+            .unwrap_or_default();
         let aumid = sl
             .cast::<IPropertyStore>()
             .ok()
@@ -388,6 +395,7 @@ pub fn ler_lnk(path: &Path) -> AtalhoLnk {
             alvo,
             aumid,
             argumentos,
+            pasta,
         }
     }
 }
@@ -751,7 +759,7 @@ fn produto_msi(sub: &str) -> Option<String> {
     Some(sub.to_ascii_uppercase())
 }
 
-fn interpretador(p: &Path) -> bool {
+pub fn interpretador(p: &Path) -> bool {
     let Some(nome) = p.file_stem().and_then(|n| n.to_str()) else {
         return true;
     };
@@ -955,6 +963,10 @@ fn item_apps_folder(s: &str) -> Option<(String, IShellItem)> {
     }
 }
 
+pub fn parsing_apps_folder(target: &str) -> Option<String> {
+    item_apps_folder(target).map(|(parsing, _)| parsing)
+}
+
 fn pidl_valido(dados: &[u8]) -> bool {
     let mut pos = 0;
     while let Some(bytes) = dados.get(pos..pos + 2) {
@@ -1061,7 +1073,7 @@ pub fn local_no_finder(path: &Path, aumid: Option<&str>, exe: &Path) -> Option<P
     app.cible.or(app.raccourci)
 }
 
-fn hospedeiro_do_app(path: &Path) -> bool {
+pub fn hospedeiro_do_app(path: &Path) -> bool {
     path.file_name().is_some_and(|nome| {
         [
             "ApplicationFrameHost.exe",

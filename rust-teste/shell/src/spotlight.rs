@@ -4306,7 +4306,6 @@ fn row_menu(h: HWND, l: LPARAM, i: i32) {
             match ctxmenu::show_items(h, sp, &items) {
                 1 => open_result(r, false),
                 2 => hide_named_app(&r.name),
-                3 => open_result(r, true),
                 command => game.context_action(command, app_menu, || close(false)),
             }
             return;

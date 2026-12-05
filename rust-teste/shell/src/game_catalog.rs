@@ -13,7 +13,7 @@ use comum::windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use comum::*;
 use serde::{Deserialize, Serialize};
 
-use crate::{alertas, apps, game_library, log, menubar, shell, ui};
+use crate::{alertas, app_menu::{self, AdminLaunch, AppMenu}, apps, game_library, log, menubar, shell, ui};
 
 const TARGET_PREFIX: &str = "launchpad-game:";
 const CATALOG_VERSION: u32 = 1;
@@ -160,56 +160,85 @@ impl Entry {
     fn direct_executable(&self) -> Option<&Path> {
         let Source::Installed(game) = &self.source else { return None };
         let exe = game.direct_executable()?;
-        let path = exe.to_string_lossy();
-        let shared = CATALOG.lock().unwrap().as_ref().is_some_and(|catalog| {
-            catalog.entries.iter().any(|entry| entry.id != self.id && entry.icon_path().eq_ignore_ascii_case(&path))
-        });
-        (!shared).then_some(exe)
+        self.executable_is_unique(exe).then_some(exe)
     }
 
-    fn app_menu(&self) -> Option<crate::app_menu::AppMenu> {
-        if let Some(exe) = self.direct_executable() {
-            return Some(crate::app_menu::AppMenu::new(&exe.to_string_lossy()));
-        }
-        let app = match &self.source {
+    fn executable_is_unique(&self, exe: &Path) -> bool {
+        let key = path_key(exe);
+        let catalog = CATALOG.lock().unwrap();
+        !catalog.as_ref().is_some_and(|catalog| {
+            catalog.entries.iter().any(|entry| {
+                if entry.id == self.id {
+                    return false;
+                }
+                match &entry.source {
+                    Source::Installed(game) => {
+                        let same = |path: &Path| path_key(path) == key;
+                        game.executable.as_deref().is_some_and(same)
+                            || matches!(&game.launch, game_library::Launch::Executable(path) if same(path))
+                    }
+                    Source::Shortcut(_) => false,
+                }
+            })
+        })
+    }
+
+    fn app_menu(&self) -> AppMenu {
+        match &self.source {
             Source::Installed(game) => {
-                let game_library::Launch::Uri(uri) = &game.launch else { return None };
-                comum::acoes_app::resolver_jogo(Some(uri), None, &game.install_dir)
+                let folder = game.install_dir.is_dir().then(|| game.install_dir.clone());
+                let command = game.executable_command().filter(|(exe, _, _)| {
+                    self.executable_is_unique(exe) && !launcher("", &exe.to_string_lossy())
+                        && !comum::acoes_app::interpretador(exe) && !comum::acoes_app::hospedeiro_do_app(exe)
+                });
+                let admin = command.and_then(|(exe, args, cwd)| AdminLaunch::executable(exe, args, Some(cwd)));
+                if matches!(game.launch, game_library::Launch::Executable(_)) {
+                    if let Some((exe, _, _)) = command {
+                        return AppMenu::new(&exe.to_string_lossy()).with_game_actions(folder, admin);
+                    }
+                }
+                let uri = match &game.launch {
+                    game_library::Launch::Uri(uri) => Some(uri.as_str()),
+                    _ => None,
+                };
+                let resolved = comum::acoes_app::resolver_jogo(uri, None, &game.install_dir);
+                AppMenu::for_game(resolved, folder, admin)
             }
-            Source::Shortcut(_) => {
-                let id = self.id.strip_prefix("steam:")?;
-                let uri = format!("steam://rungameid/{id}");
-                comum::acoes_app::resolver(Path::new(&uri), None)
+            Source::Shortcut(path) => {
+                // Catalog shortcuts identify a game through a launcher or protocol.
+                let mut resolved = self.id.strip_prefix("steam:").map_or_else(
+                    comum::acoes_app::AppResolvido::default,
+                    |id| comum::acoes_app::resolver(Path::new(&format!("steam://rungameid/{id}")), None),
+                );
+                let folder = resolved.cible.as_deref().filter(|p| p.is_dir()).map(Path::to_path_buf);
+                resolved.raccourci = path.is_file().then(|| path.clone());
+                AppMenu::for_game(resolved, folder, None)
             }
-        };
-        crate::app_menu::AppMenu::so_desinstalacao(app)
+        }
     }
 
-    pub fn menu(&self) -> (Vec<Item>, Option<crate::app_menu::AppMenu>) {
+    pub fn menu(&self) -> (Vec<Item>, AppMenu) {
         let path = self.icon_path();
         let app = self.app_menu();
-        let mut items = vec![
-            Item::new(tr("Abrir"), 1).icon(0xE8E5),
-            Item::new(tr("Mostrar no Finder"), 3).icon(0xE838),
+        let mut items = vec![Item::new(tr("Abrir"), 1).icon(0xE8E5)];
+        app.append(&mut items, false);
+        items.extend([
             Item::sep(),
             Item::new(tr("Ocultar do Launchpad"), 2).icon(0xED1A),
             Item::new(tr("Alterar Ícone…"), 4).icon(0xEB9F),
-        ];
+        ]);
         if apps::has_custom_icon(&self.name, &path) {
             items.push(Item::new(tr("Restaurar Ícone Original"), 5).icon(0xE7A7));
         }
         items.push(Item::new(tr("Renomear…"), 6).icon(0xE8AC));
-        if let Some(app) = &app {
-            if self.direct_executable().is_some() && !apps::list().iter().any(|a| a.pinned && a.exe.eq_ignore_ascii_case(&path)) {
-                items.push(Item::new(tr("Manter no Dock"), 7).icon(0xE718));
-            }
-            app.append(&mut items, false);
-            app.append_management(&mut items);
+        if self.direct_executable().is_some() && !apps::list().iter().any(|a| a.pinned && a.exe.eq_ignore_ascii_case(&path)) {
+            items.push(Item::new(tr("Manter no Dock"), 7).icon(0xE718));
         }
+        app.append_management(&mut items);
         (items, app)
     }
 
-    pub fn context_action(&self, command: i32, app: Option<crate::app_menu::AppMenu>, close: impl FnOnce()) {
+    pub fn context_action(&self, command: i32, app: AppMenu, close: impl FnOnce()) {
         let path = self.icon_path();
         match command {
             4 => {
@@ -226,11 +255,7 @@ impl Entry {
                     crate::dock::update();
                 }
             }
-            _ => {
-                if let Some(app) = app {
-                    app.dispatch(command, &self.name, close);
-                }
-            }
+            _ => app.dispatch(command, &self.name, close),
         }
     }
 
@@ -239,12 +264,14 @@ impl Entry {
     }
 
     pub fn open(&self, reveal: bool) {
-        let result = match &self.source {
-            Source::Installed(game) if reveal => game_library::open_folder(game),
-            Source::Installed(game) => game_library::launch(game),
-            Source::Shortcut(path) if reveal => {
-                if comum::acoes_app::abrir_local(path) { Ok(()) } else { Err(tr("Não foi possível abrir o local.")) }
+        if reveal {
+            if let Some(path) = self.app_menu().reveal_path() {
+                app_menu::reveal_path(path);
             }
+            return;
+        }
+        let result = match &self.source {
+            Source::Installed(game) => game_library::launch(game),
             Source::Shortcut(path) => {
                 shell::abrir(Some("open"), &path.to_string_lossy(), "", "", SW_SHOWNORMAL);
                 Ok(())

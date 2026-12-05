@@ -1020,10 +1020,6 @@ fn right_click(h: HWND, l: LPARAM) {
                 filter();
                 paint();
             }
-            3 => {
-                close();
-                game.open(true);
-            }
             command => game.context_action(command, app_menu, close),
         }
         return;

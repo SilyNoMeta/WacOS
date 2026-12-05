@@ -188,7 +188,7 @@ fn guarda(h: HWND, de: &DaJanela, muda: impl FnOnce(&mut DaJanela)) {
         }
     }
 }
-fn exe_of_window(h: HWND) -> String {
+pub(crate) fn exe_of_window(h: HWND) -> String {
     let d = guardado(h);
     if !d.exe.is_empty() || d.pid == 0 {
         return d.exe;
@@ -1731,6 +1731,20 @@ pub fn launch(a: &mut App, args: &str) {
         }
     });
 }
+pub(crate) fn chrome_profile_arguments(a: &App) -> Option<String> {
+    if !chrome_browser(&a.id, &a.exe) || a.launch.to_lowercase().ends_with(".lnk")
+        || !a.chrome_icon.to_lowercase().ends_with("\\google profile.ico")
+    {
+        return None;
+    }
+    let (parent, _) = a.chrome_icon.rsplit_once('\\')?;
+    let (folder, profile) = parent.rsplit_once('\\')?;
+    if folder.contains('"') || profile.contains('"') {
+        return None;
+    }
+    Some(format!("--user-data-dir=\"{folder}\" --profile-directory=\"{profile}\""))
+}
+
 fn launch_now(mut a: App, args: &str) {
     if a.pinned {
         let id0 = a.id.clone();
@@ -1746,24 +1760,14 @@ fn launch_now(mut a: App, args: &str) {
             }));
         }
     }
-    if chrome_browser(&a.id, &a.exe) && !a.launch.to_lowercase().ends_with(".lnk") && a.chrome_icon.to_lowercase().ends_with("\\google profile.ico") {
-        // PR #355: o perfil certo do Chrome (a pasta do perfil é a do ícone)
-        let ci = &a.chrome_icon;
-        if let Some(end) = ci.rfind('\\') {
-            if let Some(start) = ci[..end].rfind('\\') {
-                let (profile, folder) = (&ci[start + 1..end], &ci[..start]);
-                if !folder.contains('"') && !profile.contains('"') {
-                    let mut flags = format!("--user-data-dir=\"{folder}\" --profile-directory=\"{profile}\"");
-                    if !args.is_empty() {
-                        flags += " ";
-                        flags += args;
-                    }
-                    if launch_no_occlusion(&a.exe, &flags, &a.exe) || shell_open(&a.exe, Some(&flags)) {
-                        log!("dock: abrindo {} (perfil {profile})", a.name);
-                        return;
-                    }
-                }
-            }
+    if let Some(mut flags) = chrome_profile_arguments(&a) {
+        if !args.is_empty() {
+            flags += " ";
+            flags += args;
+        }
+        if launch_no_occlusion(&a.exe, &flags, &a.exe) || shell_open(&a.exe, Some(&flags)) {
+            log!("dock: abrindo {} (perfil do Chrome)", a.name);
+            return;
         }
     }
     for c in [&a.launch, &a.exe] {

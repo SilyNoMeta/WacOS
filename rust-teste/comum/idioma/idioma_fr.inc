@@ -446,6 +446,8 @@
 { L"Mostrar destino no Finder", L"Afficher la cible dans le Finder" },
 { L"Mostrar atalho no Finder", L"Afficher le raccourci dans le Finder" },
 { L"Executar como administrador", L"Exécuter en tant qu’administrateur" },
+{ L"Executar como administrador (indisponível)", L"Exécuter en tant qu’administrateur (indisponible)" },
+{ L"Não foi possível executar como administrador.", L"Impossible d’exécuter en tant qu’administrateur." },
 { L"Desinstalar…", L"Désinstaller…" },
 { L"Desinstalar", L"Désinstaller" },
 { L"Mover para a Lixeira", L"Mettre à la Corbeille" },

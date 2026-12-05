@@ -641,6 +641,8 @@
 { L"Mostrar destino no Finder", L"Show Target in Finder" },
 { L"Mostrar atalho no Finder", L"Show Shortcut in Finder" },
 { L"Executar como administrador", L"Run as Administrator" },
+{ L"Executar como administrador (indisponível)", L"Run as Administrator (unavailable)" },
+{ L"Não foi possível executar como administrador.", L"Could not run as administrator." },
 { L"Desinstalar…", L"Uninstall…" },
 { L"Desinstalar", L"Uninstall" },
 { L"Mover para a Lixeira", L"Move to Recycle Bin" },

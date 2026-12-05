@@ -64,9 +64,40 @@ pub struct Game {
     pub art: Option<PathBuf>,
     working_dir: Option<PathBuf>,
     arguments: Option<String>,
+    #[serde(default)]
+    manifest_executable: bool,
 }
 
 impl Game {
+    pub(crate) fn executable_command(&self) -> Option<(&Path, &str, &Path)> {
+        let exe = match &self.launch {
+            Launch::Executable(exe) => exe,
+            Launch::Uri(_) => self.verified_uri_executable()?,
+            Launch::Unavailable => return None,
+        };
+        Some((
+            exe,
+            self.arguments.as_deref().unwrap_or_default(),
+            self.working_dir(exe),
+        ))
+    }
+
+    fn verified_uri_executable(&self) -> Option<&Path> {
+        let exe = self.executable.as_deref()?;
+        let stem = exe.file_stem()?.to_str()?;
+        let title_match = matches_game_title(&normalized_title(stem), &normalized_title(&self.name));
+        if auxiliary_executable(stem) || (!self.manifest_executable && !title_match) {
+            return None;
+        }
+        let root = self.install_dir.canonicalize().ok()?;
+        let file = exe.canonicalize().ok()?;
+        file.starts_with(root).then_some(exe)
+    }
+
+    fn working_dir<'a>(&'a self, exe: &'a Path) -> &'a Path {
+        self.working_dir.as_deref().or_else(|| exe.parent()).unwrap_or(&self.install_dir)
+    }
+
     pub fn direct_executable(&self) -> Option<&Path> {
         let Launch::Executable(exe) = &self.launch else {
             return None;
@@ -148,21 +179,12 @@ pub fn launch(game: &Game) -> Result<(), String> {
 }
 
 fn launch_exe(game: &Game, exe: &Path) -> Result<(), String> {
-    let working_dir = game
-        .working_dir
-        .as_deref()
-        .or_else(|| exe.parent())
-        .unwrap_or(&game.install_dir);
     let mut command = Command::new(exe);
-    command.current_dir(working_dir);
+    command.current_dir(game.working_dir(exe));
     if let Some(arguments) = &game.arguments {
         command.raw_arg(arguments);
     }
     command.spawn().map(|_| ()).map_err(|e| e.to_string())
-}
-
-pub fn open_folder(game: &Game) -> Result<(), String> {
-    shell_open(game.install_dir.as_os_str())
 }
 
 struct RegistryKey(HKEY);
@@ -529,6 +551,10 @@ fn auxiliary_executable(stem: &str) -> bool {
         || stem.to_ascii_lowercase().ends_with("_be")
 }
 
+fn matches_game_title(stem: &str, title: &str) -> bool {
+    !title.is_empty() && (stem == title || title.strip_suffix("game") == Some(stem))
+}
+
 fn executable_in(root: &Path, name: &str) -> Option<PathBuf> {
     fn walk(
         path: &Path,
@@ -578,13 +604,9 @@ fn executable_in(root: &Path, name: &str) -> Option<PathBuf> {
     found
         .into_iter()
         .max_by_key(|(path, size, depth)| {
-            let filename =
-                normalized_title(&path.file_stem().unwrap_or_default().to_string_lossy());
-            let exact = !name.is_empty()
-                && (filename == name
-                    || name
-                        .strip_suffix("game")
-                        .is_some_and(|short| filename == short));
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            let filename = normalized_title(&stem);
+            let exact = matches_game_title(&filename, &name);
             let shipping = filename.ends_with("shipping");
             let bootstrap = filename.starts_with("play")
                 || filename.ends_with("start")
@@ -641,6 +663,7 @@ fn game(
         art,
         working_dir: None,
         arguments: None,
+        manifest_executable: false,
     }
 }
 
@@ -1048,9 +1071,9 @@ fn epic_games(program_data: &Path) -> Vec<Game> {
             {
                 return None;
             }
-            let executable = value("LaunchExecutable")
-                .and_then(|exe| inside_file(&directory, exe))
-                .or_else(|| executable_in(&directory, name));
+            let manifest_executable = value("LaunchExecutable").and_then(|exe| inside_file(&directory, exe));
+            let exact = manifest_executable.is_some();
+            let executable = manifest_executable.or_else(|| executable_in(&directory, name));
             let namespace = value("CatalogNamespace");
             let item = value("CatalogItemId");
             let launch = match (namespace, item) {
@@ -1063,14 +1086,17 @@ fn epic_games(program_data: &Path) -> Vec<Game> {
                 _ => exe_launch(executable.as_ref()),
             };
             let key = hash_key(&format!("{}:{app}", namespace.unwrap_or("")));
-            Some(game(
+            let mut found = game(
                 Store::Epic,
                 &key,
                 name.to_owned(),
                 directory,
                 launch,
                 executable,
-            ))
+            );
+            found.manifest_executable = exact;
+            found.arguments = value("LaunchCommand").map(str::to_owned);
+            Some(found)
         })
         .collect()
 }
@@ -1107,16 +1133,16 @@ fn registry_games(store: Store, subkey: &str) -> Vec<Game> {
                 .text("gameName")
                 .or_else(|| entry.text("DisplayName"))
                 .unwrap_or_else(|| folder_name(&directory));
-            let executable = entry
-                .text("exe")
-                .and_then(|exe| inside_file(&directory, &exe))
-                .or_else(|| executable_in(&directory, &name));
+            let manifest_executable = entry.text("exe").and_then(|exe| inside_file(&directory, &exe));
+            let exact = manifest_executable.is_some();
+            let executable = manifest_executable.or_else(|| executable_in(&directory, &name));
             let launch = if store == Store::Ubisoft && id.bytes().all(|b| b.is_ascii_digit()) {
                 Launch::Uri(format!("uplay://launch/{id}/0"))
             } else {
                 exe_launch(executable.as_ref())
             };
             let mut found = game(store, &hash_key(&id), name, directory, launch, executable);
+            found.manifest_executable = exact;
             if store == Store::Gog {
                 found.working_dir = entry
                     .text("workingDir")
@@ -1695,6 +1721,43 @@ mod tests {
             games.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
             ["steam:1", "steam:2"]
         );
+    }
+
+    #[test]
+    fn uri_elevation_requires_an_identified_executable_inside_the_game() {
+        let tree = Tree::new();
+        tree.write("Game/bin/Example.exe", []);
+        tree.write("Game/bin/Tool.exe", []);
+        tree.write("Game/bin/Updater.exe", []);
+        tree.write("Other/Example.exe", []);
+        let mut game = game(
+            Store::Steam,
+            "1",
+            "Example".into(),
+            tree.path("Game"),
+            Launch::Uri("steam://rungameid/1".into()),
+            Some(tree.path("Game/bin/Example.exe")),
+        );
+        game.arguments = Some(r#"--profile="Project files""#.into());
+        game.working_dir = Some(tree.path("Game"));
+        assert_eq!(
+            game.executable_command(),
+            Some((
+                tree.path("Game/bin/Example.exe").as_path(),
+                r#"--profile="Project files""#,
+                tree.path("Game").as_path(),
+            ))
+        );
+        game.executable = None;
+        assert!(game.executable_command().is_none());
+        game.executable = Some(tree.path("Other/Example.exe"));
+        assert!(game.executable_command().is_none());
+        game.executable = Some(tree.path("Game/bin/Tool.exe"));
+        assert!(game.executable_command().is_none());
+        game.manifest_executable = true;
+        assert!(game.executable_command().is_some());
+        game.executable = Some(tree.path("Game/bin/Updater.exe"));
+        assert!(game.executable_command().is_none());
     }
 
     #[test]
