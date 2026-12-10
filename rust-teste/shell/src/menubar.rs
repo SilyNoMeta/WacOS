@@ -2829,10 +2829,15 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         let bx = slot(largura_gaveta, Kind::More, 0, &mut r);
         destacar_gaveta(bx);
         let (cx, cy) = ((bx.left + bx.right) / 2.0, hh / 2.0);
-        let glyph_box = rf(cx - 4.5, cy - 3.0, cx + 4.5, cy + 3.0);
-        if !simbolo::draw(rt, "chevron.down", glyph_box, bb) {
-            rt.DrawLine(pt(cx - 4.0, cy - 2.0), pt(cx, cy + 2.0), bb, 1.4, None);
-            rt.DrawLine(pt(cx, cy + 2.0), pt(cx + 4.0, cy - 2.0), bb, 1.4, None);
+        if golden {
+            for k in 0..2 {
+                let ox = cx - 3.5 + k as f32 * 5.5;
+                rt.DrawLine(pt(ox - 2.2, cy - 4.5), pt(ox + 2.2, cy), &br, 1.5, None);
+                rt.DrawLine(pt(ox + 2.2, cy), pt(ox - 2.2, cy + 4.5), &br, 1.5, None);
+            }
+        } else if !sym("chevron.left", bx, 12.0) {
+            rt.DrawLine(pt(cx + 2.0, cy - 5.0), pt(cx - 2.5, cy), &br, 1.6, None);
+            rt.DrawLine(pt(cx - 2.5, cy), pt(cx + 2.0, cy + 5.0), &br, 1.6, None);
         }
     } else if tem_bandeja && cabe_gaveta {
         // A gaveta vazia aparece durante o arrasto sem mover os demais itens.
