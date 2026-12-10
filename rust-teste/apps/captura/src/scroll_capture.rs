@@ -315,6 +315,7 @@ pub(super) fn close(save: bool) {
                 result.clip,
                 &result.monitor,
                 retake,
+                window_pid(result.first_window),
             );
         }
     }

@@ -4882,11 +4882,20 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         }
         WM_MBUTTONUP => {
             let p = lp_dip(h, l);
-            let camera = s().state.get(&(h.0 as isize)).is_some_and(|barra| {
-                barra.hits.iter().any(|t| t.kind == Kind::Capture && p.x >= t.r.left && p.x < t.r.right && p.y >= t.r.top && p.y < t.r.bottom)
+            let camera = s().state.get(&(h.0 as isize)).and_then(|barra| {
+                barra.hits.iter().find(|t| t.kind == Kind::Capture && tray_hit(t, p)).map(|t| t.r)
             });
-            if camera {
-                abrir_captura("--historico");
+            if let Some(camera) = camera {
+                let mut bar = RECT::default();
+                if GetClientRect(h, &mut bar).is_ok() {
+                    let mut anchor = POINT {
+                        x: ((camera.left + camera.right) * 0.5 * ui::scale(h)).round() as i32,
+                        y: bar.bottom,
+                    };
+                    if ClientToScreen(h, &mut anchor).as_bool() {
+                        abrir_captura(&format!("--historico-rapido {},{}", anchor.x, anchor.y));
+                    }
+                }
                 return LRESULT(0);
             }
         }

@@ -26,7 +26,7 @@ mod video_studio;
 mod video_timeline;
 
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use comum::app2d::{self, d2d, dw, salvar_png};
@@ -84,6 +84,7 @@ const SHOW_SHORTCUTS: i32 = 12;
 const UNLOCK_PINS: i32 = 35;
 const CLOSE_PINS: i32 = 36;
 const RESTORE_THUMBNAIL: i32 = 37;
+const SHOW_HISTORY_STRIP: i32 = 38;
 const PAUSE_RECORDING: i32 = 13;
 const RESUME_RECORDING: i32 = 14;
 const FLAG_CLIPBOARD: isize = 1;
@@ -254,9 +255,11 @@ struct Shot {
     img: Img,
     cur: HCURSOR,
     cur_pt: POINT,
+    source_pid: u32,
 }
 fn snap(s: &mut Shot) -> bool {
     unsafe {
+        s.source_pid = window_pid(GetForegroundWindow());
         s.vr = RECT { left: GetSystemMetrics(SM_XVIRTUALSCREEN), top: GetSystemMetrics(SM_YVIRTUALSCREEN), right: 0, bottom: 0 };
         s.vr.right = s.vr.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
         s.vr.bottom = s.vr.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
@@ -970,7 +973,28 @@ fn avisa_shell(clip: bool) {
         }
     }
 }
-fn deliver(ims: &mut [Img], dpis: &[f32], clip: bool, wh: &Mon, retake: i32) {
+fn window_pid(window: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)); }
+    pid
+}
+
+fn capture_application(pid: u32) -> Option<String> {
+    unsafe {
+        if pid == 0 || pid == GetCurrentProcessId() { return None; }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut path = vec![0u16; 32768];
+        let mut length = path.len() as u32;
+        let found = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut length);
+        let _ = CloseHandle(process);
+        found.ok()?;
+        let path = String::from_utf16_lossy(&path[..length as usize]);
+        let app = Path::new(&path).file_stem()?.to_str()?;
+        Some(app.to_owned())
+    }
+}
+
+fn deliver(ims: &mut [Img], dpis: &[f32], clip: bool, wh: &Mon, retake: i32, source_pid: u32) {
     if ims.is_empty() || ims[0].w <= 0 {
         return;
     }
@@ -984,6 +1008,7 @@ fn deliver(ims: &mut [Img], dpis: &[f32], clip: bool, wh: &Mon, retake: i32) {
     let mut first = String::new();
     let format = a().cfg.image_format;
     let quality = (format == ImageFormat::Jpeg).then(|| a().cfg.jpeg_quality);
+    let application = capture_application(source_pid);
     for (im, dpi) in ims.iter().zip(dpis) {
         if im.w <= 0 {
             continue;
@@ -997,7 +1022,7 @@ fn deliver(ims: &mut [Img], dpis: &[f32], clip: bool, wh: &Mon, retake: i32) {
         };
         let path = file.to_string_lossy();
         if save_image(im, *dpi, &path, quality) {
-            history::remember(&file);
+            history::remember_screenshot(&file, application.as_deref());
             let p = wz(&path);
             unsafe { SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, Some(p.as_ptr() as *const c_void), None) };
             if first.is_empty() {
@@ -1044,6 +1069,7 @@ struct Job {
     r: RECT,
     w: HWND,
     process: u32,
+    source_pid: u32,
     mon: i32,
     clip: bool,
     shadow: bool,
@@ -1051,7 +1077,7 @@ struct Job {
 }
 impl Default for Job {
     fn default() -> Self {
-        Job { kind: JobKind::Screens, r: RECT::default(), w: HWND::default(), process: 0, mon: -1, clip: false, shadow: true, recording: RecordingOptions::default() }
+        Job { kind: JobKind::Screens, r: RECT::default(), w: HWND::default(), process: 0, source_pid: 0, mon: -1, clip: false, shadow: true, recording: RecordingOptions::default() }
     }
 }
 fn run(j: Job, frozen: Option<&Shot>) {
@@ -1134,7 +1160,10 @@ fn run(j: Job, frozen: Option<&Shot>) {
         JobKind::Window => CAPTURE_WINDOW,
         JobKind::Recording => unreachable!(),
     };
-    deliver(&mut ims, &dpis, j.clip, wh, retake);
+    let source_pid = if j.kind == JobKind::Window { j.process }
+        else if j.source_pid != 0 { j.source_pid }
+        else { shot.source_pid };
+    deliver(&mut ims, &dpis, j.clip, wh, retake, source_pid);
 }
 
 // ---------------------------------------------------------------- sessão interativa (Win+Shift+4 / 5)
@@ -1940,6 +1969,11 @@ fn cancel_session() {
 }
 fn launch(mut j: Job) {
     let s = ss();
+    j.source_pid = if j.kind == JobKind::Region {
+        s.wins.get(window_at(center(&j.r)) as usize).map_or(s.shot.source_pid, |window| window.pid)
+    } else {
+        s.shot.source_pid
+    };
     if let Some(kind) = s.special {
         let clip = s.clip || (!s.force_file && a().cfg.dest == 2);
         let shot = std::mem::take(&mut s.shot);
@@ -2283,6 +2317,7 @@ fn start_session(kind: i32, flags: isize) {
     if ss().on || scroll_capture::active() {
         return;
     }
+    history::close_quick();
     a().cfg = load_cfg();
     let clip = flags & FLAG_CLIPBOARD != 0;
     let force_file = flags & FLAG_FILE != 0;
@@ -3476,6 +3511,14 @@ extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
         }
         if m == a().wm_captura && m != 0 {
             let Ok(kind) = i32::try_from(w_.0) else { return LRESULT(0) };
+            if kind == SHOW_HISTORY_STRIP {
+                if ss().on {
+                    end_session();
+                }
+                let anchor = POINT { x: l.0 as i32, y: ((l.0 as u64) >> 32) as i32 };
+                history::show_quick(anchor);
+                return LRESULT(0);
+            }
             if l.0 & !(FLAG_CLIPBOARD | FLAG_FILE | FLAG_MONITOR | FLAG_DIRECT) != 0 {
                 return LRESULT(0);
             }
@@ -3646,6 +3689,12 @@ fn main() {
             _ => {}
         }
     }
+    if let Some(anchor) = arg_valor("--historico-rapido") {
+        let Some((x, y)) = anchor.split_once(',') else { return };
+        let (Ok(x), Ok(y)) = (x.parse::<i32>(), y.parse::<i32>()) else { return };
+        kind = SHOW_HISTORY_STRIP;
+        flags = (((y as u32 as u64) << 32) | x as u32 as u64) as isize;
+    }
     let foto = arg_valor("--foto");
     let foto_sombra_p = arg_valor("--foto-sombra");
     let teste = foto.is_some() || foto_sombra_p.is_some();
@@ -3659,6 +3708,13 @@ fn main() {
                     let deadline = Instant::now() + Duration::from_secs(8);
                     while Instant::now() < deadline {
                         if find_window("SequoiaCapturaMsg").is_some_and(|wd| {
+                            if kind == SHOW_HISTORY_STRIP {
+                                let mut pid = 0;
+                                GetWindowThreadProcessId(wd, Some(&mut pid));
+                                if pid != 0 {
+                                    let _ = AllowSetForegroundWindow(pid);
+                                }
+                            }
                             PostMessageW(wd, wm_captura, WPARAM(kind.max(0) as usize), LPARAM(flags)).is_ok()
                         }) {
                             return;

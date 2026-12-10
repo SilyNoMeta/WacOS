@@ -120,7 +120,7 @@ fn capture_surfaces_in_both_themes_with_scaled_geometry() {
             (true, 2.0, "sombre-200"),
         ];
         for (dark, scale, theme) in themes {
-            let gallery = history::show_fixture(dark, dir.clone(), scale);
+            let gallery = history::show_fixture(dark, dir.clone(), scale, None);
             let _ = SetWindowPos(
                 gallery,
                 None,
@@ -138,6 +138,45 @@ fn capture_surfaces_in_both_themes_with_scaled_geometry() {
                 capture(gallery, "capture-historique-liste-sombre-200.png");
             }
             history::close();
+        }
+        let monitor = monitors()
+            .into_iter()
+            .find(|monitor| monitor.primary)
+            .unwrap();
+        let anchor = POINT {
+            x: monitor.work.right - (90.0 * monitor.sc) as i32,
+            y: monitor.work.top,
+        };
+        for dark in [false, true] {
+            let popup = history::show_fixture(dark, dir.clone(), monitor.sc, Some(anchor));
+            let style = GetWindowLongW(popup, GWL_STYLE) as u32;
+            assert_ne!(style & WS_POPUP.0, 0);
+            assert_eq!(style & WS_CAPTION.0, 0);
+            let mut bounds = RECT::default();
+            GetWindowRect(popup, &mut bounds).unwrap();
+            assert!(bounds.top > anchor.y && bounds.right <= monitor.work.right);
+            pump_until(history::fixture_ready, Duration::from_millis(450));
+            assert_eq!(history::fixture_selection(), Some(0));
+            let _ = SendMessageW(
+                popup,
+                WM_MOUSEWHEEL,
+                WPARAM(((-120i16 as u16) as usize) << 16),
+                LPARAM(0),
+            );
+            pump_until(
+                || history::fixture_selection() == Some(1),
+                Duration::from_millis(280),
+            );
+            capture(
+                popup,
+                if dark {
+                    "historique-rapide-sombre.png"
+                } else {
+                    "historique-rapide-clair.png"
+                },
+            );
+            let _ = SendMessageW(popup, WM_ACTIVATE, WPARAM(WA_INACTIVE as usize), LPARAM(0));
+            pump_until(|| !IsWindow(popup).as_bool(), Duration::from_millis(0));
         }
         for (dark, scale, theme) in themes {
             let shortcuts = hotkey_ui::show_fixture(dark, scale);

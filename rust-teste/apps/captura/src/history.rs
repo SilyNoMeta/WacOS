@@ -2,7 +2,9 @@ use super::*;
 use comum::windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
 use comum::windows::Win32::System::SystemInformation::GetLocalTime;
 use comum::windows::Win32::System::Time::FileTimeToSystemTime;
-use comum::windows::Win32::UI::Controls::{SetScrollInfo, SetWindowTheme, ShowScrollBar};
+use comum::windows::Win32::UI::Controls::{
+    SetScrollInfo, SetWindowTheme, ShowScrollBar, WM_MOUSELEAVE,
+};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -20,25 +22,33 @@ const GRID_ROW: f32 = 200.0;
 const LIST_ROW: f32 = 72.0;
 const STRIP_HEADER: f32 = 48.0;
 const STRIP_FOOTER: f32 = 66.0;
+const QUICK_TOP: f32 = 9.0;
 
 fn contains(rect: RectF, x: f32, y: f32) -> bool {
     x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
 }
 
+fn copy_badge(frame: RectF, right: f32) -> RectF {
+    let right = (frame.right - 6.0).min(right - 6.0);
+    rf(right - 27.0, frame.top + 6.0, right, frame.top + 32.0)
+}
+
 fn strip_cells(
     width: f32,
     height: f32,
+    top: f32,
     count: usize,
-    selected: usize,
+    position: f32,
 ) -> impl Iterator<Item = (usize, RectF)> {
-    let large_h = (height - STRIP_HEADER - STRIP_FOOTER - 24.0).clamp(72.0, 204.0);
+    let large_h = (height - top - STRIP_FOOTER - 16.0).clamp(72.0, 204.0);
     let large_w = (large_h * 1.65).min((width - 2.0 * PAD).max(1.0));
     let small_h = large_h * 0.62;
     let small_w = large_w * 0.55;
     let pitch = small_w + GAP;
     let available = (width - 2.0 * PAD).max(1.0);
     let total = large_w + count.saturating_sub(1) as f32 * pitch;
-    let focus = count.saturating_sub(selected + 1) as f32 * pitch + large_w / 2.0;
+    let position = position.clamp(0.0, count.saturating_sub(1) as f32);
+    let focus = (count.saturating_sub(1) as f32 - position) * pitch + large_w / 2.0;
     let shift = if total <= available {
         (available - total) / 2.0
     } else {
@@ -46,21 +56,15 @@ fn strip_cells(
     };
     let center = PAD + shift + focus;
     let limit = (width / pitch).ceil().max(0.0) as usize + 1;
-    let mid_y = (STRIP_HEADER + height - STRIP_FOOTER) / 2.0;
+    let mid_y = (top + height - STRIP_FOOTER) / 2.0;
+    let selected = position.round() as usize;
     (selected.saturating_sub(limit)..(selected + limit + 1).min(count)).filter_map(move |index| {
-        // The latest capture sits to the right, with older captures to its left.
-        let (x, w, h) = if index == selected {
-            (center, large_w, large_h)
-        } else {
-            let distance = index.abs_diff(selected) as f32;
-            let offset = large_w / 2.0 + GAP + small_w / 2.0 + (distance - 1.0) * pitch;
-            let x = if index < selected {
-                center + offset
-            } else {
-                center - offset
-            };
-            (x, small_w, small_h)
-        };
+        let delta = position - index as f32;
+        let proximity = (1.0 - delta.abs()).max(0.0);
+        let spread = large_w - small_w;
+        let x = center + delta * pitch + delta.clamp(-1.0, 1.0) * spread / 2.0;
+        let w = small_w + proximity * spread;
+        let h = small_h + proximity * (large_h - small_h);
         let area = rf(x - w / 2.0, mid_y - h / 2.0, x + w / 2.0, mid_y + h / 2.0);
         (area.right > PAD && area.left < width - PAD).then_some((index, area))
     })
@@ -82,8 +86,78 @@ struct Capture {
     video: bool,
     modified: SystemTime,
     timestamp: String,
+    local_day: (u16, u16, u16),
+    application: Option<String>,
     duration: Option<String>,
     thumb: ThumbState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Period {
+    #[default]
+    All,
+    Today,
+    Week,
+    Month,
+}
+
+impl Period {
+    const ALL: [Self; 4] = [Self::All, Self::Today, Self::Week, Self::Month];
+
+    fn label(self) -> String {
+        match self {
+            Self::All => localized("Qualquer data", "Any date", "Toutes les dates"),
+            Self::Today => localized("Hoje", "Today", "Aujourd’hui"),
+            Self::Week => localized("Últimos 7 dias", "Last 7 days", "7 derniers jours"),
+            Self::Month => localized("Últimos 30 dias", "Last 30 days", "30 derniers jours"),
+        }
+    }
+
+    fn includes(self, entry: &Capture, now: SystemTime, today: (u16, u16, u16)) -> bool {
+        match self {
+            Self::All => true,
+            Self::Today => entry.local_day == today,
+            Self::Week | Self::Month => {
+                let days = if self == Self::Week { 7 } else { 30 };
+                now.duration_since(entry.modified)
+                    .is_ok_and(|age| age <= Duration::from_secs(days * 86400))
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Default)]
+enum Application {
+    #[default]
+    All,
+    Unknown,
+    Named(String),
+}
+
+impl Application {
+    fn label(&self) -> String {
+        match self {
+            Self::All => localized(
+                "Todos os aplicativos",
+                "All applications",
+                "Toutes les applications",
+            ),
+            Self::Unknown => localized(
+                "Aplicativo desconhecido",
+                "Unknown application",
+                "Application inconnue",
+            ),
+            Self::Named(name) => name.clone(),
+        }
+    }
+
+    fn includes(&self, entry: &Capture) -> bool {
+        match self {
+            Self::All => true,
+            Self::Unknown => entry.application.is_none(),
+            Self::Named(name) => entry.application.as_ref() == Some(name),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -154,10 +228,23 @@ struct History {
     refresh_requested: bool,
     dark: bool,
     filter: Filter,
+    period: Period,
+    application: Application,
+    applications: Vec<Application>,
     mode: View,
     copied: Option<(PathBuf, Instant)>,
+    quick: Option<Quick>,
     #[cfg(test)]
     fixture_scale: Option<f32>,
+}
+
+#[derive(Default)]
+struct Quick {
+    position: f32,
+    drag: Option<(f32, f32)>,
+    moved: bool,
+    menu: bool,
+    hover: Option<usize>,
 }
 
 thread_local! {
@@ -166,6 +253,28 @@ thread_local! {
 
 fn index_path() -> Option<PathBuf> {
     ajustes::caminho_padrao().map(|settings| settings.with_file_name("captura-historico.txt"))
+}
+
+fn applications_path() -> Option<PathBuf> {
+    index_path().map(|path| path.with_file_name("capturas-aplicativos.txt"))
+}
+
+pub(super) fn remember_screenshot(path: &Path, application: Option<&str>) {
+    remember(path);
+    if let (Some(index), Some(path)) = (applications_path(), path.to_str()) {
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(index) {
+            let _ =
+                file.write_all(format!("{path}\t{}\n", application.unwrap_or_default()).as_bytes());
+        }
+    }
+}
+
+fn application_index(contents: &str) -> BTreeMap<String, &str> {
+    contents
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(path, name)| (path.to_lowercase(), name))
+        .collect()
 }
 
 fn removed_path() -> Option<PathBuf> {
@@ -306,7 +415,7 @@ fn capture_name(path: &Path, video: bool) -> bool {
         })
 }
 
-fn local_timestamp(ticks: u64) -> String {
+fn local_time(ticks: u64) -> SYSTEMTIME {
     let utc = FILETIME {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,
@@ -317,11 +426,21 @@ fn local_timestamp(ticks: u64) -> String {
         if FileTimeToLocalFileTime(&utc, &mut local).is_err()
             || FileTimeToSystemTime(&local, &mut time).is_err()
         {
-            return String::new();
+            return SYSTEMTIME::default();
         }
     }
-    let now = unsafe { GetLocalTime() };
-    if (time.wYear, time.wMonth, time.wDay) == (now.wYear, now.wMonth, now.wDay) {
+    time
+}
+
+fn local_day(time: SYSTEMTIME) -> (u16, u16, u16) {
+    (time.wYear, time.wMonth, time.wDay)
+}
+
+fn local_timestamp(time: SYSTEMTIME) -> String {
+    if time.wYear == 0 {
+        return String::new();
+    }
+    if local_day(time) == local_day(unsafe { GetLocalTime() }) {
         let clock = format!("{:02}:{:02}", time.wHour, time.wMinute);
         localized("Hoje às {hora}", "Today at {hora}", "Aujourd’hui à {hora}")
             .replace("{hora}", &clock)
@@ -361,6 +480,18 @@ fn collect_captures(filter: Filter) -> Vec<Capture> {
     }
     let removed = removed_entries();
     let mut entries = collect_from(index_path().as_deref(), folders);
+    let app_contents = applications_path()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    let applications = application_index(&app_contents);
+    for entry in &mut entries {
+        if let Some(&app) = applications
+            .get(&entry.path.to_string_lossy().to_lowercase())
+            .filter(|app| !app.is_empty())
+        {
+            entry.application = Some(app.to_owned());
+        }
+    }
     entries.retain(|entry| {
         filter.includes(
             entry,
@@ -397,11 +528,14 @@ fn collect_from(index: Option<&Path>, folders: Vec<(PathBuf, bool, bool)>) -> Ve
             .created()
             .or_else(|_| metadata.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH);
+        let time = local_time(metadata.creation_time());
         found.entry(key).or_insert_with(|| Capture {
             path,
             video,
             modified,
-            timestamp: local_timestamp(metadata.creation_time()),
+            timestamp: local_timestamp(time),
+            local_day: local_day(time),
+            application: None,
             duration: None,
             thumb: ThumbState::New,
         });
@@ -489,14 +623,53 @@ pub(super) fn close() {
     }
 }
 
-pub(super) fn show() {
-    show_with(app2d::dark(), || collect_captures(Filter::All));
+pub(super) fn close_quick() {
+    if HISTORY.with_borrow(|slot| slot.as_ref().is_some_and(|view| view.quick.is_some())) {
+        close();
+    }
 }
 
-fn show_with(dark: bool, load: impl FnOnce() -> Vec<Capture> + Send + 'static) {
-    if HISTORY.with(|state| state.borrow().is_some()) {
+pub(super) fn show() {
+    show_with(app2d::dark(), None, || collect_captures(Filter::All));
+}
+
+pub(super) fn show_quick(anchor: POINT) {
+    show_with(app2d::dark(), Some(anchor), || {
+        collect_captures(Filter::All)
+    });
+}
+
+fn quick_rect(work: RECT, scale: f32, anchor: POINT) -> RECT {
+    let margin = (8.0 * scale).round() as i32;
+    let width = ((960.0 * scale) as i32).min((work.right - work.left - 2 * margin).max(1));
+    let height = ((240.0 * scale) as i32).min((work.bottom - work.top - margin).max(1));
+    let left = (anchor.x - width / 2).clamp(
+        work.left + margin,
+        (work.right - margin - width).max(work.left + margin),
+    );
+    let top = (anchor.y + (4.0 * scale).round() as i32)
+        .clamp(work.top, (work.bottom - height).max(work.top));
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+fn show_with(
+    dark: bool,
+    anchor: Option<POINT>,
+    load: impl FnOnce() -> Vec<Capture> + Send + 'static,
+) {
+    let quick = anchor.is_some();
+    if let Some(already_quick) =
+        HISTORY.with_borrow(|slot| slot.as_ref().map(|view| view.quick.is_some()))
+    {
         close();
-        return;
+        if already_quick == quick {
+            return;
+        }
     }
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
@@ -511,7 +684,12 @@ fn show_with(dark: bool, load: impl FnOnce() -> Vec<Capture> + Send + 'static) {
         };
         RegisterClassExW(&wc);
         let mut cursor = POINT::default();
-        let _ = GetCursorPos(&mut cursor);
+        if let Some(anchor) = anchor {
+            cursor = anchor;
+            cursor.y = cursor.y.saturating_sub(1);
+        } else {
+            let _ = GetCursorPos(&mut cursor);
+        }
         let Some(monitor) = monitors()
             .into_iter()
             .find(|monitor| in_rc(&monitor.rc, cursor))
@@ -522,6 +700,22 @@ fn show_with(dark: bool, load: impl FnOnce() -> Vec<Capture> + Send + 'static) {
         let work = monitor.work;
         let width = ((920.0 * monitor.sc) as i32).min(work.right - work.left);
         let height = ((320.0 * monitor.sc) as i32).min(work.bottom - work.top);
+        let (x, y, width, height) = if let Some(anchor) = anchor {
+            let rect = quick_rect(work, monitor.sc, anchor);
+            (
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            )
+        } else {
+            (
+                work.left + (work.right - work.left - width) / 2,
+                work.top + ((22.0 * monitor.sc) as i32).min(work.bottom - work.top - height),
+                width,
+                height,
+            )
+        };
         let title = wz(&localized(
             "Histórico de capturas",
             "Capture History",
@@ -531,9 +725,13 @@ fn show_with(dark: bool, load: impl FnOnce() -> Vec<Capture> + Send + 'static) {
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             WINDOW,
             pc(&title),
-            WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_CLIPCHILDREN,
-            work.left + (work.right - work.left - width) / 2,
-            work.top + ((22.0 * monitor.sc) as i32).min(work.bottom - work.top - height),
+            if quick {
+                WS_POPUP
+            } else {
+                WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_CLIPCHILDREN
+            },
+            x,
+            y,
             width,
             height,
             None,
@@ -568,7 +766,19 @@ fn show_with(dark: bool, load: impl FnOnce() -> Vec<Capture> + Send + 'static) {
             let _ = DwmSetWindowAttribute(hwnd, attr, (&value as *const u32).cast(), 4);
         }
         let (list, jobs, images) = start_worker(load);
-        let _ = ShowScrollBar(hwnd, SB_VERT, false);
+        if quick {
+            let corner = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as *const c_void,
+                4,
+            );
+            #[cfg(not(test))]
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        } else {
+            let _ = ShowScrollBar(hwnd, SB_VERT, false);
+        }
         HISTORY.with(|state| {
             *state.borrow_mut() = Some(History {
                 hwnd,
@@ -585,23 +795,29 @@ fn show_with(dark: bool, load: impl FnOnce() -> Vec<Capture> + Send + 'static) {
                 refresh_requested: false,
                 dark,
                 filter: Filter::All,
+                period: Period::All,
+                application: Application::All,
+                applications: Vec::new(),
                 mode: View::Strip,
                 copied: None,
+                quick: quick.then(Quick::default),
                 #[cfg(test)]
                 fixture_scale: None,
             })
         });
-        capture_chrome::create(hwnd, instance, monitor.sc);
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
-        );
-        let _ = SetTimer(hwnd, TIMER, 45, None);
+        if !quick {
+            capture_chrome::create(hwnd, instance, monitor.sc);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+        }
+        let _ = SetTimer(hwnd, TIMER, if quick { 15 } else { 45 }, None);
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(hwnd);
     }
@@ -669,24 +885,43 @@ impl History {
         }
     }
 
+    fn strip_top(&self) -> f32 {
+        if self.quick.is_some() {
+            QUICK_TOP
+        } else {
+            STRIP_HEADER
+        }
+    }
+
+    fn cells(&self, width: f32, height: f32) -> impl Iterator<Item = (usize, RectF)> {
+        let position = self
+            .quick
+            .as_ref()
+            .map_or(self.selected.unwrap_or(0) as f32, |quick| quick.position);
+        strip_cells(
+            width,
+            height,
+            self.strip_top(),
+            self.entries.len(),
+            position,
+        )
+    }
+
     fn hit(&self, x: i32, y: i32) -> Option<usize> {
         let (scale, width, height, columns, card_width) = self.layout();
         if self.mode == View::Strip {
+            let (x, y) = (x as f32 / scale, y as f32 / scale);
             if !contains(
-                rf(PAD, STRIP_HEADER, width - PAD, height - STRIP_FOOTER),
-                x as f32 / scale,
-                y as f32 / scale,
+                rf(PAD, self.strip_top(), width - PAD, height - STRIP_FOOTER),
+                x,
+                y,
             ) {
                 return None;
             }
-            return strip_cells(
-                width,
-                height,
-                self.entries.len(),
-                self.selected.unwrap_or(0),
-            )
-            .find(|(_, area)| contains(*area, x as f32 / scale, y as f32 / scale))
-            .map(|(index, _)| index);
+            return self
+                .cells(width, height)
+                .find(|(_, area)| contains(*area, x, y))
+                .map(|(index, _)| index);
         }
         let x = x as f32 / scale - PAD;
         let client_y = y as f32 / scale;
@@ -769,6 +1004,20 @@ impl History {
 
     fn tick(&mut self) {
         use mpsc::TryRecvError;
+        if let Some(quick) = self.quick.as_mut().filter(|quick| !quick.moved) {
+            let target = self.selected.unwrap_or(0) as f32;
+            let distance = target - quick.position;
+            if distance != 0.0 {
+                quick.position = if distance.abs() < 0.01 {
+                    target
+                } else {
+                    quick.position + distance * 0.24
+                };
+                unsafe {
+                    let _ = InvalidateRect(self.hwnd, None, false);
+                }
+            }
+        }
         if std::mem::take(&mut self.refresh_requested) {
             let filter = self.filter;
             let (list, jobs, images) = start_worker(move || collect_captures(filter));
@@ -778,12 +1027,30 @@ impl History {
         }
         if let Some(list) = &self.list {
             match list.try_recv() {
-                Ok(entries) => {
+                Ok(mut entries) => {
+                    if self.quick.is_none() {
+                        self.applications = entries
+                            .iter()
+                            .filter_map(|entry| entry.application.as_ref())
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .into_iter()
+                            .map(|name| Application::Named(name.clone()))
+                            .collect();
+                        let now = SystemTime::now();
+                        let today = local_day(unsafe { GetLocalTime() });
+                        entries.retain(|entry| {
+                            self.period.includes(entry, now, today)
+                                && self.application.includes(entry)
+                        });
+                    }
                     let selected = self.selected.map(|index| &self.entries[index].path);
                     self.selected = selected
                         .and_then(|path| entries.iter().position(|entry| &entry.path == path));
                     self.entries = entries;
                     self.clicked = None;
+                    if let Some(quick) = self.quick.as_mut() {
+                        quick.hover = None;
+                    }
                     if self.selected.is_none() && !self.entries.is_empty() {
                         self.selected = Some(0);
                     }
@@ -810,12 +1077,7 @@ impl History {
         }
         let (_, width, height, cols, _) = self.layout();
         let (first, last) = if self.mode == View::Strip {
-            let mut cells = strip_cells(
-                width,
-                height,
-                self.entries.len(),
-                self.selected.unwrap_or(0),
-            );
+            let mut cells = self.cells(width, height);
             cells.next().map_or((0, 0), |(first, _)| {
                 (first, cells.last().map_or(first, |(last, _)| last) + 1)
             })
@@ -928,100 +1190,109 @@ impl History {
         let play = app2d::fmt_w(18.0, DWRITE_FONT_WEIGHT_MEDIUM);
         rt.BeginDraw();
         rt.Clear(Some(&base));
-        let title = localized("Histórico", "History", "Historique");
-        text(
-            &rt,
-            &brush,
-            &title,
-            &head,
-            rf(
-                88.0,
-                1.0,
-                (width - PAD - 286.0).max(89.0),
-                capture_chrome::HEIGHT,
-            ),
-            ink,
-            LEAD,
-        );
-        let filter = rf(width - PAD - 174.0, 9.0, width - PAD, 37.0);
-        brush.SetColor(&card);
-        rt.FillRoundedRectangle(&rr(filter, 8.0, 8.0), &brush);
-        text(
-            &rt,
-            &brush,
-            &format!("{}  ▾", self.filter.label()),
-            &regular,
-            filter,
-            ink,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-        );
-        brush.SetColor(&if self.dark {
-            rgb(61, 62, 70, 1.0)
-        } else {
-            rgb(219, 221, 229, 1.0)
-        });
-        rt.DrawLine(
-            pt(0.0, capture_chrome::HEIGHT),
-            pt(width, capture_chrome::HEIGHT),
-            &brush,
-            1.0,
-            None,
-        );
-        let tab_x = width - PAD - 282.0;
-        let icons = app2d::fmt_full(
-            15.0,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
-            Some("Segoe MDL2 Assets"),
-        );
-        for (index, (icon, mode)) in ["", "\u{E80A}", "\u{EA37}"]
-            .into_iter()
-            .zip(View::ALL)
-            .enumerate()
-        {
-            let x = tab_x + index as f32 * 32.0;
-            let area = rf(x, 9.0, x + 32.0, 37.0);
-            brush.SetColor(&if self.mode == mode {
-                rgb(29, 111, 234, 1.0)
+        if self.quick.is_none() {
+            let title = localized("Histórico", "History", "Historique");
+            text(
+                &rt,
+                &brush,
+                &title,
+                &head,
+                rf(
+                    88.0,
+                    1.0,
+                    (width - PAD - 286.0).max(89.0),
+                    capture_chrome::HEIGHT,
+                ),
+                ink,
+                LEAD,
+            );
+            let filter = rf(width - PAD - 174.0, 9.0, width - PAD, 37.0);
+            brush.SetColor(&card);
+            rt.FillRoundedRectangle(&rr(filter, 8.0, 8.0), &brush);
+            text(
+                &rt,
+                &brush,
+                &format!(
+                    "{}  ▾",
+                    if self.period != Period::All || self.application != Application::All {
+                        localized("Filtros ativos", "Filters active", "Filtres actifs")
+                    } else {
+                        self.filter.label()
+                    }
+                ),
+                &regular,
+                filter,
+                ink,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
+            brush.SetColor(&if self.dark {
+                rgb(61, 62, 70, 1.0)
             } else {
-                card
+                rgb(219, 221, 229, 1.0)
             });
-            rt.FillRoundedRectangle(&rr(area, 7.0, 7.0), &brush);
-            let ink = if self.mode == mode {
-                rgb(255, 255, 255, 1.0)
-            } else {
-                ink
-            };
-            if mode == View::Strip {
-                brush.SetColor(&ink);
-                for (left, top, width, height) in [
-                    (7.0, 11.0, 4.0, 7.0),
-                    (12.5, 9.0, 7.0, 11.0),
-                    (21.0, 11.0, 4.0, 7.0),
-                ] {
-                    rt.DrawRectangle(
-                        &rf(
-                            x + left,
-                            area.top + top,
-                            x + left + width,
-                            area.top + top + height,
-                        ),
+            rt.DrawLine(
+                pt(0.0, capture_chrome::HEIGHT),
+                pt(width, capture_chrome::HEIGHT),
+                &brush,
+                1.0,
+                None,
+            );
+            let tab_x = width - PAD - 282.0;
+            let icons = app2d::fmt_full(
+                15.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+                Some("Segoe MDL2 Assets"),
+            );
+            for (index, (icon, mode)) in ["", "\u{E80A}", "\u{EA37}"]
+                .into_iter()
+                .zip(View::ALL)
+                .enumerate()
+            {
+                let x = tab_x + index as f32 * 32.0;
+                let area = rf(x, 9.0, x + 32.0, 37.0);
+                brush.SetColor(&if self.mode == mode {
+                    rgb(29, 111, 234, 1.0)
+                } else {
+                    card
+                });
+                rt.FillRoundedRectangle(&rr(area, 7.0, 7.0), &brush);
+                let ink = if self.mode == mode {
+                    rgb(255, 255, 255, 1.0)
+                } else {
+                    ink
+                };
+                if mode == View::Strip {
+                    brush.SetColor(&ink);
+                    for (left, top, width, height) in [
+                        (7.0, 11.0, 4.0, 7.0),
+                        (12.5, 9.0, 7.0, 11.0),
+                        (21.0, 11.0, 4.0, 7.0),
+                    ] {
+                        rt.DrawRectangle(
+                            &rf(
+                                x + left,
+                                area.top + top,
+                                x + left + width,
+                                area.top + top + height,
+                            ),
+                            &brush,
+                            1.0,
+                            None,
+                        );
+                    }
+                } else {
+                    text(
+                        &rt,
                         &brush,
-                        1.0,
-                        None,
+                        icon,
+                        &icons,
+                        area,
+                        ink,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
                     );
                 }
-            } else {
-                text(
-                    &rt,
-                    &brush,
-                    icon,
-                    &icons,
-                    area,
-                    ink,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                );
             }
         }
         let strip = self.mode == View::Strip;
@@ -1040,6 +1311,12 @@ impl History {
         if self.entries.is_empty() {
             let message = if self.list.is_some() {
                 localized("Carregando…", "Loading…", "Chargement…")
+            } else if self.period != Period::All || self.application != Application::All {
+                localized(
+                    "Nenhuma captura corresponde aos filtros",
+                    "No captures match the filters",
+                    "Aucune capture ne correspond aux filtres",
+                )
             } else {
                 localized(
                     "Nenhuma captura salva",
@@ -1060,9 +1337,9 @@ impl History {
         let clip = if strip {
             rf(
                 PAD,
-                STRIP_HEADER,
+                self.strip_top(),
                 width - PAD,
-                (height - STRIP_FOOTER).max(STRIP_HEADER),
+                (height - STRIP_FOOTER).max(self.strip_top()),
             )
         } else {
             rf(0.0, HEADER, width, height.max(HEADER))
@@ -1071,13 +1348,7 @@ impl History {
         let row_height = self.row_height();
         let grid = self.mode == View::Grid;
         let frames: Vec<_> = if strip {
-            strip_cells(
-                width,
-                height,
-                self.entries.len(),
-                self.selected.unwrap_or(0),
-            )
-            .collect()
+            self.cells(width, height).collect()
         } else {
             let first = (self.scroll as f32 / row_height) as usize * cols;
             (first..self.entries.len())
@@ -1213,6 +1484,31 @@ impl History {
                 brush.SetColor(&rgb(45, 133, 255, 1.0));
                 rt.DrawRoundedRectangle(&rr(inflate(outline, -1.0), 7.0, 7.0), &brush, 2.0, None);
             }
+            if self
+                .quick
+                .as_ref()
+                .is_some_and(|quick| quick.hover == Some(index) && !quick.moved)
+            {
+                let area = copy_badge(frame, width - PAD);
+                brush.SetColor(&col(0.0, 0.0, 0.0, 0.83));
+                rt.FillRoundedRectangle(&rr(area, 6.0, 6.0), &brush);
+                let glyph = app2d::fmt_full(
+                    13.0,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    false,
+                    Some("Segoe MDL2 Assets"),
+                );
+                text(
+                    &rt,
+                    &brush,
+                    "\u{E8C8}",
+                    &glyph,
+                    area,
+                    rgb(255, 255, 255, 1.0),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                );
+            }
         }
         rt.PopAxisAlignedClip();
         if let Some((index, entry)) = self
@@ -1320,10 +1616,15 @@ fn draw_caption(
         ink,
         LEAD,
     );
+    let time = if let Some(app) = &entry.application {
+        format!("{} · {app}", entry.timestamp)
+    } else {
+        entry.timestamp.clone()
+    };
     text(
         rt,
         brush,
-        &entry.timestamp,
+        &time,
         &app2d::fmt(11.0),
         rf(area.left, area.top + 18.0, area.right, area.bottom),
         muted,
@@ -1350,28 +1651,80 @@ fn copy(path: &Path) {
 }
 
 unsafe fn filters_menu(hwnd: HWND, point: POINT) {
-    let Some(filter) = HISTORY.with_borrow(|slot| slot.as_ref().map(|view| view.filter)) else {
+    const PERIOD_ID: i32 = 10;
+    const APP_ID: i32 = 20;
+    let Some((filter, period, application, names)) = HISTORY.with_borrow(|slot| {
+        slot.as_ref().map(|view| {
+            (
+                view.filter,
+                view.period,
+                view.application.clone(),
+                view.applications.clone(),
+            )
+        })
+    }) else {
         return;
     };
-    let items = Filter::ALL
+    let mut apps = vec![Application::All, Application::Unknown];
+    apps.extend(names);
+    if !apps.contains(&application) {
+        apps.push(application.clone());
+    }
+    let mut items = Filter::ALL
         .into_iter()
         .enumerate()
         .map(|(index, item)| {
             ctxmenu::Item::new(item.label(), index as i32 + 1).checked(item == filter)
         })
         .collect::<Vec<_>>();
-    if let Some(&next) =
-        Filter::ALL.get(ctxmenu::show_items(hwnd, point, &items).wrapping_sub(1) as usize)
-    {
-        HISTORY.with_borrow_mut(|slot| {
-            if let Some(view) = slot.as_mut().filter(|view| view.filter != next) {
-                view.filter = next;
-                view.selected = None;
-                view.refresh_requested = true;
-                view.set_scroll(0);
-            }
-        });
+    items.push(ctxmenu::Item::sep());
+    items.push(
+        ctxmenu::Item::new(localized("Período", "Date range", "Période"), 0).sub(
+            Period::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(i, value)| {
+                    ctxmenu::Item::new(value.label(), PERIOD_ID + i as i32).checked(value == period)
+                })
+                .collect(),
+        ),
+    );
+    items.push(
+        ctxmenu::Item::new(localized("Aplicativo", "Application", "Application"), 0).sub(
+            apps.iter()
+                .enumerate()
+                .map(|(i, value)| {
+                    ctxmenu::Item::new(value.label(), APP_ID + i as i32)
+                        .checked(*value == application)
+                })
+                .collect(),
+        ),
+    );
+    let command = ctxmenu::show_items(hwnd, point, &items);
+    let next_filter = Filter::ALL
+        .get(command.wrapping_sub(1) as usize)
+        .copied()
+        .unwrap_or(filter);
+    let next_period = Period::ALL
+        .get(command.wrapping_sub(PERIOD_ID) as usize)
+        .copied()
+        .unwrap_or(period);
+    let next_app = apps
+        .get(command.wrapping_sub(APP_ID) as usize)
+        .unwrap_or(&application);
+    if next_filter == filter && next_period == period && *next_app == application {
+        return;
     }
+    HISTORY.with_borrow_mut(|slot| {
+        if let Some(view) = slot.as_mut() {
+            view.filter = next_filter;
+            view.period = next_period;
+            view.application = next_app.clone();
+            view.selected = None;
+            view.refresh_requested = true;
+            view.set_scroll(0);
+        }
+    });
 }
 
 unsafe fn entry_menu(hwnd: HWND, point: POINT, row: Option<usize>) {
@@ -1440,7 +1793,18 @@ unsafe fn entry_menu(hwnd: HWND, point: POINT, row: Option<usize>) {
         ctxmenu::Item::sep(),
         ctxmenu::Item::new(remove, 4),
     ];
-    match ctxmenu::show_items(hwnd, point, &items) {
+    HISTORY.with_borrow_mut(|slot| {
+        if let Some(quick) = slot.as_mut().and_then(|view| view.quick.as_mut()) {
+            quick.menu = true;
+        }
+    });
+    let command = ctxmenu::show_items(hwnd, point, &items);
+    HISTORY.with_borrow_mut(|slot| {
+        if let Some(quick) = slot.as_mut().and_then(|view| view.quick.as_mut()) {
+            quick.menu = false;
+        }
+    });
+    match command {
         1 => {
             close();
             open_preview(&path.to_string_lossy(), video);
@@ -1473,6 +1837,101 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let quick_panel = GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_POPUP.0 != 0;
+    if quick_panel {
+        match message {
+            WM_NCCALCSIZE | WM_NCHITTEST | WM_GETMINMAXINFO => {
+                return DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+            WM_ACTIVATE if wparam.0 & 0xFFFF == WA_INACTIVE as usize => {
+                let keep = HISTORY.with_borrow(|slot| {
+                    slot.as_ref()
+                        .and_then(|view| view.quick.as_ref())
+                        .is_some_and(|quick| quick.menu)
+                });
+                if !keep {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let started = HISTORY.with_borrow_mut(|slot| {
+                    let Some(view) = slot.as_mut() else {
+                        return false;
+                    };
+                    let (x, y) = (get_x_lparam(lparam), get_y_lparam(lparam));
+                    if view.hit(x, y).is_none() {
+                        return false;
+                    }
+                    let scale = view.layout().0;
+                    let quick = view.quick.as_mut().unwrap();
+                    quick.drag = Some((x as f32 / scale, quick.position));
+                    true
+                });
+                if started {
+                    SetCapture(hwnd);
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE | WM_MOUSELEAVE => {
+                if message == WM_MOUSEMOVE {
+                    let mut tracking = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        ..Default::default()
+                    };
+                    let _ = TrackMouseEvent(&mut tracking);
+                }
+                HISTORY.with_borrow_mut(|slot| {
+                    let Some(view) = slot.as_mut() else { return };
+                    let (x, y) = (get_x_lparam(lparam), get_y_lparam(lparam));
+                    let index = if message == WM_MOUSEMOVE {
+                        view.hit(x, y)
+                    } else {
+                        None
+                    };
+                    let scale = view.layout().0;
+                    let quick = view.quick.as_mut().unwrap();
+                    if let Some((origin, start)) = quick.drag.filter(|_| message == WM_MOUSEMOVE) {
+                        let delta = x as f32 / scale - origin;
+                        if quick.moved || delta.abs() > 5.0 {
+                            quick.moved = true;
+                            quick.position = (start + delta / 130.0)
+                                .clamp(0.0, view.entries.len().saturating_sub(1) as f32);
+                            view.selected = Some(quick.position.round() as usize);
+                            view.copied = None;
+                        }
+                    }
+                    if index != quick.hover || quick.moved {
+                        quick.hover = index;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                });
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP | WM_CAPTURECHANGED => {
+                let dragged = HISTORY.with_borrow_mut(|slot| {
+                    slot.as_mut()
+                        .and_then(|view| view.quick.as_mut())
+                        .is_some_and(|quick| {
+                            quick.drag = None;
+                            std::mem::take(&mut quick.moved)
+                        })
+                });
+                if message == WM_CAPTURECHANGED {
+                    return LRESULT(0);
+                }
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+                if dragged {
+                    return LRESULT(0);
+                }
+            }
+            _ => {}
+        }
+    }
     if matches!(message, WM_LBUTTONUP | WM_CONTEXTMENU | WM_KEYDOWN) {
         let mut point = POINT {
             x: get_x_lparam(lparam),
@@ -1488,6 +1947,9 @@ unsafe extern "system" fn window_proc(
         }
         let mode = HISTORY.with_borrow(|slot| {
             let view = slot.as_ref()?;
+            if view.quick.is_some() {
+                return None;
+            }
             if message == WM_KEYDOWN && !control && wparam.0 == b'G' as usize {
                 return Some(if view.mode == View::List {
                     View::Grid
@@ -1519,17 +1981,20 @@ unsafe extern "system" fn window_proc(
         let path_to_copy = HISTORY.with_borrow(|slot| {
             let view = slot.as_ref()?;
             let (scale, width, height, _, _) = view.layout();
-            let click = message == WM_LBUTTONUP
-                && contains(
-                    view.copy_button(width, height),
-                    point.x as f32 / scale,
-                    point.y as f32 / scale,
-                );
+            let (x, y) = (point.x as f32 / scale, point.y as f32 / scale);
+            let click = message == WM_LBUTTONUP && contains(view.copy_button(width, height), x, y);
             if click || (control && wparam.0 == b'C' as usize) {
                 return view
                     .selected
                     .and_then(|index| view.entries.get(index))
                     .map(|entry| entry.path.clone());
+            }
+            if message == WM_LBUTTONUP && quick_panel {
+                let hovered = view.quick.as_ref()?.hover?;
+                let (index, _) = view.cells(width, height).find(|(index, frame)| {
+                    *index == hovered && contains(copy_badge(*frame, width - PAD), x, y)
+                })?;
+                return view.entries.get(index).map(|entry| entry.path.clone());
             }
             None
         });
@@ -1542,7 +2007,9 @@ unsafe extern "system" fn window_proc(
                 slot.as_ref()
                     .is_some_and(|view| view.filter_hit(point.x, point.y))
             });
-        if filter_click || message == WM_KEYDOWN && !control && wparam.0 == b'F' as usize {
+        if !quick_panel
+            && (filter_click || message == WM_KEYDOWN && !control && wparam.0 == b'F' as usize)
+        {
             if !filter_click {
                 let mut client = RECT::default();
                 let _ = GetClientRect(hwnd, &mut client);
@@ -1672,7 +2139,12 @@ unsafe extern "system" fn window_proc(
                         if message == WM_MOUSEHWHEEL && view.mode != View::Strip {
                             return None;
                         }
-                        view.wheel += (wparam.0 >> 16) as i16 as i32;
+                        let delta = (wparam.0 >> 16) as i16 as i32;
+                        view.wheel += if message == WM_MOUSEHWHEEL {
+                            -delta
+                        } else {
+                            delta
+                        };
                         let steps = view.wheel / 120;
                         view.wheel %= 120;
                         if steps != 0 {
@@ -1763,6 +2235,9 @@ unsafe extern "system" fn window_proc(
                             }
                         }
                         if let Some(index) = view.clicked {
+                            if quick_panel {
+                                return view.open(index);
+                            }
                             view.select(index);
                         }
                     }
@@ -1787,8 +2262,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quick_popup_anchors_below_the_camera_and_stays_on_its_monitor() {
+        let work = RECT {
+            left: -1920,
+            top: 24,
+            right: 0,
+            bottom: 1080,
+        };
+        let anchor = POINT { x: -1100, y: 28 };
+        let rect = quick_rect(work, 1.0, anchor);
+        assert_eq!((rect.left + rect.right) / 2, anchor.x);
+        assert_eq!(rect.top, 32);
+        let edge = quick_rect(work, 1.5, POINT { x: -28, y: 28 });
+        assert_eq!(edge.right, -12);
+        assert!(edge.left > work.left && edge.bottom <= work.bottom);
+    }
+
+    #[test]
+    fn period_and_application_filters_handle_new_and_untagged_captures() {
+        let date = (2026, 12, 10);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(31 * 86400);
+        let mut entry = Capture {
+            path: PathBuf::from("Screenshot.png"),
+            video: false,
+            modified: now,
+            timestamp: String::new(),
+            local_day: date,
+            application: None,
+            duration: None,
+            thumb: ThumbState::New,
+        };
+        let app = Application::Named("Firefox".to_owned());
+        assert!(Application::Unknown.includes(&entry));
+        assert!(!app.includes(&entry));
+        let indexed =
+            application_index("C:\\Captures\\Screen.png\tFirefox\nC:\\Captures\\Old.png\t\n");
+        entry.application = indexed
+            .get("c:\\captures\\screen.png")
+            .map(|name| (*name).to_owned());
+        assert!(app.includes(&entry));
+        assert!(Period::Today.includes(&entry, now, date));
+        entry.modified -= Duration::from_secs(8 * 86400);
+        assert!(!Period::Week.includes(&entry, now, date));
+        assert!(Period::Month.includes(&entry, now, date));
+    }
+
+    #[test]
     fn strip_focuses_the_selection_and_keeps_captures_in_newest_to_oldest_order() {
-        let cells = strip_cells(920.0, 320.0, 100, 50).collect::<Vec<_>>();
+        let cells = strip_cells(920.0, 320.0, STRIP_HEADER, 100, 50.0).collect::<Vec<_>>();
         let (position, (_, selected)) = cells
             .iter()
             .enumerate()
@@ -1797,7 +2318,9 @@ mod tests {
         assert_eq!((selected.left + selected.right) / 2.0, 460.0);
         assert!(cells[position - 1].1.left > selected.right);
         assert!(cells[position + 1].1.right < selected.left);
-        let (_, newest) = strip_cells(920.0, 320.0, 100, 0).next().unwrap();
+        let (_, newest) = strip_cells(920.0, 320.0, STRIP_HEADER, 100, 0.0)
+            .next()
+            .unwrap();
         assert!((newest.right - (920.0 - PAD)).abs() < 0.01);
     }
 
@@ -1927,8 +2450,8 @@ mod tests {
 }
 
 #[cfg(test)]
-pub(super) fn show_fixture(dark: bool, path: PathBuf, scale: f32) -> HWND {
-    show_with(dark, move || {
+pub(super) fn show_fixture(dark: bool, path: PathBuf, scale: f32, anchor: Option<POINT>) -> HWND {
+    show_with(dark, anchor, move || {
         collect_from(None, vec![(path.clone(), false, true), (path, true, true)])
     });
     HISTORY.with_borrow_mut(|state| {
@@ -1936,6 +2459,10 @@ pub(super) fn show_fixture(dark: bool, path: PathBuf, scale: f32) -> HWND {
         view.fixture_scale = Some(scale);
         view.hwnd
     })
+}
+#[cfg(test)]
+pub(super) fn fixture_selection() -> Option<usize> {
+    HISTORY.with_borrow(|slot| slot.as_ref().and_then(|view| view.selected))
 }
 #[cfg(test)]
 pub(super) fn fixture_ready() -> bool {
