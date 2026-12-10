@@ -3114,6 +3114,36 @@ fn thumbnail_copy_error(path: &str, detail: &str) {
     capture_error(&localized("Não foi possível copiar a captura.", "Couldn’t copy the capture.", "Impossible de copier la capture."), &format!("{path}\r\n{detail}"));
 }
 
+fn recycle_capture(owner: HWND, path: &Path, video: bool) -> bool {
+    let result = (|| -> Result<bool> {
+        unsafe {
+            let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+            operation.SetOwnerWindow(owner)?;
+            operation.SetOperationFlags(FOF_ALLOWUNDO | FOF_SILENT | FOFX_RECYCLEONDELETE)?;
+            let mut paths = vec![path.to_path_buf()];
+            if video {
+                paths.extend([pointer_trace::path(path), recording::camera_recording::path(path)]
+                    .into_iter().filter(|track| track.is_file()));
+            }
+            for path in paths {
+                use std::os::windows::ffi::OsStrExt;
+                let filename: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+                let item: IShellItem = SHCreateItemFromParsingName(pc(&filename), None)?;
+                operation.DeleteItem(&item, None)?;
+            }
+            operation.PerformOperations()?;
+            Ok(!operation.GetAnyOperationsAborted()?.as_bool())
+        }
+    })();
+    match result {
+        Ok(done) => done,
+        Err(error) => {
+            capture_error(&localized("Não foi possível mover a captura para a Lixeira.", "Couldn’t move the capture to the Recycle Bin.", "Impossible de déplacer la capture dans la Corbeille."), &error.to_string());
+            false
+        }
+    }
+}
+
 fn thumb_action(h: HWND, id: i32) {
     let Some(thumb) = a().thumb.as_ref().filter(|t| t.phase != 2) else { return };
     let (path, retake, video) = (thumb.path.clone(), thumb.retake, thumb.video);
@@ -3143,26 +3173,8 @@ fn thumb_action(h: HWND, id: i32) {
             Err(error) => thumbnail_copy_error(&path, &error),
         },
         5 => {
-            // Move the original and its own Studio tracks in a single undoable Shell operation.
-            let original = std::path::Path::new(&path);
-            let mut from = w(&path);
-            from.push(0);
-            if video {
-                for track in [pointer_trace::path(original), recording::camera_recording::path(original)] {
-                    if track.is_file() {
-                        use std::os::windows::ffi::OsStrExt;
-                        from.extend(track.as_os_str().encode_wide());
-                        from.push(0);
-                    }
-                }
-            }
-            from.push(0);
-            let mut op = SHFILEOPSTRUCTW { wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()), fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT).0 as u16, ..Default::default() };
-            let result = unsafe { SHFileOperationW(&mut op) };
-            if result == 0 && !op.fAnyOperationsAborted.as_bool() {
+            if recycle_capture(h, Path::new(&path), video) {
                 destroy_thumb();
-            } else if result != 0 {
-                capture_error(&localized("Não foi possível mover a captura para a Lixeira.", "Couldn’t move the capture to the Recycle Bin.", "Impossible de déplacer la capture dans la Corbeille."), &format!("0x{result:04X}"));
             }
         }
         6 => thumb_out(),
@@ -3797,6 +3809,8 @@ fn main() {
         hotkeys::shutdown();
         destroy_overlays();
         comum::capture_paint::release_resources();
+        let _ = DestroyWindow(msg);
+        tahoe::shutdown();
         OleUninitialize();
     }
 }

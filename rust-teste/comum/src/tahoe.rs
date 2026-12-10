@@ -365,6 +365,46 @@ pub fn frame(h: HWND, on: bool) {
 pub fn is_dark_theme() -> bool {
     est().dark
 }
+/// Fits the shared frosted backdrop to a standalone popover. Its renderer supplies the tint.
+pub fn fit_popup_backdrop(h: HWND, radius: f32) -> bool {
+    let Some(w) = est().wins.get(&(h.0 as isize)) else { return false };
+    let mut bounds = RECT::default();
+    let dpi = unsafe {
+        if GetClientRect(h, &mut bounds).is_err() { return false; }
+        GetDpiForWindow(h) as f32 / 96.0
+    };
+    let corner = radius * dpi;
+    w.geo.SetOffset(Vector2::default())
+        .and_then(|_| w.geo.SetSize(Vector2 { X: bounds.right as f32, Y: bounds.bottom as f32 }))
+        .and_then(|_| w.geo.SetCornerRadius(Vector2 { X: corner, Y: corner }))
+        .and_then(|_| w.tint.SetColor(ucol(col(0.0, 0.0, 0.0, 0.0))))
+        .is_ok()
+}
+
+pub fn forget_backdrop(h: HWND) {
+    est().wins.remove(&(h.0 as isize));
+}
+
+/// Releases this app's compositor before its UI thread uninitializes COM.
+pub fn shutdown() {
+    let Some(Est { wins, comp, dq, .. }) = EST.get().take() else { return };
+    drop(wins);
+    if let Some(comp) = comp {
+        let _ = comp.Close();
+    }
+    let Some(action) = dq.and_then(|queue| queue.ShutdownQueueAsync().ok()) else { return };
+    while action.Status().ok() == Some(windows::Foundation::AsyncStatus::Started) {
+        unsafe {
+            MsgWaitForMultipleObjectsEx(None, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
 /// acompanha o tema (o vidro fica só no painel da barra lateral, recortado por set_panel)
 pub fn size(h: HWND, dark: bool, reduce: bool) {
     est().dark = dark;

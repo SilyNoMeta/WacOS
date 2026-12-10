@@ -5,6 +5,19 @@ use windows::Win32::Graphics::Direct2D::*;
 
 use crate::*;
 
+thread_local! {
+    static CACHE: std::cell::RefCell<Option<(ID2D1RenderTarget, ID2D1GradientStopCollection)>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn release_target(rt: &ID2D1RenderTarget) {
+    CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        if slot.as_ref().is_some_and(|(target, _)| target == rt) {
+            *slot = None;
+        }
+    });
+}
+
 /// clara: o vidro "clear" (Central, cartões, botões): sem a borda escura, fio branco em volta; senão o "regular".
 /// spec: força do brilho dos cantos; lx, ly: a luz seguindo o ponteiro (0..1; < 0 = canto de cima à esquerda)
 pub unsafe fn borda(rt: &ID2D1RenderTarget, r: RectF, rad: f32, px: f32, dark: bool, k: f32, clara: bool, spec: f32, lx: f32, ly: f32) {
@@ -23,9 +36,6 @@ pub unsafe fn borda(rt: &ID2D1RenderTarget, r: RectF, rad: f32, px: f32, dark: b
     // Issue #304: a coleção de paradas do degradê (uma textura na placa de vídeo) era criada de novo a cada borda, duas
     // por peça e por quadro: com os ícones de vidro dos Ajustes a rolagem engasgava. Agora é uma só por alvo de desenho
     // (por thread), com alfa 1; a força de cada canto vai na opacidade do pincel.
-    thread_local! {
-        static CACHE: std::cell::RefCell<Option<(ID2D1RenderTarget, ID2D1GradientStopCollection)>> = const { std::cell::RefCell::new(None) };
-    }
     let sc = CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.as_ref().map(|(r0, _)| r0 != rt).unwrap_or(true) {

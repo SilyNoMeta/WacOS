@@ -23,14 +23,81 @@ const LIST_ROW: f32 = 72.0;
 const STRIP_HEADER: f32 = 48.0;
 const STRIP_FOOTER: f32 = 66.0;
 const QUICK_TOP: f32 = 9.0;
+const QUICK_RADIUS: f32 = 16.0;
 
 fn contains(rect: RectF, x: f32, y: f32) -> bool {
     x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
 }
 
-fn copy_badge(frame: RectF, right: f32) -> RectF {
-    let right = (frame.right - 6.0).min(right - 6.0);
-    rf(right - 27.0, frame.top + 6.0, right, frame.top + 32.0)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuickAction {
+    Open,
+    Copy,
+    Edit,
+    Recycle,
+}
+
+impl QuickAction {
+    const ALL: [Self; 4] = [Self::Open, Self::Copy, Self::Edit, Self::Recycle];
+
+    fn glyph(self) -> &'static str {
+        match self {
+            Self::Open => "\u{E8A7}",
+            Self::Copy => "\u{E8C8}",
+            Self::Edit => "\u{E70F}",
+            Self::Recycle => "\u{E74D}",
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::Open => tr("Abrir"),
+            Self::Copy => tr("Copiar"),
+            Self::Edit => localized("Editar", "Edit", "Modifier"),
+            Self::Recycle => localized(
+                "Mover para a Lixeira",
+                "Move to Recycle Bin",
+                "Mettre à la Corbeille",
+            ),
+        }
+    }
+
+    fn enabled(self, entry: &Capture) -> bool {
+        self != Self::Edit || !gif(&entry.path)
+    }
+}
+
+fn quick_action_buttons(frame: RectF, width: f32, bottom: f32) -> [(QuickAction, RectF); 4] {
+    const SIZE: f32 = 25.0;
+    const PITCH: f32 = 29.0;
+    let columns = if frame.right - frame.left >= 4.0 * PITCH {
+        4
+    } else {
+        2
+    };
+    let span = (columns - 1) as f32 * PITCH + SIZE;
+    let rows = 4 / columns;
+    let left = ((frame.left + frame.right - span) / 2.0).clamp(PAD, (width - PAD - span).max(PAD));
+    let top = (frame.bottom.min(bottom) - 6.0 - (rows - 1) as f32 * PITCH - SIZE).max(QUICK_TOP);
+    std::array::from_fn(|i| {
+        let x = left + (i % columns) as f32 * PITCH;
+        let y = top + (i / columns) as f32 * PITCH;
+        (QuickAction::ALL[i], rf(x, y, x + SIZE, y + SIZE))
+    })
+}
+
+fn fitted_thumbnail(frame: RectF, entry: &Capture) -> RectF {
+    let ThumbState::Ready((width, height, _), _) = &entry.thumb else {
+        return frame;
+    };
+    let fit = ((frame.right - frame.left) / *width as f32)
+        .min((frame.bottom - frame.top) / *height as f32);
+    let (hw, hh) = (*width as f32 * fit / 2.0, *height as f32 * fit / 2.0);
+    let (x, y) = (
+        (frame.left + frame.right) / 2.0,
+        (frame.top + frame.bottom) / 2.0,
+    );
+    rf(x - hw, y - hh, x + hw, y + hh)
 }
 
 fn strip_cells(
@@ -245,6 +312,50 @@ struct Quick {
     moved: bool,
     menu: bool,
     hover: Option<usize>,
+    hot_action: Option<QuickAction>,
+    glass: Option<QuickGlass>,
+}
+
+struct QuickGlass {
+    gfx: tahoe::Gfx,
+    backdrop: bool,
+    size: D2D_SIZE_U,
+    shadow: tahoe::Shadow,
+}
+
+impl QuickGlass {
+    unsafe fn create(hwnd: HWND, width: i32, height: i32) -> Option<Self> {
+        let gfx = tahoe::Gfx::init(hwnd)?;
+        let backdrop = if ajustes::setting("reduzir_transparencia", "0") == "1" {
+            false
+        } else {
+            tahoe::frame(hwnd, true);
+            tahoe::fit_popup_backdrop(hwnd, QUICK_RADIUS)
+        };
+        let mut shadow = tahoe::Shadow::create(hwnd);
+        shadow.set_radius(QUICK_RADIUS);
+        Some(Self {
+            gfx,
+            backdrop,
+            shadow,
+            size: D2D_SIZE_U {
+                width: width as u32,
+                height: height as u32,
+            },
+        })
+    }
+
+    fn resize(&mut self, hwnd: HWND, size: D2D_SIZE_U) {
+        if self.size == size {
+            return;
+        }
+        self.size = size;
+        self.gfx.resize(size.width, size.height);
+        if self.backdrop {
+            tahoe::fit_popup_backdrop(hwnd, QUICK_RADIUS);
+        }
+        self.shadow.update();
+    }
 }
 
 thread_local! {
@@ -722,7 +833,13 @@ fn show_with(
             "Historique des captures",
         ));
         let Ok(hwnd) = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_TOOLWINDOW
+                | WS_EX_TOPMOST
+                | if quick {
+                    WS_EX_NOREDIRECTIONBITMAP
+                } else {
+                    WINDOW_EX_STYLE(0)
+                },
             WINDOW,
             pc(&title),
             if quick {
@@ -766,14 +883,49 @@ fn show_with(
             let _ = DwmSetWindowAttribute(hwnd, attr, (&value as *const u32).cast(), 4);
         }
         let (list, jobs, images) = start_worker(load);
+        let glass = if quick {
+            QuickGlass::create(hwnd, width, height)
+        } else {
+            None
+        };
         if quick {
-            let corner = DWMWCP_ROUND;
+            if glass.is_none() {
+                let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                SetWindowLongW(
+                    hwnd,
+                    GWL_EXSTYLE,
+                    style & !(WS_EX_NOREDIRECTIONBITMAP.0 as i32),
+                );
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                );
+            }
+            let corner = if glass.is_some() {
+                DWMWCP_DONOTROUND
+            } else {
+                DWMWCP_ROUND
+            };
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE,
                 &corner as *const _ as *const c_void,
                 4,
             );
+            if glass.is_some() {
+                let none: u32 = 0xFFFF_FFFE;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR,
+                    (&none as *const u32).cast(),
+                    4,
+                );
+            }
             #[cfg(not(test))]
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         } else {
@@ -800,7 +952,10 @@ fn show_with(
                 applications: Vec::new(),
                 mode: View::Strip,
                 copied: None,
-                quick: quick.then(Quick::default),
+                quick: quick.then_some(Quick {
+                    glass,
+                    ..Default::default()
+                }),
                 #[cfg(test)]
                 fixture_scale: None,
             })
@@ -820,6 +975,15 @@ fn show_with(
         let _ = SetTimer(hwnd, TIMER, if quick { 15 } else { 45 }, None);
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(hwnd);
+        HISTORY.with_borrow_mut(|slot| {
+            if let Some(glass) = slot
+                .as_mut()
+                .and_then(|view| view.quick.as_mut())
+                .and_then(|quick| quick.glass.as_mut())
+            {
+                glass.shadow.update();
+            }
+        });
     }
 }
 
@@ -965,20 +1129,26 @@ impl History {
 
     fn strip_navigation(&self, width: f32, height: f32) -> [RectF; 2] {
         let button = self.copy_button(width, height);
+        let edge = if self.quick.is_some() {
+            button.right
+        } else {
+            button.left - 8.0
+        };
         [
-            rf(
-                button.left - 76.0,
-                button.top,
-                button.left - 44.0,
-                button.bottom,
-            ),
-            rf(
-                button.left - 40.0,
-                button.top,
-                button.left - 8.0,
-                button.bottom,
-            ),
+            rf(edge - 68.0, button.top, edge - 36.0, button.bottom),
+            rf(edge - 32.0, button.top, edge, button.bottom),
         ]
+    }
+
+    fn quick_action_at(&self, x: i32, y: i32) -> Option<(usize, QuickAction)> {
+        let index = self.quick.as_ref()?.hover?;
+        let entry = self.entries.get(index)?;
+        let (scale, width, height, _, _) = self.layout();
+        let (_, frame) = self.cells(width, height).find(|(row, _)| *row == index)?;
+        quick_action_buttons(fitted_thumbnail(frame, entry), width, height - STRIP_FOOTER)
+            .into_iter()
+            .find(|(_, area)| contains(*area, x as f32 / scale, y as f32 / scale))
+            .map(|(action, _)| (index, action))
     }
 
     fn select(&mut self, index: usize) {
@@ -1126,15 +1296,7 @@ impl History {
         }
     }
 
-    unsafe fn draw(&mut self) {
-        let (scale, width, height, cols, card_width) = self.layout();
-        let size = D2D_SIZE_U {
-            width: (width * scale).round() as u32,
-            height: (height * scale).round() as u32,
-        };
-        if size.width == 0 || size.height == 0 {
-            return;
-        }
+    unsafe fn hwnd_target(&mut self, size: D2D_SIZE_U, scale: f32) -> Option<ID2D1RenderTarget> {
         if self.target.is_none() {
             let props = D2D1_RENDER_TARGET_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT {
@@ -1156,15 +1318,75 @@ impl History {
                 )
                 .ok();
         }
-        let Some(target) = &self.target else { return };
+        let target = self.target.as_ref()?;
         if target.GetPixelSize() != size {
             let _ = target.Resize(&size);
         }
         target.SetDpi(scale * 96.0, scale * 96.0);
-        let Ok(rt) = target.cast::<ID2D1RenderTarget>() else {
-            return;
+        target.cast().ok()
+    }
+
+    unsafe fn draw(&mut self) {
+        let (scale, width, height, _, _) = self.layout();
+        let size = D2D_SIZE_U {
+            width: (width * scale).round() as u32,
+            height: (height * scale).round() as u32,
         };
-        let (base, card, preview, ink, muted) = if self.dark {
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let failed = if let Some(glass) = self.quick.as_mut().and_then(|quick| quick.glass.as_mut())
+        {
+            glass.resize(self.hwnd, size);
+            let backdrop = glass.backdrop;
+            let Some(dc) = glass.gfx.begin(scale * 96.0) else {
+                return;
+            };
+            if let Ok(rt) = dc.cast::<ID2D1RenderTarget>() {
+                self.draw_body(&rt, true, backdrop);
+            }
+            self.quick
+                .as_ref()
+                .and_then(|quick| quick.glass.as_ref())
+                .is_some_and(|glass| glass.gfx.end().is_err())
+        } else {
+            let Some(rt) = self.hwnd_target(size, scale) else {
+                return;
+            };
+            rt.BeginDraw();
+            self.draw_body(&rt, false, false);
+            rt.EndDraw(None, None).is_err()
+        };
+        if failed {
+            self.target = None;
+            for entry in &mut self.entries {
+                if let ThumbState::Ready(_, bmp) = &mut entry.thumb {
+                    *bmp = None;
+                }
+            }
+        }
+    }
+
+    unsafe fn draw_body(&mut self, rt: &ID2D1RenderTarget, composed: bool, backdrop: bool) {
+        let (scale, width, height, cols, card_width) = self.layout();
+        let quick = self.quick.is_some();
+        let (base, card, preview, ink, muted) = if quick && self.dark {
+            (
+                col(0.0, 0.0, 0.0, 0.0),
+                col(1.0, 1.0, 1.0, 0.10),
+                col(0.0, 0.0, 0.0, 0.20),
+                col(1.0, 1.0, 1.0, 0.94),
+                col(1.0, 1.0, 1.0, 0.63),
+            )
+        } else if quick {
+            (
+                col(0.0, 0.0, 0.0, 0.0),
+                col(1.0, 1.0, 1.0, 0.60),
+                col(0.0, 0.0, 0.0, 0.085),
+                col(0.09, 0.08, 0.075, 0.96),
+                col(0.09, 0.08, 0.075, 0.63),
+            )
+        } else if self.dark {
             (
                 rgb(27, 28, 31, 1.0),
                 rgb(39, 40, 45, 1.0),
@@ -1188,12 +1410,29 @@ impl History {
         let label = app2d::fmt(11.0);
         let regular = app2d::fmt(13.0);
         let play = app2d::fmt_w(18.0, DWRITE_FONT_WEIGHT_MEDIUM);
-        rt.BeginDraw();
-        rt.Clear(Some(&base));
+        if quick {
+            let tint = if self.dark {
+                col(0.17, 0.165, 0.165, if backdrop { 0.79 } else { 1.0 })
+            } else {
+                col(0.95, 0.945, 0.94, if backdrop { 0.73 } else { 1.0 })
+            };
+            if composed {
+                rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+                brush.SetColor(&tint);
+                rt.FillRoundedRectangle(
+                    &rr(rf(0.0, 0.0, width, height), QUICK_RADIUS, QUICK_RADIUS),
+                    &brush,
+                );
+            } else {
+                rt.Clear(Some(&tint));
+            }
+        } else {
+            rt.Clear(Some(&base));
+        }
         if self.quick.is_none() {
             let title = localized("Histórico", "History", "Historique");
             text(
-                &rt,
+                rt,
                 &brush,
                 &title,
                 &head,
@@ -1210,7 +1449,7 @@ impl History {
             brush.SetColor(&card);
             rt.FillRoundedRectangle(&rr(filter, 8.0, 8.0), &brush);
             text(
-                &rt,
+                rt,
                 &brush,
                 &format!(
                     "{}  ▾",
@@ -1284,7 +1523,7 @@ impl History {
                     }
                 } else {
                     text(
-                        &rt,
+                        rt,
                         &brush,
                         icon,
                         &icons,
@@ -1299,7 +1538,7 @@ impl History {
         if !strip {
             let section = localized("Recentes", "Recent captures", "Captures récentes");
             text(
-                &rt,
+                rt,
                 &brush,
                 &section,
                 &regular,
@@ -1325,7 +1564,7 @@ impl History {
                 )
             };
             text(
-                &rt,
+                rt,
                 &brush,
                 &message,
                 &regular,
@@ -1374,8 +1613,12 @@ impl History {
                 brush.SetColor(&card);
                 rt.FillRoundedRectangle(&rr(area, 7.0, 7.0), &brush);
             }
-            brush.SetColor(&preview);
-            rt.FillRoundedRectangle(&rr(frame, 6.0, 6.0), &brush);
+            let radius = if quick { 11.0 } else { 6.0 };
+            if !quick || !matches!(entry.thumb, ThumbState::Ready(..)) {
+                brush.SetColor(&preview);
+                rt.FillRoundedRectangle(&rr(frame, radius, radius), &brush);
+            }
+            let mut image_frame = frame;
             if let ThumbState::Ready((w, h, px), bmp) = &mut entry.thumb {
                 if bmp.is_none() {
                     let props = D2D1_BITMAP_PROPERTIES {
@@ -1408,12 +1651,13 @@ impl History {
                     );
                     if let Ok(brush) = rt.CreateBitmapBrush(bitmap, None, None) {
                         let destination = rf(mx - hw, my - hh, mx + hw, my + hh);
+                        image_frame = destination;
                         brush.SetTransform(&mat::mul(
                             &mat::scale(fit, fit, 0.0, 0.0),
                             &mat::trans(destination.left, destination.top),
                         ));
                         brush.SetInterpolationMode(D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-                        rt.FillRoundedRectangle(&rr(destination, 6.0, 6.0), &brush);
+                        rt.FillRoundedRectangle(&rr(destination, radius, radius), &brush);
                     }
                 }
             }
@@ -1422,11 +1666,12 @@ impl History {
                     .duration
                     .as_ref()
                     .map_or(26.0, |time| text_w(time, &label) + 35.0);
+                let badge_frame = if quick { image_frame } else { frame };
                 let badge = rf(
-                    frame.right - badge_w - 6.0,
-                    frame.bottom - 30.0,
-                    frame.right - 6.0,
-                    frame.bottom - 6.0,
+                    badge_frame.right - badge_w - 6.0,
+                    badge_frame.bottom - 30.0,
+                    badge_frame.right - 6.0,
+                    badge_frame.bottom - 6.0,
                 );
                 brush.SetColor(&col(0.0, 0.0, 0.0, 0.74));
                 rt.FillRoundedRectangle(&rr(badge, 6.0, 6.0), &brush);
@@ -1435,7 +1680,7 @@ impl History {
                     .as_ref()
                     .map_or_else(|| "▶".to_owned(), |time| format!("▶  {time}"));
                 text(
-                    &rt,
+                    rt,
                     &brush,
                     &caption,
                     &label,
@@ -1445,7 +1690,7 @@ impl History {
                 );
             } else if matches!(entry.thumb, ThumbState::Failed) {
                 text(
-                    &rt,
+                    rt,
                     &brush,
                     if gif(&entry.path) {
                         "GIF"
@@ -1471,7 +1716,7 @@ impl History {
                     (frame.right + 12.0, y + 4.0)
                 };
                 draw_caption(
-                    &rt,
+                    rt,
                     &brush,
                     entry,
                     rf(left, top, area.right - 4.0, top + 35.0),
@@ -1479,35 +1724,85 @@ impl History {
                     muted,
                 );
             }
-            if self.selected == Some(index) {
+            if quick && self.selected == Some(index) {
+                let outline = inflate(image_frame, 2.0);
+                brush.SetColor(&if self.dark {
+                    col(1.0, 1.0, 1.0, 0.32)
+                } else {
+                    col(1.0, 1.0, 1.0, 0.86)
+                });
+                rt.DrawRoundedRectangle(
+                    &rr(outline, radius + 2.0, radius + 2.0),
+                    &brush,
+                    1.5,
+                    None,
+                );
+                vidro::borda(
+                    rt,
+                    outline,
+                    radius + 2.0,
+                    1.0 / scale,
+                    self.dark,
+                    0.9,
+                    true,
+                    1.0,
+                    -1.0,
+                    -1.0,
+                );
+            } else if self.selected == Some(index) {
                 let outline = if grid { frame } else { area };
                 brush.SetColor(&rgb(45, 133, 255, 1.0));
                 rt.DrawRoundedRectangle(&rr(inflate(outline, -1.0), 7.0, 7.0), &brush, 2.0, None);
             }
-            if self
+            if let Some(quick) = self
                 .quick
                 .as_ref()
-                .is_some_and(|quick| quick.hover == Some(index) && !quick.moved)
+                .filter(|quick| quick.hover == Some(index) && !quick.moved)
             {
-                let area = copy_badge(frame, width - PAD);
-                brush.SetColor(&col(0.0, 0.0, 0.0, 0.83));
-                rt.FillRoundedRectangle(&rr(area, 6.0, 6.0), &brush);
+                let buttons = quick_action_buttons(
+                    fitted_thumbnail(frame, entry),
+                    width,
+                    height - STRIP_FOOTER,
+                );
                 let glyph = app2d::fmt_full(
-                    13.0,
+                    14.0,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                     false,
                     Some("Segoe MDL2 Assets"),
                 );
-                text(
-                    &rt,
-                    &brush,
-                    "\u{E8C8}",
-                    &glyph,
-                    area,
-                    rgb(255, 255, 255, 1.0),
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                );
+                for (action, area) in buttons {
+                    let enabled = action.enabled(entry);
+                    let hot = quick.hot_action == Some(action) && enabled;
+                    brush.SetColor(&col(0.13, 0.12, 0.12, if hot { 0.88 } else { 0.68 }));
+                    rt.FillRoundedRectangle(&rr(area, 12.5, 12.5), &brush);
+                    vidro::borda(
+                        rt,
+                        area,
+                        12.5,
+                        1.0 / scale,
+                        true,
+                        0.8,
+                        true,
+                        1.0,
+                        -1.0,
+                        -1.0,
+                    );
+                    let copied = action == QuickAction::Copy
+                        && self
+                            .copied
+                            .as_ref()
+                            .is_some_and(|(path, _)| path == &entry.path);
+                    text(
+                        rt,
+                        &brush,
+                        if copied { "\u{E73E}" } else { action.glyph() },
+                        &glyph,
+                        area,
+                        col(1.0, 1.0, 1.0, if enabled { 1.0 } else { 0.36 }),
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                    );
+                }
             }
         }
         rt.PopAxisAlignedClip();
@@ -1517,16 +1812,18 @@ impl History {
         {
             let button = self.copy_button(width, height);
             if strip {
-                brush.SetColor(&preview);
-                rt.DrawLine(
-                    pt(PAD, height - 58.0),
-                    pt(width - PAD, height - 58.0),
-                    &brush,
-                    1.0,
-                    None,
-                );
+                if !quick {
+                    brush.SetColor(&preview);
+                    rt.DrawLine(
+                        pt(PAD, height - 58.0),
+                        pt(width - PAD, height - 58.0),
+                        &brush,
+                        1.0,
+                        None,
+                    );
+                }
                 draw_caption(
-                    &rt,
+                    rt,
                     &brush,
                     entry,
                     rf(
@@ -1544,10 +1841,21 @@ impl History {
                     } else {
                         index > 0
                     };
-                    brush.SetColor(&card);
-                    rt.FillRoundedRectangle(&rr(area, 7.0, 7.0), &brush);
+                    if quick {
+                        tahoe::capsule(
+                            rt,
+                            &brush,
+                            area,
+                            -1.0,
+                            self.dark,
+                            if enabled { 1.0 } else { 0.0 },
+                        );
+                    } else {
+                        brush.SetColor(&card);
+                        rt.FillRoundedRectangle(&rr(area, 7.0, 7.0), &brush);
+                    }
                     text(
-                        &rt,
+                        rt,
                         &brush,
                         if i == 0 { "‹" } else { "›" },
                         &play,
@@ -1557,34 +1865,55 @@ impl History {
                     );
                 }
             }
-            let copied = self
-                .copied
-                .as_ref()
-                .is_some_and(|(path, _)| path == &entry.path);
-            let label = if copied {
-                localized("Copiado", "Copied", "Copié")
-            } else {
-                tr("Copiar")
-            };
-            brush.SetColor(&rgb(29, 111, 234, 1.0));
-            rt.FillRoundedRectangle(&rr(button, 7.0, 7.0), &brush);
-            text(
-                &rt,
-                &brush,
-                &label,
-                &regular,
-                button,
-                rgb(255, 255, 255, 1.0),
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-            );
-        }
-        if rt.EndDraw(None, None).is_err() {
-            self.target = None;
-            for entry in &mut self.entries {
-                if let ThumbState::Ready(_, bmp) = &mut entry.thumb {
-                    *bmp = None;
+            if let Some(quick) = &self.quick {
+                if let Some(action) = quick.hot_action {
+                    let area = rf(width / 2.0, button.top, width - PAD - 82.0, button.bottom);
+                    text(
+                        rt,
+                        &brush,
+                        &action.label(),
+                        &label,
+                        area,
+                        muted,
+                        DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    );
                 }
+            } else {
+                let copied = self
+                    .copied
+                    .as_ref()
+                    .is_some_and(|(path, _)| path == &entry.path);
+                let label = if copied {
+                    localized("Copiado", "Copied", "Copié")
+                } else {
+                    tr("Copiar")
+                };
+                brush.SetColor(&rgb(29, 111, 234, 1.0));
+                rt.FillRoundedRectangle(&rr(button, 7.0, 7.0), &brush);
+                text(
+                    rt,
+                    &brush,
+                    &label,
+                    &regular,
+                    button,
+                    rgb(255, 255, 255, 1.0),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                );
             }
+        }
+        if quick {
+            vidro::borda(
+                rt,
+                rf(0.0, 0.0, width, height),
+                QUICK_RADIUS,
+                1.0 / scale,
+                self.dark,
+                1.0,
+                false,
+                1.0,
+                -1.0,
+                -1.0,
+            );
         }
     }
 
@@ -1647,6 +1976,43 @@ fn copy(path: &Path) {
     let path = path.to_string_lossy();
     if let Err(error) = queue_thumbnail_copy(path.to_string()) {
         thumbnail_copy_error(&path, &error);
+    }
+}
+
+fn run_quick_action(hwnd: HWND, index: usize, action: QuickAction) {
+    let entry = HISTORY.with_borrow(|slot| {
+        let entry = slot.as_ref()?.entries.get(index)?;
+        action
+            .enabled(entry)
+            .then(|| (entry.path.clone(), entry.video))
+    });
+    let Some((path, video)) = entry else { return };
+    match action {
+        QuickAction::Open => {
+            close();
+            shell_open(&path.to_string_lossy(), None);
+        }
+        QuickAction::Copy => copy(&path),
+        QuickAction::Edit => {
+            close();
+            open_preview(&path.to_string_lossy(), video);
+        }
+        QuickAction::Recycle => {
+            HISTORY.with_borrow_mut(|slot| {
+                if let Some(quick) = slot.as_mut().and_then(|view| view.quick.as_mut()) {
+                    quick.menu = true;
+                }
+            });
+            let done = recycle_capture(hwnd, &path, video);
+            HISTORY.with_borrow_mut(|slot| {
+                if let Some(view) = slot.as_mut() {
+                    if let Some(quick) = view.quick.as_mut() {
+                        quick.menu = false;
+                    }
+                    view.refresh_requested |= done;
+                }
+            });
+        }
     }
 }
 
@@ -1860,7 +2226,7 @@ unsafe extern "system" fn window_proc(
                         return false;
                     };
                     let (x, y) = (get_x_lparam(lparam), get_y_lparam(lparam));
-                    if view.hit(x, y).is_none() {
+                    if view.hit(x, y).is_none() && view.quick_action_at(x, y).is_none() {
                         return false;
                     }
                     let scale = view.layout().0;
@@ -1886,8 +2252,11 @@ unsafe extern "system" fn window_proc(
                 HISTORY.with_borrow_mut(|slot| {
                     let Some(view) = slot.as_mut() else { return };
                     let (x, y) = (get_x_lparam(lparam), get_y_lparam(lparam));
+                    let hovered = (message == WM_MOUSEMOVE)
+                        .then(|| view.quick_action_at(x, y))
+                        .flatten();
                     let index = if message == WM_MOUSEMOVE {
-                        view.hit(x, y)
+                        hovered.map(|(index, _)| index).or_else(|| view.hit(x, y))
                     } else {
                         None
                     };
@@ -1903,8 +2272,10 @@ unsafe extern "system" fn window_proc(
                             view.copied = None;
                         }
                     }
-                    if index != quick.hover || quick.moved {
+                    let action = hovered.map(|(_, action)| action);
+                    if index != quick.hover || action != quick.hot_action || quick.moved {
                         quick.hover = index;
+                        quick.hot_action = action;
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 });
@@ -1926,6 +2297,14 @@ unsafe extern "system" fn window_proc(
                     let _ = ReleaseCapture();
                 }
                 if dragged {
+                    return LRESULT(0);
+                }
+                let hit = HISTORY.with_borrow(|slot| {
+                    slot.as_ref()?
+                        .quick_action_at(get_x_lparam(lparam), get_y_lparam(lparam))
+                });
+                if let Some((index, action)) = hit {
+                    run_quick_action(hwnd, index, action);
                     return LRESULT(0);
                 }
             }
@@ -1982,19 +2361,14 @@ unsafe extern "system" fn window_proc(
             let view = slot.as_ref()?;
             let (scale, width, height, _, _) = view.layout();
             let (x, y) = (point.x as f32 / scale, point.y as f32 / scale);
-            let click = message == WM_LBUTTONUP && contains(view.copy_button(width, height), x, y);
+            let click = !quick_panel
+                && message == WM_LBUTTONUP
+                && contains(view.copy_button(width, height), x, y);
             if click || (control && wparam.0 == b'C' as usize) {
                 return view
                     .selected
                     .and_then(|index| view.entries.get(index))
                     .map(|entry| entry.path.clone());
-            }
-            if message == WM_LBUTTONUP && quick_panel {
-                let hovered = view.quick.as_ref()?.hover?;
-                let (index, _) = view.cells(width, height).find(|(index, frame)| {
-                    *index == hovered && contains(copy_badge(*frame, width - PAD), x, y)
-                })?;
-                return view.entries.get(index).map(|entry| entry.path.clone());
             }
             None
         });
@@ -2083,9 +2457,20 @@ unsafe extern "system" fn window_proc(
         }
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER);
-            HISTORY.with(|state| {
-                state.borrow_mut().take();
-            });
+            if let Some(view) = HISTORY.with_borrow_mut(Option::take) {
+                if let Some(mut glass) = view.quick.and_then(|quick| quick.glass) {
+                    if let Ok(rt) = glass.gfx.dc.cast::<ID2D1RenderTarget>() {
+                        vidro::release_target(&rt);
+                    }
+                    glass.shadow.destroy();
+                    tahoe::forget_backdrop(hwnd);
+                } else if let Some(rt) = view
+                    .target
+                    .and_then(|target| target.cast::<ID2D1RenderTarget>().ok())
+                {
+                    vidro::release_target(&rt);
+                }
+            }
         }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
@@ -2248,7 +2633,11 @@ unsafe extern "system" fn window_proc(
             if let Some((path, video)) = open {
                 close();
                 if let Some(path) = path.to_str().filter(|path| !path.is_empty()) {
-                    open_preview(path, video);
+                    if quick_panel {
+                        shell_open(path, None);
+                    } else {
+                        open_preview(path, video);
+                    }
                 }
             }
         }
@@ -2463,6 +2852,33 @@ pub(super) fn show_fixture(dark: bool, path: PathBuf, scale: f32, anchor: Option
 #[cfg(test)]
 pub(super) fn fixture_selection() -> Option<usize> {
     HISTORY.with_borrow(|slot| slot.as_ref().and_then(|view| view.selected))
+}
+#[cfg(test)]
+pub(super) fn fixture_show_thumbnail_actions() {
+    HISTORY.with_borrow_mut(|slot| {
+        let view = slot.as_mut().unwrap();
+        let index = view.selected.unwrap();
+        let (scale, width, height, _, _) = view.layout();
+        let (_, frame) = view
+            .cells(width, height)
+            .find(|(row, _)| *row == index)
+            .unwrap();
+        let quick = view.quick.as_mut().unwrap();
+        quick.hover = Some(index);
+        quick.hot_action = Some(QuickAction::Copy);
+        for (action, area) in quick_action_buttons(
+            fitted_thumbnail(frame, &view.entries[index]),
+            width,
+            height - STRIP_FOOTER,
+        ) {
+            let x = ((area.left + area.right) * scale / 2.0) as i32;
+            let y = ((area.top + area.bottom) * scale / 2.0) as i32;
+            assert!(view.quick_action_at(x, y) == Some((index, action)));
+        }
+        unsafe {
+            let _ = InvalidateRect(view.hwnd, None, false);
+        }
+    });
 }
 #[cfg(test)]
 pub(super) fn fixture_ready() -> bool {

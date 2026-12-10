@@ -23,6 +23,60 @@ unsafe fn pump_until(ready: impl Fn() -> bool, minimum: Duration) {
     }
 }
 
+unsafe fn glass_fixture_background(monitor: Mon) -> HWND {
+    unsafe extern "system" fn proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if message != WM_PAINT {
+            return DefWindowProcW(hwnd, message, wp, lp);
+        }
+        let mut paint = PAINTSTRUCT::default();
+        let dc = BeginPaint(hwnd, &mut paint);
+        let mut bounds = RECT::default();
+        let _ = GetClientRect(hwnd, &mut bounds);
+        for (index, color) in [(99, 121, 218), (117, 185, 164), (215, 136, 115)]
+            .into_iter()
+            .enumerate()
+        {
+            let rect = RECT {
+                left: bounds.right * index as i32 / 3,
+                right: bounds.right * (index as i32 + 1) / 3,
+                ..bounds
+            };
+            let brush = CreateSolidBrush(app2d::colorref(color.0, color.1, color.2));
+            FillRect(dc, &rect, brush);
+            let _ = DeleteObject(brush);
+        }
+        let _ = EndPaint(hwnd, &paint);
+        LRESULT(0)
+    }
+
+    let instance = GetModuleHandleW(None).unwrap_or_default();
+    let class = w!("WacOSHistoryGlassFixture");
+    let _ = RegisterClassW(&WNDCLASSW {
+        lpfnWndProc: Some(proc),
+        hInstance: instance.into(),
+        lpszClassName: class,
+        ..Default::default()
+    });
+    let width = ((980.0 * monitor.sc) as i32).min(monitor.work.right - monitor.work.left);
+    let hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        class,
+        w!(""),
+        WS_POPUP,
+        monitor.work.right - width,
+        monitor.work.top,
+        width,
+        (260.0 * monitor.sc) as i32,
+        None,
+        None,
+        instance,
+        None,
+    )
+    .unwrap();
+    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    hwnd
+}
+
 #[test]
 #[ignore = "opens a gallery and shortcut editor with only generated fixtures"]
 fn capture_surfaces_in_both_themes_with_scaled_geometry() {
@@ -147,6 +201,7 @@ fn capture_surfaces_in_both_themes_with_scaled_geometry() {
             x: monitor.work.right - (90.0 * monitor.sc) as i32,
             y: monitor.work.top,
         };
+        let background = glass_fixture_background(monitor);
         for dark in [false, true] {
             let popup = history::show_fixture(dark, dir.clone(), monitor.sc, Some(anchor));
             let style = GetWindowLongW(popup, GWL_STYLE) as u32;
@@ -167,6 +222,8 @@ fn capture_surfaces_in_both_themes_with_scaled_geometry() {
                 || history::fixture_selection() == Some(1),
                 Duration::from_millis(280),
             );
+            history::fixture_show_thumbnail_actions();
+            pump_until(|| true, Duration::from_millis(170));
             capture(
                 popup,
                 if dark {
@@ -178,6 +235,7 @@ fn capture_surfaces_in_both_themes_with_scaled_geometry() {
             let _ = SendMessageW(popup, WM_ACTIVATE, WPARAM(WA_INACTIVE as usize), LPARAM(0));
             pump_until(|| !IsWindow(popup).as_bool(), Duration::from_millis(0));
         }
+        let _ = DestroyWindow(background);
         for (dark, scale, theme) in themes {
             let shortcuts = hotkey_ui::show_fixture(dark, scale);
             pump_until(|| true, Duration::from_millis(350));
@@ -217,6 +275,7 @@ fn capture_surfaces_in_both_themes_with_scaled_geometry() {
         }
         *A.get() = None;
         comum::capture_paint::release_resources();
+        tahoe::shutdown();
         OleUninitialize();
     }
 }
