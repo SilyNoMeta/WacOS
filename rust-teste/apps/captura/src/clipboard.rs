@@ -40,11 +40,24 @@ impl ThumbnailCopies {
                     if !current() {
                         continue;
                     }
-                    let result = factory
-                        .as_ref()
-                        .map_err(Clone::clone)
-                        .and_then(|factory| prepare_file(factory, &path))
-                        .and_then(|data| data.publish(owner, Duration::from_secs(1), current));
+                    let timeout = Duration::from_secs(1);
+                    let file = std::path::Path::new(&path);
+                    let copy_as_file = file.extension().is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("gif")
+                    });
+                    let result = if copy_as_file {
+                        file_drop(file).and_then(|memory| {
+                            with_clipboard(owner, timeout, current, || {
+                                memory.publish(CF_HDROP.0 as u32)
+                            })
+                        })
+                    } else {
+                        factory
+                            .as_ref()
+                            .map_err(Clone::clone)
+                            .and_then(|factory| prepare_file(factory, &path))
+                            .and_then(|data| data.publish(owner, timeout, current))
+                    };
                     if !current() {
                         continue;
                     }
@@ -76,8 +89,10 @@ impl ThumbnailCopies {
         &self,
         path: String,
     ) -> std::result::Result<(), mpsc::SendError<(String, usize)>> {
-        self.jobs
-            .send((path, DIRECT_COPY_GENERATION.load(Ordering::SeqCst)))
+        let generation = DIRECT_COPY_GENERATION
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        self.jobs.send((path, generation))
     }
 
     pub(super) fn result(&self) -> Option<(String, Result<()>)> {
@@ -143,31 +158,58 @@ impl ClipboardImage {
             return Err(error.clone());
         }
 
-        // Retry away from the thumbnail's message loop when another process has the clipboard open.
-        let deadline = Instant::now() + retry_for;
-        unsafe {
-            loop {
-                if !current() {
-                    return Ok(());
+        with_clipboard(owner, retry_for, current, || {
+            let png = png.and_then(|(format, memory)| memory.publish(format));
+            let dib = dib.and_then(|memory| memory.publish(CF_DIB.0 as u32));
+            png.or(dib)
+        })
+    }
+}
+
+fn with_clipboard(
+    owner: HWND,
+    retry_for: Duration,
+    current: impl Fn() -> bool,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let deadline = Instant::now() + retry_for;
+    unsafe {
+        while current() {
+            match OpenClipboard(owner) {
+                Ok(()) => {
+                    let result = if current() {
+                        EmptyClipboard().and_then(|_| publish())
+                    } else {
+                        Ok(())
+                    };
+                    return result.and(CloseClipboard());
                 }
-                match OpenClipboard(owner) {
-                    Ok(()) => break,
-                    Err(error) if Instant::now() >= deadline => return Err(error),
-                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
-                }
+                Err(error) if Instant::now() >= deadline => return Err(error),
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
             }
-            if !current() {
-                return CloseClipboard();
-            }
-            let result = EmptyClipboard().and_then(|_| {
-                let png = png.and_then(|(format, memory)| memory.publish(format));
-                let dib = dib.and_then(|memory| memory.publish(CF_DIB.0 as u32));
-                png.or(dib)
-            });
-            let closed = CloseClipboard();
-            result.and(closed)
         }
     }
+    Ok(())
+}
+
+fn file_drop(path: &std::path::Path) -> Result<ClipboardMemory> {
+    use std::os::windows::ffi::OsStrExt;
+    let path = path
+        .metadata()
+        .map(|_| path.as_os_str())
+        .map_err(Error::from)?;
+    let names: Vec<_> = path.encode_wide().chain([0, 0]).collect();
+    let header = std::mem::size_of::<DROPFILES>();
+    ClipboardMemory::new(header + names.len() * 2, |bytes| {
+        // The global memory is zero initialized, so pt and fNC already have the required values.
+        bytes[..4].copy_from_slice(&(header as u32).to_le_bytes());
+        let wide = std::mem::offset_of!(DROPFILES, fWide);
+        bytes[wide..wide + 4].copy_from_slice(&1u32.to_le_bytes());
+        for (destination, name) in bytes[header..].chunks_exact_mut(2).zip(names) {
+            destination.copy_from_slice(&name.to_le_bytes());
+        }
+        Ok(())
+    })
 }
 
 fn stream_data(stream: &IStream) -> Result<ClipboardMemory> {
@@ -319,6 +361,27 @@ mod tests {
             let value = read(std::slice::from_raw_parts(pixels, len));
             let _ = GlobalUnlock(memory.0);
             value
+        }
+    }
+
+    #[test]
+    fn file_copy_payload_preserves_the_unicode_capture_path() {
+        let path =
+            std::env::temp_dir().join(format!("Enregistrement été {}.mp4", std::process::id()));
+        std::fs::write(&path, b"fixture").unwrap();
+        let data = file_drop(&path);
+        std::fs::remove_file(&path).unwrap();
+        let data = data.unwrap();
+        let drop = HDROP(data.0 .0);
+        unsafe {
+            assert_eq!(DragQueryFileW(drop, u32::MAX, None), 1);
+            let length = DragQueryFileW(drop, 0, None);
+            let mut filename = vec![0; length as usize + 1];
+            assert_eq!(DragQueryFileW(drop, 0, Some(&mut filename)), length);
+            assert_eq!(
+                String::from_utf16_lossy(&filename[..length as usize]),
+                path.to_string_lossy()
+            );
         }
     }
 

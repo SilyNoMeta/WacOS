@@ -3076,7 +3076,7 @@ fn queue_thumbnail_copy(path: String) -> std::result::Result<(), String> {
 }
 
 fn thumbnail_copy_error(path: &str, detail: &str) {
-    capture_error(&localized("Não foi possível copiar a captura.", "Couldn’t copy the screenshot.", "Impossible de copier la capture d’écran."), &format!("{path}\r\n{detail}"));
+    capture_error(&localized("Não foi possível copiar a captura.", "Couldn’t copy the capture.", "Impossible de copier la capture."), &format!("{path}\r\n{detail}"));
 }
 
 fn thumb_action(h: HWND, id: i32) {
@@ -3538,7 +3538,10 @@ extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LRESULT {
             WM_APP_THUMB_COPIED => {
                 if let Some((path, result)) = a().thumbnail_copies.as_ref().and_then(|copies| copies.result()) {
                     match result {
-                        Ok(()) => avisa_shell(true),
+                        Ok(()) => {
+                            history::copied(&path);
+                            avisa_shell(true);
+                        }
                         Err(error) => thumbnail_copy_error(&path, &error.to_string()),
                     }
                 }

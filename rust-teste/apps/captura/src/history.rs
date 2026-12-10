@@ -2,7 +2,7 @@ use super::*;
 use comum::windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
 use comum::windows::Win32::System::SystemInformation::GetLocalTime;
 use comum::windows::Win32::System::Time::FileTimeToSystemTime;
-use comum::windows::Win32::UI::Controls::{SetScrollInfo, SetWindowTheme};
+use comum::windows::Win32::UI::Controls::{SetScrollInfo, SetWindowTheme, ShowScrollBar};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -18,6 +18,64 @@ const HEADER: f32 = 88.0;
 const GAP: f32 = 16.0;
 const GRID_ROW: f32 = 200.0;
 const LIST_ROW: f32 = 72.0;
+const STRIP_HEADER: f32 = 48.0;
+const STRIP_FOOTER: f32 = 66.0;
+
+fn contains(rect: RectF, x: f32, y: f32) -> bool {
+    x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+}
+
+fn strip_cells(
+    width: f32,
+    height: f32,
+    count: usize,
+    selected: usize,
+) -> impl Iterator<Item = (usize, RectF)> {
+    let large_h = (height - STRIP_HEADER - STRIP_FOOTER - 24.0).clamp(72.0, 204.0);
+    let large_w = (large_h * 1.65).min((width - 2.0 * PAD).max(1.0));
+    let small_h = large_h * 0.62;
+    let small_w = large_w * 0.55;
+    let pitch = small_w + GAP;
+    let available = (width - 2.0 * PAD).max(1.0);
+    let total = large_w + count.saturating_sub(1) as f32 * pitch;
+    let focus = count.saturating_sub(selected + 1) as f32 * pitch + large_w / 2.0;
+    let shift = if total <= available {
+        (available - total) / 2.0
+    } else {
+        (available / 2.0 - focus).clamp(available - total, 0.0)
+    };
+    let center = PAD + shift + focus;
+    let limit = (width / pitch).ceil().max(0.0) as usize + 1;
+    let mid_y = (STRIP_HEADER + height - STRIP_FOOTER) / 2.0;
+    (selected.saturating_sub(limit)..(selected + limit + 1).min(count)).filter_map(move |index| {
+        // The latest capture sits to the right, with older captures to its left.
+        let (x, w, h) = if index == selected {
+            (center, large_w, large_h)
+        } else {
+            let distance = index.abs_diff(selected) as f32;
+            let offset = large_w / 2.0 + GAP + small_w / 2.0 + (distance - 1.0) * pitch;
+            let x = if index < selected {
+                center + offset
+            } else {
+                center - offset
+            };
+            (x, small_w, small_h)
+        };
+        let area = rf(x - w / 2.0, mid_y - h / 2.0, x + w / 2.0, mid_y + h / 2.0);
+        (area.right > PAD && area.left < width - PAD).then_some((index, area))
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Strip,
+    Grid,
+    List,
+}
+
+impl View {
+    const ALL: [Self; 3] = [Self::Strip, Self::Grid, Self::List];
+}
 
 struct Capture {
     path: PathBuf,
@@ -91,11 +149,13 @@ struct History {
     scroll: i32,
     wheel: i32,
     selected: Option<usize>,
+    clicked: Option<usize>,
     cached: std::ops::Range<usize>,
     refresh_requested: bool,
     dark: bool,
     filter: Filter,
-    grid: bool,
+    mode: View,
+    copied: Option<(PathBuf, Instant)>,
     #[cfg(test)]
     fixture_scale: Option<f32>,
 }
@@ -460,8 +520,8 @@ fn show_with(dark: bool, load: impl FnOnce() -> Vec<Capture> + Send + 'static) {
             return;
         };
         let work = monitor.work;
-        let width = ((630.0 * monitor.sc) as i32).min(work.right - work.left);
-        let height = ((590.0 * monitor.sc) as i32).min(work.bottom - work.top);
+        let width = ((920.0 * monitor.sc) as i32).min(work.right - work.left);
+        let height = ((320.0 * monitor.sc) as i32).min(work.bottom - work.top);
         let title = wz(&localized(
             "Histórico de capturas",
             "Capture History",
@@ -508,6 +568,7 @@ fn show_with(dark: bool, load: impl FnOnce() -> Vec<Capture> + Send + 'static) {
             let _ = DwmSetWindowAttribute(hwnd, attr, (&value as *const u32).cast(), 4);
         }
         let (list, jobs, images) = start_worker(load);
+        let _ = ShowScrollBar(hwnd, SB_VERT, false);
         HISTORY.with(|state| {
             *state.borrow_mut() = Some(History {
                 hwnd,
@@ -519,11 +580,13 @@ fn show_with(dark: bool, load: impl FnOnce() -> Vec<Capture> + Send + 'static) {
                 scroll: 0,
                 wheel: 0,
                 selected: None,
+                clicked: None,
                 cached: 0..0,
                 refresh_requested: false,
                 dark,
                 filter: Filter::All,
-                grid: true,
+                mode: View::Strip,
+                copied: None,
                 #[cfg(test)]
                 fixture_scale: None,
             })
@@ -546,20 +609,17 @@ fn show_with(dark: bool, load: impl FnOnce() -> Vec<Capture> + Send + 'static) {
 
 impl History {
     fn row_height(&self) -> f32 {
-        if self.grid {
+        if self.mode == View::Grid {
             GRID_ROW
         } else {
             LIST_ROW
         }
     }
 
-    fn set_grid(&mut self, grid: bool) {
-        if self.grid != grid {
-            self.grid = grid;
-            self.set_scroll(0);
-            if let Some(selected) = self.selected {
-                self.select(selected);
-            }
+    fn set_view(&mut self, mode: View) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.scroll = 0;
         }
     }
 
@@ -573,13 +633,24 @@ impl History {
         }
         let width = client.right as f32 / scale;
         let height = client.bottom as f32 / scale;
-        let columns = if self.grid && width >= 440.0 { 2 } else { 1 };
+        let columns = if self.mode == View::Grid && width >= 440.0 {
+            2
+        } else {
+            1
+        };
         let card_width =
             ((width - 2.0 * PAD - (columns - 1) as f32 * GAP) / columns as f32).max(1.0);
         (scale, width, height, columns, card_width)
     }
 
     fn set_scroll(&mut self, scroll: i32) {
+        if self.mode == View::Strip {
+            self.scroll = 0;
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+            return;
+        }
         let (_, _, height, columns, _) = self.layout();
         let content = self.entries.len().div_ceil(columns) as f32 * self.row_height() + PAD;
         let page = (height - HEADER).max(1.0) as i32;
@@ -599,7 +670,24 @@ impl History {
     }
 
     fn hit(&self, x: i32, y: i32) -> Option<usize> {
-        let (scale, _, _, columns, card_width) = self.layout();
+        let (scale, width, height, columns, card_width) = self.layout();
+        if self.mode == View::Strip {
+            if !contains(
+                rf(PAD, STRIP_HEADER, width - PAD, height - STRIP_FOOTER),
+                x as f32 / scale,
+                y as f32 / scale,
+            ) {
+                return None;
+            }
+            return strip_cells(
+                width,
+                height,
+                self.entries.len(),
+                self.selected.unwrap_or(0),
+            )
+            .find(|(_, area)| contains(*area, x as f32 / scale, y as f32 / scale))
+            .map(|(index, _)| index);
+        }
         let x = x as f32 / scale - PAD;
         let client_y = y as f32 / scale;
         let y = client_y - HEADER + self.scroll as f32;
@@ -621,11 +709,41 @@ impl History {
         x >= width - PAD - 174.0 && x < width - PAD && (9.0..37.0).contains(&y)
     }
 
-    fn view_button(&self, x: i32, y: i32) -> Option<bool> {
+    fn view_button(&self, x: i32, y: i32) -> Option<View> {
         let (scale, width, _, _, _) = self.layout();
         let (x, y) = (x as f32 / scale, y as f32 / scale);
-        let start = width - PAD - 252.0;
-        ((start..start + 64.0).contains(&x) && (9.0..37.0).contains(&y)).then_some(x < start + 32.0)
+        let start = width - PAD - 282.0;
+        if x < start || !(9.0..37.0).contains(&y) {
+            return None;
+        }
+        View::ALL.get(((x - start) / 32.0) as usize).copied()
+    }
+
+    fn copy_button(&self, width: f32, height: f32) -> RectF {
+        let top = if self.mode == View::Strip {
+            height - 46.0
+        } else {
+            51.0
+        };
+        rf(width - PAD - 112.0, top, width - PAD, top + 28.0)
+    }
+
+    fn strip_navigation(&self, width: f32, height: f32) -> [RectF; 2] {
+        let button = self.copy_button(width, height);
+        [
+            rf(
+                button.left - 76.0,
+                button.top,
+                button.left - 44.0,
+                button.bottom,
+            ),
+            rf(
+                button.left - 40.0,
+                button.top,
+                button.left - 8.0,
+                button.bottom,
+            ),
+        ]
     }
 
     fn select(&mut self, index: usize) {
@@ -635,6 +753,12 @@ impl History {
         let (_, _, height, cols, _) = self.layout();
         let index = index.min(self.entries.len() - 1);
         self.selected = Some(index);
+        if self.mode == View::Strip {
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+            return;
+        }
         let top = (index / cols) as f32 * self.row_height();
         let scroll = (self.scroll as f32).clamp(
             (top + self.row_height() - GAP - (height - HEADER)).min(top),
@@ -659,6 +783,7 @@ impl History {
                     self.selected = selected
                         .and_then(|path| entries.iter().position(|entry| &entry.path == path));
                     self.entries = entries;
+                    self.clicked = None;
                     if self.selected.is_none() && !self.entries.is_empty() {
                         self.selected = Some(0);
                     }
@@ -673,12 +798,35 @@ impl History {
                 Err(TryRecvError::Empty) => return,
             }
         }
-        let (_, _, height, cols, _) = self.layout();
-        let first = (self.scroll as f32 / self.row_height()) as usize * cols;
-        let last = (first
-            + ((height - HEADER).max(0.0) / self.row_height()).ceil() as usize * cols
-            + cols)
-            .min(self.entries.len());
+        if self
+            .copied
+            .as_ref()
+            .is_some_and(|(_, until)| Instant::now() >= *until)
+        {
+            self.copied = None;
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+        }
+        let (_, width, height, cols, _) = self.layout();
+        let (first, last) = if self.mode == View::Strip {
+            let mut cells = strip_cells(
+                width,
+                height,
+                self.entries.len(),
+                self.selected.unwrap_or(0),
+            );
+            cells.next().map_or((0, 0), |(first, _)| {
+                (first, cells.last().map_or(first, |(last, _)| last) + 1)
+            })
+        } else {
+            let first = (self.scroll as f32 / self.row_height()) as usize * cols;
+            let last = (first
+                + ((height - HEADER).max(0.0) / self.row_height()).ceil() as usize * cols
+                + cols)
+                .min(self.entries.len());
+            (first, last)
+        };
         let nearby = first.saturating_sub(3 * cols)..(last + 3 * cols).min(self.entries.len());
         let mut dirty = false;
         while let Ok((index, data, duration)) = self.images.try_recv() {
@@ -789,7 +937,7 @@ impl History {
             rf(
                 88.0,
                 1.0,
-                (width - PAD - 257.0).max(89.0),
+                (width - PAD - 286.0).max(89.0),
                 capture_chrome::HEIGHT,
             ),
             ink,
@@ -819,41 +967,76 @@ impl History {
             1.0,
             None,
         );
-        let tab_x = width - PAD - 252.0;
-        for (index, (icon, grid)) in [("⊞", true), ("☰", false)].into_iter().enumerate() {
+        let tab_x = width - PAD - 282.0;
+        let icons = app2d::fmt_full(
+            15.0,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            false,
+            Some("Segoe MDL2 Assets"),
+        );
+        for (index, (icon, mode)) in ["", "\u{E80A}", "\u{EA37}"]
+            .into_iter()
+            .zip(View::ALL)
+            .enumerate()
+        {
             let x = tab_x + index as f32 * 32.0;
             let area = rf(x, 9.0, x + 32.0, 37.0);
-            brush.SetColor(&if self.grid == grid {
+            brush.SetColor(&if self.mode == mode {
                 rgb(29, 111, 234, 1.0)
             } else {
                 card
             });
             rt.FillRoundedRectangle(&rr(area, 7.0, 7.0), &brush);
-            let ink = if self.grid == grid {
+            let ink = if self.mode == mode {
                 rgb(255, 255, 255, 1.0)
             } else {
                 ink
             };
+            if mode == View::Strip {
+                brush.SetColor(&ink);
+                for (left, top, width, height) in [
+                    (7.0, 11.0, 4.0, 7.0),
+                    (12.5, 9.0, 7.0, 11.0),
+                    (21.0, 11.0, 4.0, 7.0),
+                ] {
+                    rt.DrawRectangle(
+                        &rf(
+                            x + left,
+                            area.top + top,
+                            x + left + width,
+                            area.top + top + height,
+                        ),
+                        &brush,
+                        1.0,
+                        None,
+                    );
+                }
+            } else {
+                text(
+                    &rt,
+                    &brush,
+                    icon,
+                    &icons,
+                    area,
+                    ink,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                );
+            }
+        }
+        let strip = self.mode == View::Strip;
+        if !strip {
+            let section = localized("Recentes", "Recent captures", "Captures récentes");
             text(
                 &rt,
                 &brush,
-                icon,
-                &play,
-                area,
-                ink,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
+                &section,
+                &regular,
+                rf(PAD, 49.0, width - PAD - 116.0, HEADER - 7.0),
+                muted,
+                LEAD,
             );
         }
-        let section = localized("Recentes", "Recent captures", "Captures récentes");
-        text(
-            &rt,
-            &brush,
-            &section,
-            &regular,
-            rf(PAD, 49.0, width - PAD, HEADER - 7.0),
-            muted,
-            LEAD,
-        );
         if self.entries.is_empty() {
             let message = if self.list.is_some() {
                 localized("Carregando…", "Loading…", "Chargement…")
@@ -874,23 +1057,49 @@ impl History {
                 DWRITE_TEXT_ALIGNMENT_CENTER,
             );
         }
-        rt.PushAxisAlignedClip(&rf(0.0, HEADER, width, height), D2D1_ANTIALIAS_MODE_ALIASED);
-        let first = (self.scroll as f32 / self.row_height()) as usize * cols;
+        let clip = if strip {
+            rf(
+                PAD,
+                STRIP_HEADER,
+                width - PAD,
+                (height - STRIP_FOOTER).max(STRIP_HEADER),
+            )
+        } else {
+            rf(0.0, HEADER, width, height.max(HEADER))
+        };
+        rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
         let row_height = self.row_height();
-        let grid = self.grid;
-        for (index, entry) in self.entries.iter_mut().enumerate().skip(first) {
-            let x = PAD + (index % cols) as f32 * (card_width + GAP);
-            let y = HEADER + (index / cols) as f32 * row_height - self.scroll as f32;
-            if y >= height {
-                break;
-            }
-            let area = rf(x, y, x + card_width, y + row_height - GAP);
-            let frame = if grid {
+        let grid = self.mode == View::Grid;
+        let frames: Vec<_> = if strip {
+            strip_cells(
+                width,
+                height,
+                self.entries.len(),
+                self.selected.unwrap_or(0),
+            )
+            .collect()
+        } else {
+            let first = (self.scroll as f32 / row_height) as usize * cols;
+            (first..self.entries.len())
+                .map(|index| {
+                    let x = PAD + (index % cols) as f32 * (card_width + GAP);
+                    let y = HEADER + (index / cols) as f32 * row_height - self.scroll as f32;
+                    (index, rf(x, y, x + card_width, y + row_height - GAP))
+                })
+                .take_while(|(_, area)| area.top < height)
+                .collect()
+        };
+        for (index, area) in frames {
+            let entry = &mut self.entries[index];
+            let (x, y) = (area.left, area.top);
+            let frame = if strip {
+                area
+            } else if grid {
                 rf(x, y, x + card_width, y + 145.0)
             } else {
                 rf(x, y, x + 88.0, area.bottom)
             };
-            if !grid && self.selected == Some(index) {
+            if !strip && !grid && self.selected == Some(index) {
                 brush.SetColor(&card);
                 rt.FillRoundedRectangle(&rr(area, 7.0, 7.0), &brush);
             }
@@ -984,30 +1193,21 @@ impl History {
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                 );
             }
-            let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
-            let (left, top) = if grid {
-                (x + 2.0, frame.bottom + 5.0)
-            } else {
-                (frame.right + 12.0, y + 4.0)
-            };
-            text(
-                &rt,
-                &brush,
-                &name,
-                &regular,
-                rf(left, top, area.right - 4.0, top + 18.0),
-                ink,
-                LEAD,
-            );
-            text(
-                &rt,
-                &brush,
-                &entry.timestamp,
-                &label,
-                rf(left, top + 18.0, area.right - 4.0, top + 35.0),
-                muted,
-                LEAD,
-            );
+            if !strip {
+                let (left, top) = if grid {
+                    (x + 2.0, frame.bottom + 5.0)
+                } else {
+                    (frame.right + 12.0, y + 4.0)
+                };
+                draw_caption(
+                    &rt,
+                    &brush,
+                    entry,
+                    rf(left, top, area.right - 4.0, top + 35.0),
+                    ink,
+                    muted,
+                );
+            }
             if self.selected == Some(index) {
                 let outline = if grid { frame } else { area };
                 brush.SetColor(&rgb(45, 133, 255, 1.0));
@@ -1015,6 +1215,73 @@ impl History {
             }
         }
         rt.PopAxisAlignedClip();
+        if let Some((index, entry)) = self
+            .selected
+            .and_then(|index| self.entries.get(index).map(|entry| (index, entry)))
+        {
+            let button = self.copy_button(width, height);
+            if strip {
+                brush.SetColor(&preview);
+                rt.DrawLine(
+                    pt(PAD, height - 58.0),
+                    pt(width - PAD, height - 58.0),
+                    &brush,
+                    1.0,
+                    None,
+                );
+                draw_caption(
+                    &rt,
+                    &brush,
+                    entry,
+                    rf(
+                        PAD,
+                        button.top - 4.0,
+                        button.left - 89.0,
+                        button.bottom + 3.0,
+                    ),
+                    ink,
+                    muted,
+                );
+                for (i, area) in self.strip_navigation(width, height).into_iter().enumerate() {
+                    let enabled = if i == 0 {
+                        index + 1 < self.entries.len()
+                    } else {
+                        index > 0
+                    };
+                    brush.SetColor(&card);
+                    rt.FillRoundedRectangle(&rr(area, 7.0, 7.0), &brush);
+                    text(
+                        &rt,
+                        &brush,
+                        if i == 0 { "‹" } else { "›" },
+                        &play,
+                        area,
+                        if enabled { ink } else { muted },
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                    );
+                }
+            }
+            let copied = self
+                .copied
+                .as_ref()
+                .is_some_and(|(path, _)| path == &entry.path);
+            let label = if copied {
+                localized("Copiado", "Copied", "Copié")
+            } else {
+                tr("Copiar")
+            };
+            brush.SetColor(&rgb(29, 111, 234, 1.0));
+            rt.FillRoundedRectangle(&rr(button, 7.0, 7.0), &brush);
+            text(
+                &rt,
+                &brush,
+                &label,
+                &regular,
+                button,
+                rgb(255, 255, 255, 1.0),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
+        }
         if rt.EndDraw(None, None).is_err() {
             self.target = None;
             for entry in &mut self.entries {
@@ -1032,6 +1299,53 @@ impl History {
         }
         self.refresh_requested = true;
         None
+    }
+}
+
+fn draw_caption(
+    rt: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    entry: &Capture,
+    area: RectF,
+    ink: Cor,
+    muted: Cor,
+) {
+    let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
+    text(
+        rt,
+        brush,
+        &name,
+        &app2d::fmt(13.0),
+        rf(area.left, area.top, area.right, area.top + 18.0),
+        ink,
+        LEAD,
+    );
+    text(
+        rt,
+        brush,
+        &entry.timestamp,
+        &app2d::fmt(11.0),
+        rf(area.left, area.top + 18.0, area.right, area.bottom),
+        muted,
+        LEAD,
+    );
+}
+
+pub(super) fn copied(path: &str) {
+    HISTORY.with_borrow_mut(|slot| {
+        if let Some(view) = slot.as_mut() {
+            view.copied = Some((PathBuf::from(path), Instant::now() + Duration::from_secs(2)));
+            unsafe {
+                let _ = InvalidateRect(view.hwnd, None, false);
+            }
+        }
+    });
+}
+
+fn copy(path: &Path) {
+    let path = path.to_string_lossy();
+    if let Err(error) = queue_thumbnail_copy(path.to_string()) {
+        thumbnail_copy_error(&path, &error);
     }
 }
 
@@ -1097,6 +1411,7 @@ unsafe fn entry_menu(hwnd: HWND, point: POINT, row: Option<usize>) {
             },
             1,
         ),
+        ctxmenu::Item::new(tr("Copiar"), 6),
         ctxmenu::Item::new(
             localized(
                 "Mostrar miniatura novamente",
@@ -1139,6 +1454,7 @@ unsafe fn entry_menu(hwnd: HWND, point: POINT, row: Option<usize>) {
             pinned_image::show(&path);
         }
         5 => capture_properties(hwnd, &path),
+        6 => copy(&path),
         4 => match set_removed(&path, !removed) {
             Ok(()) => HISTORY.with_borrow_mut(|slot| {
                 if let Some(view) = slot.as_mut() {
@@ -1162,23 +1478,71 @@ unsafe extern "system" fn window_proc(
             x: get_x_lparam(lparam),
             y: get_y_lparam(lparam),
         };
+        let control = message == WM_KEYDOWN && GetKeyState(VK_CONTROL.0 as i32) < 0;
         if message == WM_LBUTTONUP {
-            let changed = HISTORY.with_borrow_mut(|state| {
-                let view = state.as_mut()?;
-                let grid = view.view_button(point.x, point.y)?;
-                view.set_grid(grid);
-                Some(())
+            HISTORY.with_borrow_mut(|slot| {
+                if let Some(view) = slot.as_mut() {
+                    view.clicked = None;
+                }
             });
-            if changed.is_some() {
-                return LRESULT(0);
+        }
+        let mode = HISTORY.with_borrow(|slot| {
+            let view = slot.as_ref()?;
+            if message == WM_KEYDOWN && !control && wparam.0 == b'G' as usize {
+                return Some(if view.mode == View::List {
+                    View::Grid
+                } else {
+                    View::List
+                });
             }
+            (message == WM_LBUTTONUP)
+                .then(|| view.view_button(point.x, point.y))
+                .flatten()
+        });
+        if let Some(mode) = mode {
+            HISTORY.with_borrow_mut(|slot| {
+                if let Some(view) = slot.as_mut() {
+                    view.set_view(mode);
+                }
+            });
+            let _ = ShowScrollBar(hwnd, SB_VERT, mode != View::Strip);
+            HISTORY.with_borrow_mut(|slot| {
+                if let Some(view) = slot.as_mut() {
+                    view.set_scroll(view.scroll);
+                    if let Some(selected) = view.selected {
+                        view.select(selected);
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        let path_to_copy = HISTORY.with_borrow(|slot| {
+            let view = slot.as_ref()?;
+            let (scale, width, height, _, _) = view.layout();
+            let click = message == WM_LBUTTONUP
+                && contains(
+                    view.copy_button(width, height),
+                    point.x as f32 / scale,
+                    point.y as f32 / scale,
+                );
+            if click || (control && wparam.0 == b'C' as usize) {
+                return view
+                    .selected
+                    .and_then(|index| view.entries.get(index))
+                    .map(|entry| entry.path.clone());
+            }
+            None
+        });
+        if let Some(path) = path_to_copy {
+            copy(&path);
+            return LRESULT(0);
         }
         let filter_click = message == WM_LBUTTONUP
             && HISTORY.with_borrow(|slot| {
                 slot.as_ref()
                     .is_some_and(|view| view.filter_hit(point.x, point.y))
             });
-        if filter_click || message == WM_KEYDOWN && wparam.0 == b'F' as usize {
+        if filter_click || message == WM_KEYDOWN && !control && wparam.0 == b'F' as usize {
             if !filter_click {
                 let mut client = RECT::default();
                 let _ = GetClientRect(hwnd, &mut client);
@@ -1218,11 +1582,17 @@ unsafe extern "system" fn window_proc(
     }
     match message {
         WM_NCCALCSIZE => return capture_chrome::nccalc(hwnd, wparam, lparam),
+        WM_GETMINMAXINFO => {
+            let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+            let limits = &mut *(lparam.0 as *mut MINMAXINFO);
+            limits.ptMinTrackSize.x = (445.0 * scale) as i32;
+            limits.ptMinTrackSize.y = (235.0 * scale) as i32;
+        }
         WM_NCHITTEST => {
             if let Some((scale, width, _, _, _)) =
                 HISTORY.with_borrow(|slot| slot.as_ref().map(History::layout))
             {
-                return capture_chrome::hit(hwnd, wparam, lparam, scale, width - PAD - 256.0);
+                return capture_chrome::hit(hwnd, wparam, lparam, scale, width - PAD - 286.0);
             }
             return DefWindowProcW(hwnd, message, wparam, lparam);
         }
@@ -1287,8 +1657,8 @@ unsafe extern "system" fn window_proc(
             }
             return DefWindowProcW(hwnd, message, wparam, lparam);
         }
-        WM_TIMER | WM_SIZE | WM_MOUSEWHEEL | WM_VSCROLL | WM_KEYDOWN | WM_LBUTTONUP
-        | WM_LBUTTONDBLCLK => {
+        WM_TIMER | WM_SIZE | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_VSCROLL | WM_KEYDOWN
+        | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
             let open = HISTORY.with(|state| {
                 let mut state = state.borrow_mut();
                 let view = state.as_mut()?;
@@ -1298,12 +1668,22 @@ unsafe extern "system" fn window_proc(
                         capture_chrome::place(hwnd, view.layout().0);
                         view.set_scroll(view.scroll);
                     }
-                    WM_MOUSEWHEEL => {
+                    WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                        if message == WM_MOUSEHWHEEL && view.mode != View::Strip {
+                            return None;
+                        }
                         view.wheel += (wparam.0 >> 16) as i16 as i32;
                         let steps = view.wheel / 120;
                         view.wheel %= 120;
                         if steps != 0 {
-                            view.set_scroll(view.scroll - steps * (view.row_height() as i32 / 2));
+                            if view.mode == View::Strip {
+                                let index = view.selected.unwrap_or(0);
+                                view.select(index.saturating_add_signed(-(steps as isize)));
+                            } else {
+                                view.set_scroll(
+                                    view.scroll - steps * (view.row_height() as i32 / 2),
+                                );
+                            }
                         }
                     }
                     WM_VSCROLL => {
@@ -1332,10 +1712,6 @@ unsafe extern "system" fn window_proc(
                     WM_KEYDOWN => {
                         let (_, _, _, cols, _) = view.layout();
                         let index = view.selected.unwrap_or(0);
-                        if wparam.0 == b'G' as usize {
-                            view.set_grid(!view.grid);
-                            return None;
-                        }
                         match VIRTUAL_KEY(wparam.0 as u16) {
                             VK_ESCAPE => return Some((PathBuf::new(), false)),
                             VK_RETURN => {
@@ -1343,6 +1719,10 @@ unsafe extern "system" fn window_proc(
                             }
                             VK_HOME => view.select(0),
                             VK_END => view.select(view.entries.len().saturating_sub(1)),
+                            VK_LEFT if view.mode == View::Strip => view.select(index + 1),
+                            VK_RIGHT if view.mode == View::Strip => {
+                                view.select(index.saturating_sub(1))
+                            }
                             VK_LEFT => view.select(index.saturating_sub(1)),
                             VK_RIGHT | VK_TAB => view.select(if view.selected.is_some() {
                                 index + 1
@@ -1360,10 +1740,29 @@ unsafe extern "system" fn window_proc(
                     }
                     WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
                         let point = (get_x_lparam(lparam), get_y_lparam(lparam));
-                        if let Some(index) = view.hit(point.0, point.1) {
-                            if message == WM_LBUTTONDBLCLK {
-                                return view.open(index);
+                        if message == WM_LBUTTONDBLCLK {
+                            // Selecting a thumbnail can move it and its neighbors in the strip.
+                            let index = if view.mode == View::Strip {
+                                view.clicked.take()
+                            } else {
+                                view.hit(point.0, point.1)
+                            };
+                            return index.and_then(|index| view.open(index));
+                        }
+                        view.clicked = view.hit(point.0, point.1);
+                        if message == WM_LBUTTONUP && view.mode == View::Strip {
+                            let (scale, width, height, _, _) = view.layout();
+                            let x = point.0 as f32 / scale;
+                            let y = point.1 as f32 / scale;
+                            let [older, newer] = view.strip_navigation(width, height);
+                            let index = view.selected.unwrap_or(0);
+                            if contains(older, x, y) {
+                                view.select(index + 1);
+                            } else if contains(newer, x, y) {
+                                view.select(index.saturating_sub(1));
                             }
+                        }
+                        if let Some(index) = view.clicked {
                             view.select(index);
                         }
                     }
@@ -1386,6 +1785,21 @@ unsafe extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_focuses_the_selection_and_keeps_captures_in_newest_to_oldest_order() {
+        let cells = strip_cells(920.0, 320.0, 100, 50).collect::<Vec<_>>();
+        let (position, (_, selected)) = cells
+            .iter()
+            .enumerate()
+            .find(|(_, (index, _))| *index == 50)
+            .unwrap();
+        assert_eq!((selected.left + selected.right) / 2.0, 460.0);
+        assert!(cells[position - 1].1.left > selected.right);
+        assert!(cells[position + 1].1.right < selected.left);
+        let (_, newest) = strip_cells(920.0, 320.0, 100, 0).next().unwrap();
+        assert!((newest.right - (920.0 - PAD)).abs() < 0.01);
+    }
 
     #[test]
     fn history_scans_dedicated_folders_for_renamed_captures() {

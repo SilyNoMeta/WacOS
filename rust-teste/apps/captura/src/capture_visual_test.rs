@@ -113,20 +113,21 @@ fn capture_surfaces_in_both_themes_with_scaled_geometry() {
             println!("{name}: {}x{}", frame.w, frame.h);
             assert!(save_png(&frame, 96.0, output.join(name).to_str().unwrap()));
         };
-        for (dark, scale, theme) in [
+        let themes = [
             (false, 1.0, "clair"),
             (true, 1.0, "sombre"),
             (false, 2.0, "clair-200"),
             (true, 2.0, "sombre-200"),
-        ] {
+        ];
+        for (dark, scale, theme) in themes {
             let gallery = history::show_fixture(dark, dir.clone(), scale);
             let _ = SetWindowPos(
                 gallery,
                 None,
                 20,
                 25,
-                (630.0 * scale) as i32,
-                (510.0 * scale) as i32,
+                (920.0 * scale) as i32,
+                (320.0 * scale) as i32,
                 SWP_NOZORDER,
             );
             pump_until(history::fixture_ready, Duration::from_millis(450));
@@ -137,6 +138,8 @@ fn capture_surfaces_in_both_themes_with_scaled_geometry() {
                 capture(gallery, "capture-historique-liste-sombre-200.png");
             }
             history::close();
+        }
+        for (dark, scale, theme) in themes {
             let shortcuts = hotkey_ui::show_fixture(dark, scale);
             pump_until(|| true, Duration::from_millis(350));
             capture(shortcuts, &format!("capture-raccourcis-{theme}.png"));
