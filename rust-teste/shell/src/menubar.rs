@@ -4375,8 +4375,8 @@ fn click(p: Ponto, right: bool) {
                 tray::click(i, if right { WM_RBUTTONUP } else { WM_LBUTTONUP }, click_point);
             }
         }
-        Kind::More if !right => open_tray_drawer(hit),
-        Kind::Cc | Kind::More if right => {
+        Kind::More if right => open_tray_drawer(hit),
+        Kind::Cc | Kind::More if h.kind == Kind::More || right => {
             // lista dos ícones guardados: abrir, menu do app, mostrar na barra (botão direito da Central também)
             let icons = tray::icons();
             let mut items = Vec::new();
